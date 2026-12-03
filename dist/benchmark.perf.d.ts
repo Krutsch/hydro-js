@@ -1,5 +1,38 @@
 export type ImplName = "html" | "h" | "view" | "view-html";
-type OperationName = "create rows" | "replace all rows" | "update every 10th row" | "select row" | "swap rows" | "remove row" | "create many rows" | "append rows to large table" | "clear rows";
+type OperationName = "create rows" | "replace all rows" | "update every 10th row" | "select row" | "swap rows" | "remove row" | "create many rows" | "append rows to large table" | "clear rows" | "re-render, one row changed";
+type Row = {
+    id: number;
+    label: string;
+};
+type PerfApp = {
+    run: (rows: Row[]) => void;
+    add: (rows: Row[]) => void;
+    updateEvery10th: () => void;
+    select: (index: number) => void;
+    swap: (i: number, j: number) => void;
+    removeAt: (index: number) => void;
+    clear: () => void;
+    rowCount: () => number;
+    selectedCount: () => number;
+    rowClass: (index: number) => string;
+    firstId: () => string;
+    idAt: (index: number) => string;
+    labelAt: (index: number) => string;
+    dispose: () => void;
+    rerender?: (rows: Row[]) => void;
+    keyed?: KeyedProbe;
+};
+type DirectPerfApp = PerfApp & {
+    tbody: HTMLTableSectionElement;
+    sweep?: () => void;
+};
+type KeyedProbe = {
+    nodeAt: (index: number) => Element | undefined;
+    idAt: (index: number) => string;
+    swap: (i: number, j: number) => void;
+    removeAt: (index: number) => void;
+    countMutations: (action: () => void) => number;
+};
 type PerfConfig = {
     rows?: number;
     manyRows?: number;
@@ -129,6 +162,16 @@ export interface KeyedResult {
     removeDomMutations: number;
     ok: boolean;
 }
+export declare function createDirectTablePerfTrials(deps?: PerfDeps): {
+    operation: OperationName;
+    rows: number;
+    sample(implementation: "html" | "h" | (() => DirectPerfApp), seed: number): Promise<{
+        elapsed: number;
+        sweep: number;
+        state: string[][];
+        shape: unknown[];
+    }>;
+}[];
 export declare function runPerfScenarios(deps?: PerfDeps): Promise<PerfReport>;
 export declare function runScaledInteractionScenarios(deps?: ScaledInteractionDeps): Promise<ScaledInteractionReport>;
 export declare function formatScaledInteractionReport(report: ScaledInteractionReport): string;
@@ -144,5 +187,14 @@ export declare function toFirstPaintBaseline(report: FirstPaintReport): FirstPai
 export declare function diffFirstPaint(report: FirstPaintReport, baseline: FirstPaintBaseline, tolerancePct?: number): {
     deltas: FirstPaintDelta[];
     failures: string[];
+};
+export declare function readTablePerfDom(table: HTMLTableSectionElement | (() => HTMLTableSectionElement)): {
+    select(index: number): void;
+    rowCount: () => number;
+    selectedCount: () => number;
+    rowClass: (index: number) => string;
+    firstId: () => string;
+    idAt: (index: number) => string;
+    labelAt: (index: number) => string;
 };
 export {};

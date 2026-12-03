@@ -27,6 +27,50 @@ Alternatively you can use a CDN:
 </script>
 ```
 
+## What's New in 2.0.0
+
+### Upgrading from 1.x
+
+**Template event handlers.** Hydro can now refresh a handler without replacing its DOM node. It registers a stable listener object, so `removeEventListener("click", handleClick)` no longer removes a callback interpolated as `onclick="${handleClick}"` in `html()`. Keep template handlers when Hydro should manage their lifetime. For a listener you need to remove yourself, omit the template handler and register the callback directly:
+
+```js
+import { html, render } from "hydro-js";
+
+const button = html`<button type="button">Save</button>`;
+const handleClick = () => console.log("Saved");
+
+render(button, undefined, false);
+button.addEventListener("click", handleClick);
+```
+
+Later, to stop handling clicks without unmounting the button:
+
+```js
+button.removeEventListener("click", handleClick);
+```
+
+When a render might reuse an existing element, use [`onMount()`](#onmount) to register on the committed element rather than on a template candidate. Return a disposer to remove the listener on unmount.
+
+**Multiple selects.** Two-way bindings on `<select multiple>` now report an array of selected option values, including `[]` when nothing is selected. Update consumers that expect a single string.
+
+### New APIs and Tools
+
+- [`onMount()`](#onmount) pairs setup on a committed browser element with teardown for listeners, observers, and widgets.
+- [`view()`](#view) accepts an `Element` or a selector. Pass `{ key }` as the fourth argument to retain rows whose key and item reference are unchanged and minimize DOM moves. Existing three-argument calls still use positional rendering.
+- [`discardRenderCandidate()`](#discardrendercandidate) releases bindings and listeners when a router or other integration abandons a prepared tree before mounting it.
+- [`createHTMLTag()`](#scoped-parsing) can disable wiring for one tag without changing the app's settings. It also accepts a [Trusted Types policy](#trusted-types).
+- [`getAttributeBindings()`](#getattributebindings) gives component libraries a read-only binding snapshot without using internal maps.
+- [`hydro-js/debug`](#development-diagnostics) is an optional entry point for scoped update timings and DOM-write counts. The package also ships a separate minified ESM build at `dist/library.min.js`.
+- The [cancellable reads recipe](docs/cancellable-reads.md) shows how to abort superseded or unmounted requests without a new runtime API. Ignoring obsolete promise results does not cancel the underlying work.
+
+### Other Changes
+
+- Replacing a reactive object or array preserves its bindings and observers. Nested reactive calls write to their own path; `.setter()` still works. Reassigned or unset promises no longer publish obsolete results or errors.
+- The [`render()`](#render) unmount handle cancels pending renders and runs cleanup even after native DOM removal. Native removal alone still does not trigger Hydro cleanup.
+- Template caching and large-tree diffing do less work. With [`setInsertDiffing(true)`](#setinsertdiffing), connected renders use state-preserving moves where the browser supports `moveBefore()`.
+
+See the [changelog](CHANGELOG.md#200-2026-12-02) for the full release notes.
+
 ## Examples
 
 - [Simple Counter](https://stackblitz.com/edit/hydro-simple-counter)
@@ -45,7 +89,7 @@ There are multiple things this library can do. The first thing is generating HTM
 
 The render function is used for mounting and unmounting Elements to/from the DOM and for executing lifecycle hooks. Optionally, it can diff both HTML Trees and reuse Elements (optionally too). This is not using a virtual DOM.
 
-The functions calls for `render` and <em>DOM Updates</em> are queued and worked on during a browser's idle periods.
+Scheduled renders and reactive DOM updates use `scheduler.postTask()` at user-blocking priority. Small batches of detached view rows are cleaned up at background priority. Browsers without `postTask()` use timers for both.
 
 In order to make the DOM reactive, `ES6 Proxy` objects are being used to map data against an array of DOM Elements. Whenever the <em>setter</em> is being called, the Proxy will check the mapping and update the DOM granularly. No re-renders are needed!
 
@@ -60,11 +104,54 @@ returns: `DocumentFragment | Element | Text`
 
 Takes a string and transforms it to HTML. Used for internal bookkeeping too.
 
+Use `html` with trusted markup. Interpolated strings can be parsed as markup; template caching is not sanitization. To display untrusted text, create the element first, then assign its `textContent` directly.
+
+Hydro manages interpolated event handlers. For listeners you need to remove by callback, [register them directly with the DOM](#upgrading-from-1x).
+
 #### Example
 
 ```js
 html`<p>Text</p>`;
+
+const message = html`<p></p>`;
+message.textContent = textFromResponse;
+render(message);
 ```
+
+#### Trusted Types
+
+Under `require-trusted-types-for 'script'`, use `createHTMLTag(policy)` with an application-owned policy. Hydro does not register a default policy. The returned tag checks the assembled markup on every call, including table fragments, without using the compiled template cache.
+
+```js
+import { createHTMLTag, render } from "hydro-js";
+
+const allowedMarkup = new Set(["<p>Static help text</p>"]);
+const rules = {
+  createHTML(markup) {
+    if (!allowedMarkup.has(markup)) throw new TypeError("Unapproved markup");
+    return markup;
+  },
+};
+const policy =
+  globalThis.trustedTypes?.createPolicy("app-markup", rules) ?? rules;
+const checkedHTML = createHTMLTag(policy);
+render(checkedHTML`<p>Static help text</p>`);
+```
+
+Allow the named policy in your site's CSP. The policy covers the string sent to the HTML parser, not inserted `Node` objects or later reactive attribute writes. For untrusted text, use `textContent` or an `h()` text child; sanitize untrusted rich HTML separately.
+
+#### Scoped Parsing
+
+Use a tag with `reactivity: false` to parse trusted markup without installing bindings or template listeners during parsing. `reactivity: true` enables wiring during parsing, even if the global setting is off. Omitting it uses the global setting. This option does not change `html()` or later wiring by `setReactivity()` or positional `view()`.
+
+```js
+import { createHTMLTag } from "hydro-js";
+
+const parse = createHTMLTag({ reactivity: false });
+const candidate = parse`${trustedMarkup}`;
+```
+
+To combine scoped parsing with Trusted Types, pass `{ policy, reactivity: false }`. The policy still checks every parse. Disabling reactivity does not sanitize markup.
 
 ### render
 
@@ -76,12 +163,26 @@ args:
 
 returns: `function` that unmounts the new Element
 
-Accepts the return value of `html` and replaces it with <em>old Element</em>. If it is a string, it will be resolved with `querySelector`. If there is no second parameter, the Element will be appended to the `body`. Use the returned unmount function to detach and clean up the rendered nodes. Removing a reactive node directly with native DOM APIs bypasses lifecycle cleanup; stale reactive-node traces are purged on the next update to their source key.
+Accepts the return value of `html` and replaces <em>old Element</em>. If it is a string, it will be resolved with `querySelector`. If there is no second parameter, the Element will be appended to the `body`. When the selector matches nothing or an equal render keeps the mounted element, Hydro cleans up the unused detached candidate unless it belongs to another tree.
+
+Calling the returned function before a scheduled render starts cancels it without replacing the target. After mounting, it removes nodes, runs cleanup hooks, and releases reactive bindings and tracked listeners. If native DOM code has already removed the nodes, call the saved unmount function afterward to run the same cleanup. Native removal alone does not trigger Hydro cleanup.
+
+Where `DisposableStack` is available, pass unmount and unsubscribe functions to `stack.defer(...)`. They remain ordinary callable functions; Hydro does not require native explicit resource management.
 
 #### Example
 
 ```js
 render(html`<p>Text</p>`);
+```
+
+### discardRenderCandidate
+
+Call `discardRenderCandidate(candidate)` when you own a detached tree that will never be mounted. It runs `onCleanup()` and, with default connectivity handling, releases reactive bindings and tracked listeners. It does not insert or remove DOM nodes, and ignores connected nodes or individual nodes already parented by another tree. Do not pass a candidate containing borrowed nodes you still intend to use. For previously mounted trees, call the handle returned by `render()` instead.
+
+```js
+const candidate = html`<main>${pageTitle}</main>`;
+if (isCurrentNavigation()) render(candidate, outlet, false);
+else discardRenderCandidate(candidate);
 ```
 
 ### setGlobalSchedule
@@ -94,13 +195,15 @@ Will enable/disable the schedule logic for `render` and <em>DOM Updates</em>. In
 
 args: `boolean`<br>
 
-Will enable/disable the reuse of Elements in the diffing phase of `render`. Intern value defaults to `true`.
+Controls element reuse during `render()` diffing. Defaults to `true`. Reuse retains node identity and refreshes compatible event callbacks. Traditional DOM moves can still reset browser-managed state such as focus or an open popover.
 
 ### setInsertDiffing
 
 args: `boolean`<br>
 
-If enabled, it will insert the new DOM Tree to the DOM before diffing. This will asssure that reused Elements will not lose their state (e.g. `<video>` in <em>Chrome</em>. Intern value defaults to `false`.
+Connects the incoming tree before diffing. With a connected element target and native `moveBefore()` support, Hydro can move reused descendants without losing focus or open popovers. Unsupported browsers and other targets use traditional moves. Defaults to `false`.
+
+Custom elements without `connectedMoveCallback()` can still run disconnect and reconnect hooks during a native move. If those hooks recreate the element's contents, preserving the host does not preserve its inputs or focus. Traditional moves, including the fallback used by keyed `view()`, can also reconnect custom elements.
 
 ### setReactivity
 
@@ -120,11 +223,15 @@ setReactivity(template);
 #### Example 2 (with event)
 
 ```js
-// <p id="value" onclick="placeholder">{{value}}</p> in HTML
+// <button id="value" type="button" onclick="placeholder">{{value}}</button> in HTML
 const template = $("#value")!;
 hydro.value = "Hello World";
 setReactivity(template, { placeholder: () => console.log("clicked") }); // placeholder should be unique
 ```
+
+### getAttributeBindings
+
+`getAttributeBindings(element)` returns a read-only snapshot with one `{ attribute, source }` record per tracked binding on that element, or `[]` if there are none. `attribute` can be `undefined` for an object spread. `source` is the associated `reactive()` object handle when available; bindings backed by scalar or named `hydro` state may have no source. This does not inspect descendants or create any bindings.
 
 ### onRender
 
@@ -152,7 +259,7 @@ args:
 - elem (`ReturnType<typeof html>`)
 - ...args for passed `function`
 
-Calls the passed in `function` with `...args`, after the Element is being diffed out by `render` or removed by `unmount`;
+Calls the function when Hydro removes the element or discards its unmounted render candidate. For cleanup that should run only if setup ran, use `onMount`.
 
 #### Example
 
@@ -162,6 +269,24 @@ onCleanup(() => console.log("removed elem"), elem);
 const unmount = render(elem);
 unmount();
 ```
+
+### onMount
+
+Register `onMount(setup, element)` before rendering an element. After `render()` or `view()` inserts it into the browser DOM, `setup` receives the actual element and can return a disposer. A discarded or cancelled candidate runs neither. With default connectivity handling, Hydro runs the disposer once on replacement or unmount, including when you call the unmount handle after native removal. Server renders do not run setup.
+
+On reuse, the mounted setup stays active if the candidate registered the same setup function references in the same order. Different setup functions prevent reuse, so stale resources are disposed and fresh ones are set up. Existing `onRender` and `onCleanup` callbacks keep their independent behavior. For refreshed event handlers on reused nodes, read `event.currentTarget` instead of closing over the element built for that render.
+
+```js
+const button = document.createElement("button");
+onMount((element) => {
+  const observer = new ResizeObserver(() => console.log(element.offsetWidth));
+  observer.observe(element);
+  return () => observer.disconnect();
+}, button);
+const unmount = render(button);
+```
+
+See [Cancellable Reads](docs/cancellable-reads.md) for a request that follows an element's lifetime.
 
 ### onTreeChange
 
@@ -254,6 +379,8 @@ observe(person.name, (newValue) => console.log(`Name changed to ${newValue}`));
 person.name.setter("Definitely not Steve"); // Change the value
 ```
 
+In JavaScript, `person.name("Definitely not Steve")` also writes the nested path. Use `.setter()` for the typed nested form in TypeScript.
+
 ### unobserve
 
 args:
@@ -267,18 +394,18 @@ Removes all observers from the reactive Proxy. This will not be called recursive
 args: `function`
 returns: a stop `function`
 
-This works similarly to Vue3 watchEffect:
-To apply and automatically re-apply a side effect based on reactive state, we can use the watchEffect method. It runs a function immediately while reactively tracking its dependencies and re-runs it whenever the dependencies are changed.
+`watchEffect` runs immediately and subscribes to reactive values read synchronously during that first run. Reads after `await` do not become dependencies, and subsequent runs use the original subscriptions. Call the returned stop function to unsubscribe.
 
 #### Example
 
 ```js
 const count = reactive(0);
-watchEffect(() => console.log(getValue(count)));
+const stop = watchEffect(() => console.log(getValue(count)));
 // -> logs 0
 
 count(1);
 // -> logs 1
+stop();
 ```
 
 ### getValue
@@ -340,7 +467,7 @@ setTimeout(() => toggleValue(false), 1e3); // Will re-validate the ternary after
 ### hydro
 
 The actual Proxy in the library. This cannot be used with `getValue`, `observe`, `ternary` or `unset` but it offers the same functionality in a different manner.
-<br><em> Special behaviour for promises: the library will await promises and will set its value to the unwrapped value. If the Promise rejects, the value will be unset.</em>
+<br><em>Special behaviour for promises: only the promise still assigned to a key can publish its result or unset that key on rejection. Later assignments and `unset()` invalidate earlier promises. This also applies to values created with `reactive()`.</em>
 <br><em> Special behaviour for null: null will delete all properties and observer for a value</em>
 
 properties:<br>
@@ -360,23 +487,42 @@ render(html`<span>{{ fruit }}</span>`);
 
 ### view
 
-Render the elements whenever the data changes. It will handle the operation for deletion, addition, swapping etc. This defaults to a non-keyed solution but it can be changed by calling `setReuseElements` with false.
+Render the elements whenever the data changes. The default three-argument call retains its positional behavior and responds to the existing `setReuseElements` setting. Pass `{ key }` as a fourth argument to opt into keyed reconciliation.
 
 args:
 
-- root: `string` (CSS selector)<br>
+- root: `Element` or `string` (document CSS selector)<br>
 - data: `ReturnType<typeof reactive>`<br>
 - renderFunction: `function`, args: item: `any`, i: `number`<br>
 
 #### Example
 
-```js
+```jsx
+// #table-rows is the table's <tbody>.
 const data = reactive([{ id: 4, label: "Red Onions" }]);
-view(".table", data, (item, i) => (
+view("#table-rows", data, (item, index) => (
   <tr>
-    Reactive: {data[i].id}, Non-reactive: {item.id}
+    <td>{data[index].id}</td>
+    <td>{item.label}</td>
   </tr>
 ));
+```
+
+Pass the element directly for a root inside a shadow tree. Keep the unmount handle for renders inside that tree and call it when the host disconnects; native disconnection does not run Hydro cleanup.
+
+In keyed mode, provide a unique key and return one element per item. A detached root starts its view when Hydro renders it. For native insertion, call `view()` after connecting the root. Assign a new array to reorder. A row is retained when its key and item reference are unchanged; replacing the item renders a new row. Render from `item` rather than binding to `data[index]`: the row keeps its identity as it moves. The keyed view stops observing on unmount without deleting the data you passed in.
+
+Keyed moves use `moveBefore()` where available. See [the custom-element lifecycle caveat](#setinsertdiffing) before relying on moves to preserve a component's internal state.
+
+```js
+const rows = reactive([
+  { id: 1, label: "First" },
+  { id: 2, label: "Second" },
+]);
+view("#rows", rows, (item) => html`<li>${item.label}</li>`, {
+  key: (item) => item.id,
+});
+rows(getValue(rows).slice().reverse());
 ```
 
 ### emit
@@ -395,9 +541,12 @@ Emits an event from the EventTarget <em>who</em>. This event bubbles by default.
 ```js
 render(
   html`<div onfav=${({ detail: cake }) => console.log(cake)}>
-    <p onclick=${({ target }) => emit("fav", "Cheesecake", target)}>
-      Click to emit your favorite cake 🍰
-    </p>
+    <button
+      type="button"
+      onclick=${({ currentTarget }) => emit("fav", "Cheesecake", currentTarget)}
+    >
+      Choose cheesecake
+    </button>
   </div>`,
 );
 ```
@@ -408,19 +557,23 @@ render(
 // With event options
 render(
   html`<div onfav=${({ detail: cake }) => console.log(cake)}>
-    <p
+    <button
+      type="button"
       onclick=${{
         options: {
           once: true,
         },
-        event: ({ target }) => emit("fav", "Strawberry Cake", target),
+        event: ({ currentTarget }) =>
+          emit("fav", "Strawberry Cake", currentTarget),
       }}
     >
-      Click to emit your favorite cake 🍰
-    </p>
+      Choose strawberry cake
+    </button>
   </div>`,
 );
 ```
+
+Hydro removes listeners declared in `html` on unmount or rebinding. Reusing an element with a compatible callback preserves the listener's position. For listeners you need to remove by native callback identity, register them with `addEventListener` directly.
 
 ### \$
 
@@ -434,9 +587,27 @@ Shortcut for `querySelectorAll`.
 
 An object with internal data / functions for testing or deeper dives for developers. This only includes a `compare` function for DOM Elements at the moment.
 
+### Development Diagnostics
+
+Import `traceUpdates` from `hydro-js/debug` to measure an explicit synchronous update. It records a `hydro:<label>` User Timing entry, counts Hydro tree changes under the root and attribute changes on opted-in elements, and warns above `slowMs` (16 ms by default). It does not record native writes or work committed after the callback returns. Call `stop()` when finished, and omit the debug import from production code.
+
+```js
+import { traceUpdates } from "hydro-js/debug";
+
+const trace = traceUpdates(panel, { attributes: [status] });
+try {
+  trace.measure("refresh panel", () =>
+    render(nextContent, currentContent, false),
+  );
+} finally {
+  trace.stop();
+}
+```
+
 ### Attributes
 
 - bind: binds a piece of data to an element. This is only useful, when an element should be removed from the DOM, when the data is being set to null.
+- `two-way`: binds a native form control to a reactive value. For `<select multiple>`, use an array of option values. User changes produce a string array in option order; assigning `[]` clears the selection.
 
 #### Example
 
@@ -449,6 +620,8 @@ setTimeout(() => unset(data), 1000); // will remove the element
 ### SSR
 
 For Integrations, please refer here: https://github.com/Krutsch/hydro-js-integrations
+
+After serializing an isolated server DOM, call `disposeServerRenders()` to run its pending render cleanups. The registry belongs to the Hydro module instance, so do not dispose it while another render sharing that instance still needs its nodes.
 
 ## Further
 

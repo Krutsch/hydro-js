@@ -4,6 +4,7 @@ import {
   getValue,
   onCleanup,
   reactive,
+  render,
   setGlobalSchedule,
   setReuseElements,
   ternary,
@@ -21,7 +22,8 @@ type OperationName =
   | "remove row"
   | "create many rows"
   | "append rows to large table"
-  | "clear rows";
+  | "clear rows"
+  | "re-render, one row changed";
 
 type Row = { id: number; label: string };
 
@@ -40,9 +42,17 @@ type PerfApp = {
   idAt: (index: number) => string;
   labelAt: (index: number) => string;
   dispose: () => void;
+  // Only the direct apps expose this: render() the given rows over the mounted
+  // ones, so the library diffs them and reuses the equal rows (treeDiff).
+  rerender?: (rows: Row[]) => void;
   // Only the reactive `view` apps expose this: it lets the keyed-ness check drive
   // the framework's own swap/remove and inspect DOM node identity afterwards.
   keyed?: KeyedProbe;
+};
+
+type DirectPerfApp = PerfApp & {
+  tbody: HTMLTableSectionElement;
+  sweep?: () => void;
 };
 
 type KeyedProbe = {
@@ -382,27 +392,125 @@ const operations: Operation[] = [
   },
 ];
 
-// Real usage always has a discrete gap between operations (paint/idle between
-// clicks) in which the library's own deferred/scheduled work (e.g. view()'s
-// resetViewRows cleanup) gets a chance to run. setTimeout(0) and
-// scheduler.postTask are different task queues with no guaranteed relative
-// order, so a plain setTimeout yield isn't reliably "after" a previously
-// posted scheduler task. Yield via the exact same mechanism/priority the
-// library's own schedule() uses instead - same-priority scheduler.postTask
-// tasks run FIFO, so this reliably waits for a prior one to have already run.
+// render(next, mounted) diffs a re-rendered list against the mounted one. Kept
+// out of `operations`: view() updates through its data instead, and
+// createDirectTablePerfTrials hands `operations` to external apps (rust-mock)
+// that implement no re-render.
+const diffOperations: Operation[] = [
+  {
+    name: "re-render, one row changed",
+    rows: (config) => config.rows,
+    setup: (app, data) => app.run(data.base),
+    run: (app, data) => app.rerender!(withOneRowChanged(data.base)),
+    verify: (app, data) =>
+      app.rowCount() === data.base.length &&
+      app.firstId() === "1" &&
+      app.labelAt(data.base.length >> 1).endsWith(" !!!"),
+  },
+];
+
+function withOneRowChanged(rows: Row[]) {
+  const middle = rows.length >> 1;
+  return rows.map((row, index) =>
+    index === middle ? { ...row, label: `${row.label} !!!` } : row,
+  );
+}
+
+// Drain prior render and cleanup tasks between trials. A user-blocking
+// barrier can overtake background cleanup and charge that work to the next
+// operation when the pending cleanup limit is reached.
 function yieldToScheduler(): Promise<void> {
-  return new Promise((resolve) => {
-    if ("scheduler" in window) {
-      // @ts-ignore
-      window.scheduler.postTask(() => resolve(), { priority: "user-blocking" });
-    } else {
-      // @ts-ignore
-      window.requestIdleCallback(() => resolve());
+  const scheduler = (
+    window as Window & {
+      scheduler?: {
+        postTask(
+          callback: () => void,
+          options: { priority: string },
+        ): Promise<void>;
+      };
     }
-  });
+  ).scheduler;
+  return typeof scheduler?.postTask === "function"
+    ? scheduler.postTask(() => undefined, { priority: "background" })
+    : new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
 let hostId = 0;
+
+function measurePerfTrial(
+  operation: Operation,
+  data: SampleData,
+  app: PerfApp,
+  now: () => number,
+  cleanup: () => void,
+) {
+  operation.setup?.(app, data);
+  cleanup();
+  const start = now();
+  operation.run(app, data);
+  const elapsed = now() - start;
+  return { elapsed, ok: operation.verify(app, data) };
+}
+
+export function createDirectTablePerfTrials(deps: PerfDeps = {}) {
+  const config: Required<PerfConfig> = { ...configDefaults, ...deps };
+  const now = deps.now ?? (() => performance.now());
+  const cleanup = deps.cleanup ?? (() => undefined);
+  setGlobalSchedule(false);
+  setReuseElements(false);
+
+  return operations.map((operation) => ({
+    operation: operation.name,
+    rows: operation.rows(config),
+    async sample(
+      implementation: "html" | "h" | (() => DirectPerfApp),
+      seed: number,
+    ) {
+      const data = createSampleData(config, seed);
+      const app =
+        typeof implementation === "function"
+          ? implementation()
+          : implementation === "html"
+            ? createHtmlApp()
+            : createHApp();
+      try {
+        const { elapsed, ok } = measurePerfTrial(
+          operation,
+          data,
+          app,
+          now,
+          cleanup,
+        );
+        if (!ok) throw new Error(`Unexpected state after ${operation.name}`);
+        let sweep = 0;
+        if (app.sweep) {
+          const start = now();
+          app.sweep();
+          sweep = now() - start;
+        }
+        const state = Array.from({ length: app.rowCount() }, (_, index) => [
+          app.idAt(index),
+          app.labelAt(index),
+          app.rowClass(index),
+        ]);
+        const row = app.tbody.rows[0];
+        return { elapsed, sweep, state, shape: row ? elementShape(row) : [] };
+      } finally {
+        app.dispose();
+        cleanup();
+        await yieldToScheduler();
+      }
+    },
+  }));
+}
+
+function elementShape(element: Element): unknown[] {
+  return [
+    element.localName,
+    Array.from(element.attributes, (attr) => [attr.name, attr.value]).sort(),
+    Array.from(element.children, elementShape),
+  ];
+}
 
 export async function runPerfScenarios(
   deps: PerfDeps = {},
@@ -423,7 +531,11 @@ export async function runPerfScenarios(
   ];
 
   for (const [impl, createApp] of impls) {
-    for (const operation of operations) {
+    const implOperations =
+      impl === "html" || impl === "h"
+        ? [...operations, ...diffOperations]
+        : operations;
+    for (const operation of implOperations) {
       const samples: number[] = [];
       let ok = true;
       const totalRuns = config.warmups + config.repeats;
@@ -431,14 +543,10 @@ export async function runPerfScenarios(
       for (let i = 0; i < totalRuns; i++) {
         const data = createSampleData(config, i + 1);
         const app = createApp();
-        operation.setup?.(app, data);
         // Settle GC *before* the timed region so a collection triggered by the
         // previous iteration does not land inside this measurement.
-        cleanup();
-        const start = now();
-        operation.run(app, data);
-        const elapsed = now() - start;
-        ok = operation.verify(app, data) && ok;
+        const trial = measurePerfTrial(operation, data, app, now, cleanup);
+        ok = trial.ok && ok;
         app.dispose();
         cleanup();
         // Real usage always has a discrete gap between operations (paint/idle
@@ -449,7 +557,7 @@ export async function runPerfScenarios(
         // cleanup and trips its own safety-valve mid-benchmark.
         await yieldToScheduler();
 
-        if (i >= config.warmups) samples.push(elapsed);
+        if (i >= config.warmups) samples.push(trial.elapsed);
       }
 
       results.push({
@@ -818,6 +926,39 @@ export function toPerfBaseline(report: PerfReport): PerfBaseline {
   };
 }
 
+function indexBaselineCases<Entry>(
+  baseline: Entry[],
+  results: Entry[],
+  keyOf: (entry: Entry) => string,
+  label: string,
+) {
+  const before = new Map<string, Entry>();
+  const seen = new Set<string>();
+  const failures: string[] = [];
+
+  for (const entry of baseline) {
+    const key = keyOf(entry);
+    if (before.has(key)) {
+      failures.push(`${label} duplicate baseline case: ${key}`);
+    }
+    before.set(key, entry);
+  }
+  for (const entry of results) {
+    const key = keyOf(entry);
+    if (seen.has(key)) failures.push(`${label} duplicate run case: ${key}`);
+    if (!before.has(key)) {
+      failures.push(`${label} case missing from baseline: ${key}`);
+    }
+    seen.add(key);
+  }
+  for (const key of before.keys()) {
+    if (!seen.has(key)) failures.push(`${label} case missing from run: ${key}`);
+  }
+  if (!before.size && !seen.size) failures.push(`${label} has no cases`);
+
+  return { before, failures };
+}
+
 // Compare on minMs. A regression only counts when the new best sample is slower
 // than the baseline best by more than `tolerancePct` – below that it is noise.
 export function diffPerf(
@@ -858,12 +999,14 @@ export function diffPerf(
     };
   }
 
-  const before = new Map(
-    baseline.entries.map((e) => [`${e.impl}|${e.operation}`, e]),
+  const { before, failures } = indexBaselineCases(
+    baseline.entries,
+    report.results,
+    (entry) => `${entry.impl}|${entry.operation}`,
+    "performance",
   );
   const deltas: PerfDelta[] = [];
   let firstPaintDeltas: FirstPaintDelta[] = [];
-  const failures: string[] = [];
   for (const r of report.results) {
     const base = before.get(`${r.impl}|${r.operation}`);
     if (!base) continue;
@@ -900,6 +1043,10 @@ export function diffPerf(
     );
     firstPaintDeltas = firstPaintDiff.deltas;
     failures.push(...firstPaintDiff.failures);
+  } else if (report.firstPaint || baseline.firstPaint) {
+    failures.push(
+      `first-paint comparison missing from ${report.firstPaint ? "baseline" : "run"}`,
+    );
   }
 
   return { deltas, firstPaintDeltas, failures };
@@ -953,9 +1100,13 @@ export function diffFirstPaint(
   tolerancePct = 25,
 ): { deltas: FirstPaintDelta[]; failures: string[] } {
   const minAbsoluteRegressionMs = 20;
-  const before = new Map(baseline.entries.map((entry) => [entry.impl, entry]));
+  const { before, failures } = indexBaselineCases(
+    baseline.entries,
+    report.results,
+    (entry) => entry.impl,
+    "first-paint",
+  );
   const deltas: FirstPaintDelta[] = [];
-  const failures: string[] = [];
 
   for (const result of report.results) {
     const base = before.get(result.impl);
@@ -1023,21 +1174,21 @@ function createDataBuilder(seed: number) {
   };
 }
 
-function createHtmlApp(): PerfApp {
+function createHtmlApp(): DirectPerfApp {
   const { table, tbody } = createTable();
   let selectedRow: HTMLTableRowElement | null = null;
 
-  const selectRow = (row: HTMLTableRowElement) => {
+  const selectRow = (event: Event) => {
+    const row = (event.currentTarget as Element).closest("tr")!;
     if (selectedRow) selectedRow.className = "";
     selectedRow = row;
     selectedRow.className = "danger";
   };
-  const createRow = (row: Row) => {
-    let tr!: HTMLTableRowElement;
-    tr = html`<tr>
+  const createRow = (row: Row) =>
+    html`<tr>
       <td class="col-md-1">${row.id}</td>
       <td class="col-md-4">
-        <a onclick=${() => selectRow(tr)}>${row.label}</a>
+        <a onclick=${selectRow}>${row.label}</a>
       </td>
       <td class="col-md-1">
         <a
@@ -1046,34 +1197,28 @@ function createHtmlApp(): PerfApp {
       </td>
       <td class="col-md-6"></td>
     </tr>` as HTMLTableRowElement;
-    return tr;
-  };
 
   return createDirectApp(table, tbody, createRow, () => {
     selectedRow = null;
   });
 }
 
-function createHApp(): PerfApp {
+function createHApp(): DirectPerfApp {
   const { table, tbody } = createTable();
   let selectedRow: HTMLTableRowElement | null = null;
 
-  const selectRow = (row: HTMLTableRowElement) => {
+  const selectRow = (event: Event) => {
+    const row = (event.currentTarget as Element).closest("tr")!;
     if (selectedRow) selectedRow.className = "";
     selectedRow = row;
     selectedRow.className = "danger";
   };
-  const createRow = (row: Row) => {
-    let tr!: HTMLTableRowElement;
-    tr = h(
+  const createRow = (row: Row) =>
+    h(
       "tr",
       null,
       h("td", { class: "col-md-1" }, String(row.id)),
-      h(
-        "td",
-        { class: "col-md-4" },
-        h("a", { onclick: () => selectRow(tr) }, row.label),
-      ),
+      h("td", { class: "col-md-4" }, h("a", { onclick: selectRow }, row.label)),
       h(
         "td",
         { class: "col-md-1" },
@@ -1088,8 +1233,6 @@ function createHApp(): PerfApp {
       ),
       h("td", { class: "col-md-6" }),
     ) as HTMLTableRowElement;
-    return tr;
-  };
 
   return createDirectApp(table, tbody, createRow, () => {
     selectedRow = null;
@@ -1101,13 +1244,18 @@ function createDirectApp(
   tbody: HTMLTableSectionElement,
   createRow: (row: Row) => HTMLTableRowElement,
   resetSelected: () => void,
-): PerfApp {
+): DirectPerfApp {
   const clear = () => {
     tbody.textContent = "";
     resetSelected();
   };
 
   return {
+    get tbody() {
+      return tbody;
+    },
+    // rerender() replaces the <tbody>, so the readers follow the current one.
+    ...readTablePerfDom(() => tbody),
     run(rows) {
       clear();
       tbody.append(...rows.map(createRow));
@@ -1115,14 +1263,24 @@ function createDirectApp(
     add(rows) {
       tbody.append(...rows.map(createRow));
     },
+    rerender(rows) {
+      const next = document.createElement("tbody");
+      next.id = tbody.id;
+      next.append(...rows.map(createRow));
+      // The scenarios run with reuse off, which skips diffing entirely.
+      setReuseElements(true);
+      try {
+        render(next, tbody, false);
+      } finally {
+        setReuseElements(false);
+      }
+      tbody = next;
+    },
     updateEvery10th() {
       for (let i = 0; i < tbody.children.length; i += 10) {
         const link = getRow(tbody, i)?.querySelector("a");
         if (link) link.textContent += " !!!";
       }
-    },
-    select(index) {
-      getRow(tbody, index)?.querySelector("a")?.dispatchEvent(clickEvent());
     },
     swap(i, j) {
       const first = getRow(tbody, i);
@@ -1137,13 +1295,24 @@ function createDirectApp(
       getRow(tbody, index)?.remove();
     },
     clear,
-    rowCount: () => tbody.children.length,
-    selectedCount: () => tbody.querySelectorAll("tr.danger").length,
-    rowClass: (index) => getRow(tbody, index)?.className ?? "",
-    firstId: () => firstCellText(tbody),
-    idAt: (index) => rowId(tbody, index),
-    labelAt: (index) => rowLabel(tbody, index),
     dispose: () => table.remove(),
+  };
+}
+
+export function readTablePerfDom(
+  table: HTMLTableSectionElement | (() => HTMLTableSectionElement),
+) {
+  const body = typeof table === "function" ? table : () => table;
+  return {
+    select(index: number) {
+      getRow(body(), index)?.querySelector("a")?.dispatchEvent(clickEvent());
+    },
+    rowCount: () => body().children.length,
+    selectedCount: () => body().querySelectorAll("tr.danger").length,
+    rowClass: (index: number) => getRow(body(), index)?.className ?? "",
+    firstId: () => firstCellText(body()),
+    idAt: (index: number) => rowId(body(), index),
+    labelAt: (index: number) => rowLabel(body(), index),
   };
 }
 
@@ -1327,7 +1496,7 @@ function clickEvent() {
 }
 
 function median(values: number[]) {
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = values.toSorted((left, right) => left - right);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2
     ? sorted[middle]
@@ -1337,7 +1506,7 @@ function median(values: number[]) {
 // Interquartile range as a percentage of the median: a compact noise gauge.
 function spread(values: number[]) {
   if (values.length < 2) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = values.toSorted((left, right) => left - right);
   const at = (p: number) =>
     sorted[Math.min(sorted.length - 1, Math.round(p * (sorted.length - 1)))];
   const med = median(values);

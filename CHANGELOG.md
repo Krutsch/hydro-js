@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.0.0 2026-12-03
+
+### Breaking Changes
+
+- `html()` registers a stable listener object so it can refresh handlers on reused elements. Calling `removeEventListener()` with the original template callback no longer removes it. For listeners you need to remove yourself, omit the template handler and register the callback natively on the mounted element. See the [upgrade example](README.md#upgrading-from-1x).
+- Two-way bindings on `<select multiple>` now write an array of selected option values, including `[]` for no selection, instead of a single string. A bound array controls all selected options.
+
+### Added
+
+- `onMount(setup, element)` pairs setup on a committed browser element with a disposer that runs on teardown.
+- `view()` accepts an `Element` or a selector. An optional fourth argument, `{ key }`, preserves rows with unchanged keys and item references while minimizing moves. Three-argument calls still use positional rendering.
+- `discardRenderCandidate()` releases bindings and tracked listeners for an owned detached tree that will not be rendered.
+- `createHTMLTag()` accepts a caller-owned Trusted Types policy or options for tag-local reactivity and policy. Hydro does not install a default policy.
+- `getAttributeBindings()` exposes attribute names and their associated reactive sources without exposing internal binding records.
+- `hydro-js/debug` is an optional entry point for scoped update timings and DOM-write counts.
+- The package ships a minified ESM build at `dist/library.min.js` alongside the existing entry point.
+- The [cancellable reads recipe](docs/cancellable-reads.md) shows how to abort superseded requests and clean up on unmount using existing APIs.
+
+### Fixes and Changes
+
+- Preserve bindings, observers, two-way inputs, and source lookup when reactive objects or arrays are replaced, and keep adjacent reactive text and attribute bindings aligned as values change.
+- Ignore stale promise results and rejections after reassignment or `unset()`.
+- Refresh `html()` and JSX event handlers on reused elements without replacing the node.
+- Cancel pending renders when their unmount handles are called. After native DOM removal, the saved handle still runs cleanup. Discarded and replaced nodes release their reactive bindings.
+- Direct nested reactive calls write to their own path instead of replacing their parent. `.setter()` remains supported.
+- With `setInsertDiffing(true)`, connected element targets use `moveBefore()` where supported to preserve state such as focus and open popovers. Other targets and browsers fall back to traditional moves.
+
+### Performance and Tests
+
+- Speed up template rendering, element reuse, and subtree cleanup. Cache plain quoted attributes with multiple interpolations and index candidates for large DOM diffs without skipping exact equality.
+- Give small deferred view cleanup batches background priority without changing render priority.
+- Reject incomplete or duplicate workload and first-paint cases in benchmark baselines.
+
 ## 1.10.3 2026-11-09
 
 - fix: initialize the custom element registry for Firefox 159 template parsing

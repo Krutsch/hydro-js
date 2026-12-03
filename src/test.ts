@@ -13,6 +13,7 @@ import {
   getValue,
   onRender,
   onCleanup,
+  onMount,
   onAttributeChange,
   onTreeChange,
   internals,
@@ -346,9 +347,11 @@ export function registerTestSuite(
           const spread = html`<hydro-html-component
             ${props}
           ></hydro-html-component>` as HTMLElement;
-          const row = html`<tr><td>
-            <hydro-html-component value=${value}></hydro-html-component>
-          </td></tr>` as HTMLTableRowElement;
+          const row = html`<tr>
+            <td>
+              <hydro-html-component value=${value}></hydro-html-component>
+            </td>
+          </tr>` as HTMLTableRowElement;
           const unmountFirst = render(first);
           const unmountSecond = render(second);
           const unmountNested = render(nested);
@@ -990,6 +993,34 @@ export function registerTestSuite(
           );
         });
 
+        it("binds every selection in a native multiple select", () => {
+          const values = reactive(["one", "two"]);
+          const select = html`<select multiple two-way=${values}>
+            <option value="one">One</option>
+            <option value="two">Two</option>
+            <option value="three">Three</option>
+          </select>` as HTMLSelectElement;
+          const unmount = render(select, "", false);
+          const selected = () =>
+            Array.from(select.options)
+              .filter((option) => option.selected)
+              .map((option) => option.value)
+              .join(",");
+          try {
+            if (selected() !== "one,two") return false;
+            values(["three"]);
+            if (selected() !== "three") return false;
+            select.options[0].selected = true;
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+            if (getValue(values).join(",") !== "one,three") return false;
+            values([]);
+            return selected() === "";
+          } finally {
+            unmount();
+            unset(values);
+          }
+        });
+
         it("works with different events on one element", () => {
           let a, b, c;
           const elem = html`<p
@@ -1127,6 +1158,49 @@ export function registerTestSuite(
           return internals.compare(elem1, elem2) === true;
         });
 
+        it("the same event function returns true", () => {
+          const handler = () => 2;
+          const elem1 = html`<p onclick=${handler}></p>` as Element;
+          const elem2 = html`<p onclick=${handler}></p>` as Element;
+          return internals.compare(elem1, elem2) === true;
+        });
+
+        if (runtime === "browser") {
+          it("preserves passive and abort options when refreshing a listener", () => {
+            const controller = new window.AbortController();
+            const calls: string[] = [];
+            const makeButton = (label: string) =>
+              html`<button
+                onclick=${{
+                  event: (event: Event) => {
+                    calls.push(label);
+                    event.preventDefault();
+                  },
+                  options: { passive: true, signal: controller.signal },
+                }}
+              ></button>` as HTMLButtonElement;
+            const first = makeButton("old");
+            const next = makeButton("new");
+            const unmount = render(first, "", false);
+            const unmountNext = render(next, first, false);
+
+            try {
+              const click = new window.Event("click", { cancelable: true });
+              first.dispatchEvent(click);
+              controller.abort();
+              first.click();
+              return (
+                first.isConnected &&
+                !click.defaultPrevented &&
+                calls.join(",") === "new"
+              );
+            } finally {
+              unmount();
+              unmountNext();
+            }
+          });
+        }
+
         it("same lifecycle hooks return true", () => {
           const fn1 = () => 2;
           const fn2 = () => 2;
@@ -1226,6 +1300,42 @@ export function registerTestSuite(
 
           setTimeout(unmount);
           return document.body.querySelectorAll("*").length === elemCount;
+        });
+
+        it("releases a discarded candidate's bindings when the target is missing", () => {
+          const elemCount = document.body.querySelectorAll("*").length;
+          const value = reactive("what");
+          const incoming = html`<p>${value}</p>` as Element;
+          const text = incoming.firstChild as Text;
+          const unmount = render(incoming, "#doesNotExist", false);
+          const released = !internals.allNodeChanges.has(text);
+
+          unmount();
+          unset(value);
+          return (
+            released && document.body.querySelectorAll("*").length === elemCount
+          );
+        });
+
+        it("preserves a detached child's bindings when render has no target", () => {
+          const value = reactive("before");
+          let clicks = 0;
+          const child = html`<button onclick=${() => clicks++}>
+            ${value}
+          </button>` as HTMLButtonElement;
+          const parent = document.createElement("section");
+          parent.append(child);
+          render(child, "#missing-child-target", false)();
+          const unmount = render(parent, "", false);
+
+          try {
+            value("after");
+            child.click();
+            return child.textContent?.trim() === "after" && clicks === 1;
+          } finally {
+            unmount();
+            unset(value);
+          }
         });
 
         it("elem is DocumentFragment, no where", () => {
@@ -1417,6 +1527,421 @@ export function registerTestSuite(
           setReuseElements(true);
 
           return trackedWhileMounted && releasedOnUnmount && releasedOnReplace;
+        });
+
+        it("releases root and nested bindings in a detached subtree", () => {
+          const value = reactive("tracked");
+          let clicks = 0;
+          const root = html`<section title=${value}>
+            ${value}
+            <div>
+              <button title=${value} onclick=${() => clicks++}>${value}</button>
+            </div>
+            ${value}
+          </section>` as Element;
+          const button = root.querySelector("button")!;
+          const nodes = [
+            root,
+            root.firstChild as Text,
+            button,
+            button.firstChild as Text,
+            root.lastChild as Text,
+          ];
+          const unmount = render(root, "", false);
+          const tracked = nodes.every((node) =>
+            internals.allNodeChanges.has(node),
+          );
+          button.dispatchEvent(new window.Event("click"));
+          const firedBeforeUnmount = clicks === 1;
+
+          unmount();
+          const released = nodes.every(
+            (node) => !internals.allNodeChanges.has(node),
+          );
+          button.dispatchEvent(new window.Event("click"));
+          unset(value);
+          return tracked && released && firedBeforeUnmount && clicks === 1;
+        });
+
+        it("cleans up a mounted fragment after native removal", () => {
+          const value = reactive("tracked");
+          let clicks = 0;
+          let cleanups = 0;
+          const fragment = html`${value}<button onclick=${() => clicks++}>
+              ${value}
+            </button>` as DocumentFragment;
+          const text = fragment.firstChild as Text;
+          const button = fragment.lastChild as HTMLButtonElement;
+          const buttonText = button.firstChild as Text;
+          onCleanup(() => cleanups++, text);
+          const unmount = render(fragment, "", false);
+          const unmountButton = render(button, button, false);
+          onCleanup(() => {
+            cleanups++;
+            unmountButton();
+          }, button);
+          const mounted = text.isConnected && button.isConnected;
+
+          text.remove();
+          button.remove();
+          button.dispatchEvent(new window.Event("click"));
+          const retained =
+            internals.allNodeChanges.has(text) &&
+            internals.allNodeChanges.has(buttonText) &&
+            cleanups === 0;
+
+          unmount();
+          unmount();
+          button.dispatchEvent(new window.Event("click"));
+          const released =
+            !internals.allNodeChanges.has(text) &&
+            !internals.allNodeChanges.has(buttonText);
+          unset(value);
+          return (
+            mounted && retained && released && clicks === 1 && cleanups === 2
+          );
+        });
+
+        it("does not clean up a render that never connected", () => {
+          const value = reactive("tracked");
+          const text = html`${value}` as Text;
+          let cleanups = 0;
+          onCleanup(() => cleanups++, text);
+
+          render(text, document.createElement("p"), false)();
+          const preserved =
+            !text.isConnected &&
+            internals.allNodeChanges.has(text) &&
+            cleanups === 0;
+          render(text, "", false)();
+          unset(value);
+          return preserved && cleanups === 1;
+        });
+
+        it("preserves live diffed children when unmounting a former parent", () => {
+          const value = reactive("tracked");
+          const original = html`<main>
+            <strong>${value}</strong>
+          </main>` as Element;
+          const reused = original.firstElementChild!;
+          const text = reused.firstChild as Text;
+          const unmountOriginal = render(original, "", false);
+          const replacement = html`<article>
+            <strong>${value}</strong>
+          </article>` as Element;
+          const unmountReplacement = render(replacement, original, false);
+
+          unmountOriginal();
+          const preserved =
+            reused.isConnected &&
+            replacement.firstElementChild === reused &&
+            internals.allNodeChanges.has(text);
+          unmountReplacement();
+          unset(value);
+          return preserved;
+        });
+
+        it("releases a reactive text root when diffing an element over it", () => {
+          const value = reactive("replaced");
+          const text = html`${value}` as Text;
+          const unmountText = render(text, "", false);
+          const tracked = internals.allNodeChanges.has(text);
+          const replacement = html`<p>next</p>`;
+          const unmount = render(replacement, text, false);
+          const replaced = replacement.isConnected && !text.isConnected;
+          const released = !internals.allNodeChanges.has(text);
+          unmount();
+          unmountText();
+          unset(value);
+          return tracked && replaced && released;
+        });
+
+        it("releases discarded reactive children of a consumed fragment", () => {
+          const value = reactive("replaced");
+          const fragment = html`<aside></aside>
+            <p>${value}</p>` as DocumentFragment;
+          const discarded = fragment.lastChild!;
+          const text = discarded.firstChild as Text;
+          const unmountFragment = render(fragment, "", false);
+          const tracked = internals.allNodeChanges.has(text);
+          const unmount = render(html`<article></article>`, fragment, false);
+          const released = !internals.allNodeChanges.has(text);
+          const removed = !discarded.isConnected;
+          unmount();
+          unmountFragment();
+          unset(value);
+          return tracked && removed && released;
+        });
+
+        it("releases a discarded equal render without touching the mounted element", () => {
+          const value = reactive("same");
+          const make = () => html`<p>${value}</p>` as Element;
+          const original = make();
+          const incoming = make();
+          const incomingText = incoming.firstChild as Text;
+          const originalText = original.firstChild as Text;
+          const unmount = render(original, "", false);
+          let cleanups = 0;
+          const registerCleanup = (element: Element) =>
+            onCleanup(() => cleanups++, element);
+          registerCleanup(original);
+          registerCleanup(incoming);
+
+          render(incoming, original, false)();
+          const released = !internals.allNodeChanges.has(incomingText);
+          const preserved =
+            original.isConnected &&
+            !incoming.isConnected &&
+            internals.allNodeChanges.has(originalText);
+          unmount();
+          unset(value);
+          return released && preserved && cleanups === 2;
+        });
+
+        it("does not run render hooks for a discarded equal candidate", () => {
+          const original = html`<p>equal</p>`;
+          const incoming = html`<p>equal</p>`;
+          const unmount = render(original, "", false);
+          let rendered = 0;
+          let cleaned = 0;
+          const recordRender = () => rendered++;
+          const recordCleanup = () => cleaned++;
+          for (const node of [original, incoming]) {
+            onRender(recordRender, node);
+            onCleanup(recordCleanup, node);
+          }
+
+          try {
+            render(incoming, original, false)();
+            return original.isConnected && rendered === 0 && cleaned === 1;
+          } finally {
+            unmount();
+          }
+        });
+
+        if (runtime === "browser") {
+          it("pairs mount setup with the actual retained element", () => {
+            const calls: string[] = [];
+            const makeSetup = (label: string) => (node: HTMLButtonElement) => {
+              if (!node.isConnected) throw new Error("Setup before commit");
+              calls.push(`mount ${label}`);
+              const listener = (event: Event) => {
+                if (event.currentTarget === node) calls.push(`click ${label}`);
+              };
+              node.addEventListener("click", listener);
+              return () => {
+                node.removeEventListener("click", listener);
+                calls.push(`dispose ${label}`);
+              };
+            };
+            const firstSetup = makeSetup("first");
+            const button = (setup: typeof firstSetup) => {
+              const node = document.createElement("button");
+              onMount(setup, node);
+              return node;
+            };
+            const original = button(firstSetup);
+            const unmountOriginal = render(original, "", false);
+            const candidate = button(firstSetup);
+            render(candidate, original, false)();
+            original.click();
+
+            const firstWrapper = document.createElement("main");
+            original.before(firstWrapper);
+            firstWrapper.append(original);
+            const wrapper = html`<article>
+              ${button(firstSetup)}
+            </article>` as Element;
+            const unmountWrapper = render(wrapper, firstWrapper, false);
+            original.click();
+            const retained = wrapper.firstElementChild === original;
+            const replacement = button(makeSetup("second"));
+            const unmountReplacement = render(replacement, original, false);
+            replacement.click();
+            replacement.remove();
+            unmountReplacement();
+            unmountReplacement();
+            unmountWrapper();
+            unmountOriginal();
+            return (
+              retained &&
+              !candidate.isConnected &&
+              calls.join(",") ===
+                "mount first,click first,click first,dispose first,mount second,click second,dispose second"
+            );
+          });
+
+          it("keeps the replacement target in place when a descendant is equal", () => {
+            const original = html`<button>target</button>` as Element;
+            const unmountOriginal = render(original, "", false);
+            const wrapper = html`<article>
+              <button>target</button>
+            </article>` as Element;
+            const inner = wrapper.firstElementChild!;
+            const mounted: Element[] = [];
+            const disposed: Element[] = [];
+            const setup = (element: Element) => {
+              mounted.push(element);
+              return () => {
+                disposed.push(element);
+              };
+            };
+            onMount(setup, inner);
+            const unmountWrapper = render(wrapper, original, false);
+            const replaced = wrapper.isConnected && !original.isConnected;
+            const incoming = html`<button>target</button>` as Element;
+            onMount(setup, incoming);
+            const unmountIncoming = render(incoming, wrapper, false);
+            const entered =
+              incoming.isConnected &&
+              mounted[0] === inner &&
+              mounted[1] === incoming;
+            unmountIncoming();
+            unmountOriginal();
+            unmountWrapper();
+            return (
+              replaced &&
+              inner !== original &&
+              entered &&
+              disposed.length === 2 &&
+              disposed[0] === inner &&
+              disposed[1] === incoming
+            );
+          });
+
+          it("avoids pairwise comparisons for large changed DOM lists", () => {
+            const list = (tag: string, label: string) => {
+              const parent = document.createElement(tag);
+              for (let index = 0; index < 96; index++) {
+                const row = parent.appendChild(document.createElement("p"));
+                row.appendChild(document.createElement("span")).textContent =
+                  `${label} ${index}`;
+              }
+              return parent;
+            };
+            const previous = list("main", "old");
+            const next = list("article", "new");
+            const retained = previous.lastElementChild!;
+            retained.setAttribute("data-left", "left");
+            retained.setAttribute("data-right", "right");
+            const matching = next.firstElementChild!;
+            matching.firstElementChild!.textContent = "old 95";
+            matching.setAttribute("data-right", "right");
+            matching.setAttribute("data-left", "left");
+            const unmount = render(previous, "", false);
+            const prototype = window.Element.prototype;
+            const equal = prototype.isEqualNode;
+            let comparisons = 0;
+            prototype.isEqualNode = function (other) {
+              comparisons++;
+              return equal.call(this, other);
+            };
+            try {
+              const dispose = render(next, previous, false);
+              const result =
+                next.firstElementChild === retained && comparisons < 10;
+              dispose();
+              return result;
+            } finally {
+              prototype.isEqualNode = equal;
+              unmount();
+            }
+          });
+
+          it("reuses an indexed ancestor after a child moves out of it", () => {
+            const row = (value: string) =>
+              h("section", null, h("p", null, value));
+            const moved = h("p", null, "move") as Element;
+            const remaining = h("p", null, "stay") as Element;
+            const retained = h("section", null, moved, remaining) as Element;
+            const previous = h(
+              "main",
+              null,
+              retained,
+              row("stay"),
+              ...Array.from({ length: 39 }, (_, index) => row(`old ${index}`)),
+            );
+            const next = h(
+              "article",
+              null,
+              row("unmatched"),
+              h("p", null, "move"),
+              row("stay"),
+              ...Array.from({ length: 39 }, (_, index) => row(`new ${index}`)),
+            ) as Element;
+            let calls = 0;
+            retained.addEventListener("retained-parent", () => calls++);
+            const unmountOld = render(previous, "", false);
+            const unmount = render(next, previous, false);
+            try {
+              const parent = next.children[2];
+              parent.dispatchEvent(new window.Event("retained-parent"));
+              return (
+                next.children[1] === moved &&
+                parent === retained &&
+                parent.firstElementChild === remaining &&
+                calls === 1
+              );
+            } finally {
+              unmount();
+              unmountOld();
+            }
+          });
+
+          it("does not set up or dispose a cancelled mount candidate", async () => {
+            const node = document.createElement("div");
+            let calls = 0;
+            onMount(() => {
+              calls++;
+              return () => {
+                calls++;
+              };
+            }, node);
+            const unmount = render(node, "", true);
+            unmount();
+            await sleep(20);
+            return calls === 0 && !node.isConnected;
+          });
+        }
+
+        it("preserves focused and top-layer state during connected reuse", () => {
+          const previous = html`<section class="before">
+            <input id="reused-input" />
+            <div id="reused-popup" popover="manual">Open</div>
+          </section>` as Element;
+          const next = html`<section class="after">
+            <input id="reused-input" />
+            <div id="reused-popup" popover="manual">Open</div>
+          </section>` as Element;
+          const field = previous.querySelector("input")!;
+          const popup = previous.querySelector("div")!;
+          const nativeMove =
+            runtime === "browser" && typeof next.moveBefore === "function";
+          const removePrevious = render(previous, "", false);
+          let removeNext: (() => void) | undefined;
+          try {
+            if (nativeMove) {
+              popup.showPopover?.();
+              field.value = "typed";
+              field.focus();
+              field.setSelectionRange(1, 3);
+            }
+            setInsertDiffing(true);
+            removeNext = render(next, previous, false);
+            return (
+              next.querySelector("input") === field &&
+              next.querySelector("div") === popup &&
+              (!nativeMove ||
+                (document.activeElement === field &&
+                  field.selectionStart === 1 &&
+                  field.selectionEnd === 3 &&
+                  popup.matches(":popover-open")))
+            );
+          } finally {
+            setInsertDiffing(false);
+            removeNext?.();
+            removePrevious();
+          }
         });
 
         it("replacing elements will not stop their state", async () => {
@@ -2174,6 +2699,20 @@ export function registerTestSuite(
           return count === 1;
         });
 
+        if (runtime === "browser") {
+          it("continues synchronous render hooks after a node removes itself", () => {
+            const elem = html`<div><i></i><b></b></div>` as Element;
+            const first = elem.firstElementChild!;
+            let rendered = 0;
+            onRender(() => first.remove(), first);
+            onRender(() => rendered++, elem.lastElementChild!);
+
+            render(elem, "", false)();
+
+            return first.parentNode === null && rendered === 1;
+          });
+        }
+
         it("runs every lifecycle callback registered on a node", () => {
           const elem = html`<p>lifecycle</p>`;
           let rendered = 0;
@@ -2424,6 +2963,228 @@ export function registerTestSuite(
       });
 
       describe("view", () => {
+        it("accepts a view root inside a shadow tree", () => {
+          const host = document.createElement("div");
+          const shadow = host.attachShadow({ mode: "open" });
+          const oldRoot = document.createElement("ul");
+          shadow.append(oldRoot);
+          const unmountHost = render(host, "", false);
+          const root = document.createElement("ul");
+          root.setAttribute("data-view", "");
+          const unmount = render(root, oldRoot, false);
+          const list = reactive(["one"]);
+          try {
+            view(root, list, (item) => html`<li>${item}</li>`, {
+              key: (item) => item,
+            });
+            list(["one", "two"]);
+            if (root.textContent !== "onetwo") return false;
+            unmount();
+            return !root.isConnected && getValue(list).length === 2;
+          } finally {
+            unmount();
+            unmountHost();
+            unset(list);
+          }
+        });
+
+        it("starts a detached keyed view when its root is rendered", () => {
+          const root = document.createElement("ul");
+          const text = () => root.textContent;
+          const list = reactive(["first"]);
+          let rendered = 0;
+          let unmount: (() => void) | undefined;
+          try {
+            view(
+              root,
+              list,
+              (item) => {
+                rendered++;
+                return html`<li>${item}</li>`;
+              },
+              { key: (item) => item },
+            );
+            list(["second"]);
+            if (rendered || root.childElementCount) return false;
+            unmount = render(root, "", false);
+            if (text() !== "second") return false;
+            list(["third", "second"]);
+            if (text() !== "thirdsecond") return false;
+            unmount();
+            list(["fourth"]);
+            return Number(rendered) === 2 && text() === "thirdsecond";
+          } finally {
+            unmount?.();
+            unset(list);
+          }
+        });
+
+        it("reconciles an update issued while the keyed view is first rendered", () => {
+          const root = html`<ul id="keyed-view-reentrant"></ul>` as Element;
+          const unmount = render(root, "", false);
+          const list = reactive(["first"]);
+          try {
+            view(
+              "#keyed-view-reentrant",
+              list,
+              (item) => {
+                if (item === "first") list(["second"]);
+                return html`<li>${item}</li>`;
+              },
+              { key: (item) => item },
+            );
+            return root.children.length === 1 && root.textContent === "second";
+          } finally {
+            unmount();
+            unset(list);
+          }
+        });
+
+        if (runtime === "browser") {
+          it("disposes natively detached keyed rows on replacement or unmount", () => {
+            const root = document.createElement("ul");
+            const unmount = render(root, "", false);
+            const list = reactive([1]);
+            const release: Array<() => void> = [];
+            let disposed = 0;
+            let calls = 0;
+            try {
+              view(
+                root,
+                list,
+                (item) => {
+                  const row = h("li", null, item) as Element;
+                  onMount((element) => {
+                    const listener = () =>
+                      (calls += Number(element.textContent));
+                    const stop = () =>
+                      window.removeEventListener(
+                        "keyed-row-disposal",
+                        listener,
+                      );
+                    window.addEventListener("keyed-row-disposal", listener);
+                    release.push(stop);
+                    return () => {
+                      disposed++;
+                      stop();
+                    };
+                  }, row);
+                  return row;
+                },
+                { key: (item) => item },
+              );
+              const first = root.firstElementChild!;
+              first.remove();
+              list([1]);
+              const replaced =
+                root.childElementCount === 1 &&
+                root.firstElementChild !== first;
+              const afterReplacement = disposed;
+              root.firstElementChild?.remove();
+              unmount();
+              window.dispatchEvent(new window.Event("keyed-row-disposal"));
+              return (
+                replaced && afterReplacement === 1 && disposed === 2 && !calls
+              );
+            } finally {
+              unmount();
+              unset(list);
+              for (const stop of release) stop();
+            }
+          });
+
+          it("does not render new keyed rows after deferred root cleanup", async () => {
+            const root = html`<ul id="keyed-view-scheduled"></ul>` as Element;
+            const unmount = render(root, "", false);
+            const list = reactive(["first"]);
+            let rendered = 0;
+            setGlobalSchedule(true);
+            try {
+              view(
+                "#keyed-view-scheduled",
+                list,
+                (item) => {
+                  rendered++;
+                  return html`<li>${item}</li>`;
+                },
+                { key: (item) => item },
+              );
+              unmount();
+              list(["second"]);
+              await sleep(20);
+              list(["third"]);
+              return rendered === 1 && root.textContent === "first";
+            } finally {
+              setGlobalSchedule(false);
+              unmount();
+              unset(list);
+            }
+          });
+
+          it("moves one keyed row and retains the other elements and setups", () => {
+            const root = html`<ul id="keyed-view-rows"></ul>` as Element;
+            const unmount = render(root, "", false);
+            const list = reactive([
+              { id: 1, title: "one" },
+              { id: 2, title: "two" },
+              { id: 3, title: "three" },
+              { id: 4, title: "four" },
+            ]);
+            const records = getValue(list).slice();
+            let mounts = 0;
+            let cleanups = 0;
+            const observer = new window.MutationObserver(() => {});
+            try {
+              view(
+                "#keyed-view-rows",
+                list,
+                (item) => {
+                  const row = h("li", null, item.title) as Element;
+                  onMount(() => {
+                    mounts++;
+                    return () => {
+                      cleanups++;
+                    };
+                  }, row);
+                  return row;
+                },
+                { key: (item) => item.id },
+              );
+              const original = Array.from(root.children);
+              observer.observe(root, { childList: true });
+              list([records[3], records[0], records[1], records[2]]);
+              const insertions = observer
+                .takeRecords()
+                .reduce((count, record) => count + record.addedNodes.length, 0);
+              const moved = original.every(
+                (node, index) => root.children[(index + 1) % 4] === node,
+              );
+              const preserved = mounts === 4 && cleanups === 0;
+              list([records[3], { id: 1, title: "updated" }, records[2]]);
+              const updated =
+                root.children[0] === original[3] &&
+                root.children[1].textContent === "updated" &&
+                root.children[2] === original[2] &&
+                cleanups === 2;
+              unmount();
+              list([records[1]]);
+              return (
+                insertions === 1 &&
+                moved &&
+                preserved &&
+                updated &&
+                mounts === 5 &&
+                cleanups === 5 &&
+                root.children.length === 3
+              );
+            } finally {
+              observer.disconnect();
+              unmount();
+              unset(list);
+            }
+          });
+        }
+
         it("handles unset data while mounted", () => {
           setReuseElements(false);
           const data = reactive([{ id: 1 }]);
@@ -2833,6 +3594,23 @@ export function registerTestSuite(
         return condition;
       });
 
+      it("restores nested document tags before inserting uncached nodes", () => {
+        const inserted = document.createTextNode("inserted");
+        const root = html`<section>
+          <div>
+            <body data-restored="yes">
+              ${inserted}
+            </body>
+          </div>
+        </section>` as Element;
+        const body = root.querySelector("div")?.firstElementChild;
+        return (
+          body?.localName === "body" &&
+          body.getAttribute("data-restored") === "yes" &&
+          inserted.parentNode === body
+        );
+      });
+
       it("covers repeated compiled markers and object text wiring", () => {
         const repeated = html`<p>${"__hydro1__"}${"x"}</p>`;
         const objectValue = reactive({ value: 1 });
@@ -3088,6 +3866,46 @@ export function registerTestSuite(
         return rendered === 1;
       });
 
+      it("runs scheduled descendant render and cleanup hooks in order", async () => {
+        const elem = html`<p>root<b>nested</b></p>` as Element;
+        const nested = elem.firstElementChild!;
+        const nodes = [
+          elem,
+          elem.firstChild as Text,
+          nested,
+          nested.firstChild as Text,
+        ];
+        const rendered: Node[] = [];
+        const cleaned: Node[] = [];
+        for (const node of nodes) {
+          onRender(() => rendered.push(node), node);
+          onCleanup(() => cleaned.push(node), node);
+        }
+        setGlobalSchedule(true);
+        try {
+          render(elem, "", false)();
+          const deferred = rendered.length === 0 && cleaned.length === 0;
+          if ("scheduler" in window) {
+            await (window as any).scheduler.postTask(() => undefined, {
+              priority: "user-blocking",
+            });
+          } else {
+            await sleep(0);
+          }
+          return (
+            deferred &&
+            rendered.length === nodes.length &&
+            cleaned.length === nodes.length &&
+            nodes.every(
+              (node, index) =>
+                rendered[index] === node && cleaned[index] === node,
+            )
+          );
+        } finally {
+          setGlobalSchedule(false);
+        }
+      });
+
       it("covers bound keyed swaps and proxy cleanup", async () => {
         setReuseElements(false);
         const data = reactive([{ id: 1 }, { id: 2 }, { id: 3 }]);
@@ -3198,6 +4016,20 @@ export function registerTestSuite(
         unmount();
         unset(event);
         return calls === 10;
+      });
+
+      it("replaces reactive function handlers without keeping earlier callbacks", () => {
+        const calls: number[] = [];
+        const handler = reactive(() => calls.push(0));
+        const button = html`<button onclick=${handler}></button>` as Element;
+        const unmount = render(button);
+        button.dispatchEvent(new window.Event("click"));
+        handler(() => () => calls.push(1));
+        handler(() => () => calls.push(2));
+        button.dispatchEvent(new window.Event("click"));
+        unmount();
+        unset(handler);
+        return calls.join(",") === "0,2";
       });
 
       it("replaces object event handlers as a whole", () => {
@@ -3384,6 +4216,45 @@ export function registerTestSuite(
         setGlobalSchedule(false);
         unmount();
         return connected;
+      });
+
+      it("unmounting before a scheduled render commits leaves nothing mounted", async () => {
+        const elem = html`<p>cancelled</p>`;
+        setGlobalSchedule(true);
+        try {
+          render(elem)();
+          await sleep(10);
+          return !elem.isConnected;
+        } finally {
+          setGlobalSchedule(false);
+        }
+      });
+
+      it("keeps the original node when a scheduled replacement is canceled", async () => {
+        const value = reactive("replacement");
+        const original = html`<p>original</p>`;
+        const incoming = html`<p>${value}</p>`;
+        const text = incoming.firstChild as Text;
+        const unmount = render(original, "", false);
+        let rendered = 0;
+        let cleaned = 0;
+        onRender(() => rendered++, incoming);
+        onCleanup(() => cleaned++, incoming);
+
+        try {
+          render(incoming, original, true)();
+          await sleep(10);
+          return (
+            original.isConnected &&
+            !incoming.isConnected &&
+            rendered === 0 &&
+            cleaned === 1 &&
+            !internals.allNodeChanges.has(text)
+          );
+        } finally {
+          unmount();
+          unset(value);
+        }
       });
 
       it("cleans reactive traces when replacing nodes", () => {
@@ -3703,6 +4574,38 @@ export function registerTestSuite(
         return detached && bodyElementCount() === initialCount;
       });
 
+      it("releases bindings for children added after scheduling a fragment render", async () => {
+        const initialCount = bodyElementCount();
+        setGlobalSchedule(true);
+        const fragment = html`<p>scheduled one</p>
+          <p>scheduled two</p>`;
+        const children = Array.from(fragment.childNodes);
+        const value = reactive("tracked");
+        const lateText = html`${value}` as Text;
+        const unmount = render(fragment);
+        fragment.appendChild(lateText);
+        await new Promise<void>((resolvePromise) => {
+          if ("scheduler" in window) {
+            (window as any).scheduler.postTask(resolvePromise, {
+              priority: "user-blocking",
+            });
+          } else {
+            (window as any).setTimeout(resolvePromise, 0);
+          }
+        });
+        const mounted = lateText.isConnected;
+        lateText.remove();
+        unmount();
+        const released = !internals.allNodeChanges.has(lateText);
+        const detached = children.every((child) => !child.isConnected);
+        for (const child of children) child.parentNode?.removeChild(child);
+        unset(value);
+        setGlobalSchedule(false);
+        return (
+          mounted && released && detached && bodyElementCount() === initialCount
+        );
+      });
+
       it("restores dependency tracking when watchEffect throws", () => {
         const value = reactive({ count: 0 });
         try {
@@ -3720,6 +4623,276 @@ export function registerTestSuite(
         stop();
         unset(value);
         return runs === 1;
+      });
+
+      it("keeps later template slots on their Nodes after a reactive Node slot", () => {
+        const slot = reactive(html`<i>inserted</i>`);
+        const build = () =>
+          html`<div>${slot}<b class="${"target"}"></b></div>` as Element;
+        build(); // the second call runs the compiled template parts
+        const div = build();
+        const ok =
+          div.querySelector("b")?.getAttribute("class") === "target" &&
+          !div.querySelector("i")?.hasAttribute("class");
+        unset(slot);
+        return ok;
+      });
+
+      it("releases the bindings inside a replaced reactive Node value", () => {
+        const user = reactive({ name: "before" });
+        const slot = reactive(html`<section></section>`);
+        const unmount = render(html`<main>${slot}</main>`, "", false);
+        const first = html`<p>${user.name}</p>` as Element;
+        slot(first);
+        const firstText = first.firstChild as Text;
+        const tracked = internals.allNodeChanges.has(firstText);
+        const second = html`<p>${user.name}</p>` as Element;
+        slot(second);
+        const released = !internals.allNodeChanges.has(firstText);
+        user.name.setter("after");
+        const updated = second.textContent === "after";
+        unmount();
+        unset(slot);
+        unset(user);
+        return tracked && released && updated;
+      });
+
+      if (runtime === "browser") {
+        it("releases bindings when unmounting a deeply nested DOM tree", () => {
+          const root = document.createElement("div");
+          let parent = root;
+          // 20000: a recursive walk passes 10000 once the JIT warmed it up in
+          // this suite, but overflows here in Chromium and Firefox. Firefox
+          // cannot build 40000 levels at all, so stay well below that.
+          for (let depth = 0; depth < 20000; depth++) {
+            parent = parent.appendChild(document.createElement("div"));
+          }
+          const value = reactive("tracked");
+          const text = html`${value}` as Text;
+          parent.appendChild(text);
+          const unmount = render(root, "", false);
+
+          try {
+            const tracked = internals.allNodeChanges.has(text);
+            unmount();
+            return (
+              tracked &&
+              !root.isConnected &&
+              !internals.allNodeChanges.has(text)
+            );
+          } finally {
+            unset(value);
+          }
+        });
+      }
+
+      it("reuses an equal element that follows a reused subtree", () => {
+        setReuseElements(true);
+        const mounted = html`<div>
+          <article><p>a</p></article>
+          <p>a</p>
+        </div>`;
+        render(mounted, "", false);
+        const standalone = (mounted as Element).lastElementChild;
+        // The new <article> reuses the old one. Its own <p> is discarded with
+        // it and must not take the old standalone <p> the live <p> needs.
+        const next = html`<div>
+          <article><p>a</p></article>
+          <p>a</p>
+          <span></span>
+        </div>`;
+        const unmount = render(next, mounted, false);
+        const reused =
+          (next as Element).isConnected &&
+          (next as Element).children[1] === standalone;
+        unmount();
+        return reused;
+      });
+
+      it("keeps a reactive object reactive after it is replaced", () => {
+        const state = reactive({ count: 1, tone: "low" });
+        const elem = html`<p class="${state.tone}">
+          ${state.count}
+        </p>` as HTMLParagraphElement;
+        const unmount = render(elem, "", false);
+        state({ count: 2, tone: "mid" });
+        state({ count: 3, tone: "high" });
+        const replaced =
+          elem.textContent!.trim() === "3" && elem.className === "high";
+        state.count.setter(4);
+        const updated = elem.textContent!.trim() === "4";
+        unmount();
+        unset(state);
+        return replaced && updated;
+      });
+
+      it("writes to the called reactive path rather than its receiver", () => {
+        const user = reactive({ name: "before", address: { city: "Old" } });
+        const callable = user as unknown as {
+          name: (value: string | ((current: string) => string)) => void;
+        };
+        const names: string[] = [];
+        const stop = observe(user.name, (name: string) => names.push(name))!;
+        const node = html`<p>${user.name}/${user.address.city}</p>` as Element;
+        const unmount = render(node, "", false);
+
+        try {
+          const setName = callable.name;
+          callable.name("method");
+          setName((current) => `${current}!`);
+          user.address.city.setter("New");
+          return (
+            getValue(user).address.city === "New" &&
+            names.join(",") === "method,method!" &&
+            node.textContent === "method!/New"
+          );
+        } finally {
+          unmount();
+          stop();
+          unset(user);
+        }
+      });
+
+      it("keeps nested objects reactive when they or their parent are replaced", () => {
+        const state = reactive({ inner: { value: 1 } });
+        const elem = html`<p>${state.inner.value}</p>` as HTMLParagraphElement;
+        const unmount = render(elem, "", false);
+        state.inner.setter({ value: 2 });
+        state.inner.setter({ value: 3 });
+        const nested = elem.textContent === "3";
+        state({ inner: { value: 4 } });
+        const parent = elem.textContent === "4";
+        state.inner.value.setter(5);
+        const updated = elem.textContent === "5";
+        unmount();
+        unset(state);
+        return nested && parent && updated;
+      });
+
+      it("removes an element bound to a replaced object on unset", () => {
+        const state = reactive({ count: 1 });
+        const elem = html`<p bind="${state}">${state.count}</p>` as Element;
+        render(elem, "", false);
+        state({ count: 2 });
+        unset(state);
+        const removed = !elem.isConnected;
+        elem.remove();
+        return removed;
+      });
+
+      it("removes a replaced view row", () => {
+        const data = reactive([{ id: 1 }, { id: 2 }]);
+        const list = html`<ul id="replacedRow"></ul>` as HTMLUListElement;
+        const unmount = render(list, "", false);
+        view(
+          "#replacedRow",
+          data,
+          (_item, index) =>
+            html`<li bind="${data[index]}">${data[index].id}</li>`,
+        );
+        data[0].setter({ id: 9 });
+        const replaced = list.textContent === "92";
+        data((current: typeof data) => {
+          current[0] = null as any;
+        });
+        const removed = list.textContent === "2";
+        unmount();
+        unset(data);
+        return replaced && removed;
+      });
+
+      it("keeps a reactive array reactive after it is replaced", () => {
+        const list = reactive(["a", "b"]);
+        const elem = html`<p bind="${list}">${list[0]}</p>` as Element;
+        render(elem, "", false);
+        list(["c", "d"]);
+        list(["e", "f"]);
+        const replaced = elem.textContent === "e";
+        list[0].setter("g");
+        const updated = elem.textContent === "g";
+        unset(list);
+        const removed = !elem.isConnected;
+        elem.remove();
+        return replaced && updated && removed;
+      });
+
+      it("notifies observers of a replaced object's properties once", () => {
+        const state = reactive({ count: 1, label: "x" });
+        const seen: unknown[] = [];
+        const stop = observe(state.count, (value: unknown) =>
+          seen.push(value),
+        )!;
+        state({ count: 2, label: "x" }); // count changed
+        state({ count: 2, label: "y" }); // count unchanged
+        state.count.setter(3);
+        stop();
+        state.count.setter(4); // after stop
+        unset(state);
+        return JSON.stringify(seen) === "[2,3]";
+      });
+
+      it("keeps ternary values of a replaced object current", () => {
+        const user = reactive({ loggedIn: false });
+        const label = ternary(user.loggedIn, "Logout", "Login");
+        const elem = html`<button>${label}</button>` as HTMLButtonElement;
+        const unmount = render(elem, "", false);
+        user({ loggedIn: true });
+        const replaced = elem.textContent === "Logout";
+        user({ loggedIn: false });
+        const replacedBack = elem.textContent === "Login";
+        user.loggedIn.setter(true);
+        const updated = elem.textContent === "Logout";
+        unmount();
+        unset(label);
+        unset(user);
+        return replaced && replacedBack && updated;
+      });
+
+      it("keeps watchEffect subscribed to a replaced object and stoppable", () => {
+        const state = reactive({ count: 1 });
+        let runs = 0;
+        let last: unknown;
+        const stop = watchEffect(() => {
+          runs++;
+          last = getValue(state).count;
+        });
+        state({ count: 2 }); // one run, although two subscriptions match
+        const replaced = runs === 2 && last === 2;
+        state.count.setter(3);
+        const updated = runs === 3 && last === 3;
+        stop();
+        state.count.setter(4);
+        const stopped = runs === 3;
+        unset(state);
+        return replaced && updated && stopped;
+      });
+
+      it("unobserves a property of a replaced object", () => {
+        const state = reactive({ count: 1 });
+        let calls = 0;
+        observe(state.count, () => calls++);
+        state({ count: 2 });
+        unobserve(state.count);
+        state.count.setter(3);
+        unset(state);
+        return calls === 1;
+      });
+
+      it("writes two-way input into a replaced object", () => {
+        const state = reactive({ text: "a" });
+        const input = html`<input
+          two-way="${state.text}"
+        />` as HTMLInputElement;
+        const unmount = render(input, "", false);
+        state({ text: "b" });
+        state({ text: "c" });
+        const shown = input.value === "c";
+        input.value = "typed";
+        input.dispatchEvent(new window.Event("input"));
+        const written = getValue(state).text === "typed";
+        unmount();
+        unset(state);
+        return shown && written;
       });
     });
   });

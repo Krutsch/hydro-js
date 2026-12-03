@@ -31,7 +31,7 @@ export async function runScenarios(deps) {
     const { gc, heap } = deps;
     const N = deps.N ?? 3000;
     const lib = await import("./library.js");
-    const { html, render, reactive, unset, hydro, setGlobalSchedule, view, getValue, onCleanup, ternary, setReuseElements, } = lib;
+    const { html, render, reactive, unset, hydro, setGlobalSchedule, view, getValue, onCleanup, ternary, setReuseElements, observe, watchEffect, } = lib;
     setGlobalSchedule(false); // synchronous render / update — deterministic
     const results = [];
     async function scenario(name, control, run) {
@@ -64,6 +64,23 @@ export async function runScenarios(deps) {
         }
         void d; // keep proxy alive on purpose
     });
+    const stagingFragments = [];
+    await scenario("unmount with retained parser fragments", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const node = html `<span>${index}</span>`;
+            const fragment = node.parentNode;
+            if (!(fragment instanceof DocumentFragment)) {
+                throw new Error("Expected a single root in a parser fragment");
+            }
+            stagingFragments.push(fragment);
+            refs.push(new WeakRef(node));
+            render(node)();
+        }
+    });
+    if (stagingFragments.some((fragment) => fragment.firstChild)) {
+        throw new Error("Retained parser fragments must be empty after unmount");
+    }
+    stagingFragments.length = 0;
     // 2. diff/replace churn: each render replaces the previous node (discarded).
     //    Distinct leading int forces a real diff; the reactive token is space-
     //    separated so it resolves in both browser and server-side modes.
@@ -81,6 +98,49 @@ export async function runScenarios(deps) {
         host.remove();
         void d;
     });
+    const textRootSignal = reactive("tracked");
+    await scenario("diff an element over a reactive text root", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const text = html `${textRootSignal}`;
+            render(text);
+            refs.push(new WeakRef(text));
+            render(html `<p>next</p>`, text)();
+        }
+    });
+    unset(textRootSignal);
+    const fragmentSignal = reactive("tracked");
+    await scenario("diff an element over a consumed fragment", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const fragment = html `<aside></aside>
+        <p>${fragmentSignal}</p>`;
+            refs.push(new WeakRef(fragment.lastChild.firstChild));
+            render(fragment);
+            render(html `<article></article>`, fragment)();
+        }
+    });
+    unset(fragmentSignal);
+    const equalSignal = reactive("tracked");
+    const equalElement = () => html `<p>${equalSignal}</p>`;
+    const original = equalElement();
+    const unmountOriginal = render(original);
+    await scenario("equal render discards the incoming element", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const incoming = equalElement();
+            refs.push(new WeakRef(incoming.firstChild));
+            render(incoming, original);
+        }
+    });
+    unmountOriginal();
+    unset(equalSignal);
+    const missingSignal = reactive("tracked");
+    await scenario("render with a missing target selector", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const incoming = html `<p>${missingSignal}</p>`;
+            refs.push(new WeakRef(incoming.firstChild));
+            render(incoming, "#bench-missing-target");
+        }
+    });
+    unset(missingSignal);
     // 3. bind + unmount WITHOUT unset (bindMap retains nodes).
     await scenario("bind + unmount (no unset)", false, (refs) => {
         hydro.benchBind = { v: 0 };
@@ -108,6 +168,80 @@ export async function runScenarios(deps) {
         }
     });
     retainedDetachedWithEvents = [];
+    const handlerSignal = reactive(() => -1);
+    const liveButton = html `<button onclick=${handlerSignal}>replace</button>`;
+    const unmountButton = render(liveButton);
+    await scenario("replace reactive function listeners on a live node", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            refs.push(new WeakRef(payload));
+            handlerSignal(() => () => payload.index);
+        }
+        handlerSignal(() => () => -1);
+    });
+    unmountButton();
+    unset(handlerSignal);
+    // A reactive key holding a Node is replaced by a new Node. Each replaced
+    // subtree binds a long-lived key that never updates, so its trace must not
+    // keep the detached subtree reachable.
+    const nodeSlotUser = reactive({ name: "tracked" });
+    const nodeSlot = reactive(html `<section></section>`);
+    const unmountNodeSlot = render(html `<main>${nodeSlot}</main>`);
+    await scenario("replace a reactive Node value", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            refs.push(new WeakRef(getValue(nodeSlot)));
+            nodeSlot(html `<section><p>${nodeSlotUser.name}</p></section>`);
+        }
+    });
+    unmountNodeSlot();
+    unset(nodeSlot);
+    unset(nodeSlotUser);
+    // Replacing a reactive object moves its bindings to the new object. Unmount
+    // must still find and release them there: with no later update to prune
+    // detached nodes, they would otherwise stay on the long-lived object.
+    const replacedObject = reactive({ count: 0, tone: "low" });
+    await scenario("replace a reactive object, then unmount", false, (refs) => {
+        const unmounts = [];
+        for (let index = 0; index < N; index++) {
+            const elem = html `<p class="${replacedObject.tone}">
+        ${replacedObject.count}
+      </p>`;
+            unmounts.push(render(elem));
+            refs.push(new WeakRef(elem));
+        }
+        replacedObject({ count: 1, tone: "high" });
+        for (const unmount of unmounts)
+            unmount();
+    });
+    unset(replacedObject);
+    // Observers move along with a replaced object. Their stop functions must
+    // still reach them there, or each handler (and what it captures) stays.
+    const observedObject = reactive({ count: 0 });
+    await scenario("observe a replaced object, then stop", false, (refs) => {
+        const stops = [];
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            refs.push(new WeakRef(payload));
+            stops.push(observe(observedObject.count, () => payload.index));
+        }
+        observedObject({ count: 1 });
+        for (const stop of stops)
+            stop();
+    });
+    unset(observedObject);
+    const watchedObject = reactive({ count: 0 });
+    await scenario("watchEffect on a replaced object, then stop", false, (refs) => {
+        const stops = [];
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            refs.push(new WeakRef(payload));
+            stops.push(watchEffect(() => getValue(watchedObject).count + payload.index));
+        }
+        watchedObject({ count: 1 });
+        for (const stop of stops)
+            stop();
+    });
+    unset(watchedObject);
     // 5. view() registers multiple root cleanup callbacks. They must all run on
     //    unmount, otherwise the reactive view data remains reachable from hydro.
     await scenario("view unmount releases reactive data", false, (refs) => {
