@@ -8,6 +8,7 @@ const distDir = dirname(fileURLToPath(import.meta.url));
 const rootDir = dirname(distDir);
 const timeout = Number(process.env.MEMORY_TIMEOUT_MS ?? 120000);
 const iterations = process.env.MEMORY_ITERATIONS ?? "1500";
+const json = process.argv.includes("--json");
 const MIME = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -63,6 +64,9 @@ try {
         else if (text.startsWith("MEMORY_REPORT_ERROR:")) {
             pageError = text.slice("MEMORY_REPORT_ERROR:".length);
         }
+        else if (json) {
+            console.error(text);
+        }
         else {
             console.log(text);
         }
@@ -82,7 +86,9 @@ try {
     if (!reportJson)
         throw new Error("Browser memory run produced no report");
     const report = JSON.parse(reportJson);
-    if (reportText)
+    if (json)
+        console.log(reportJson);
+    else if (reportText)
         console.log(reportText);
     process.exitCode = report.pass ? 0 : 1;
     await context.close();

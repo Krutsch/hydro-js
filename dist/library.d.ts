@@ -37,7 +37,14 @@ export interface hydroObject extends Record<PropertyKey, any> {
     getObservers: () => Map<string, Set<Function>>;
     unobserve: (key?: PropertyKey, handler?: Function) => undefined;
 }
-type nodeChange = [number, number, string | undefined, hydroObject, string];
+type nodeChange = [
+    number,
+    number,
+    string | undefined,
+    hydroObject,
+    string,
+    PropertyKey?
+];
 type nodeChanges = nodeChange | nodeChange[];
 interface EventObject {
     event: EventListener;
@@ -55,13 +62,27 @@ declare function setInsertDiffing(willInsert: boolean): void;
 declare function setShouldSetReactivity(willSet: boolean): void;
 declare function setIgnoreIsConnected(ignore: boolean): void;
 declare function html(htmlArray: TemplateStringsArray, ...variables: Array<any>): Element | DocumentFragment | Text;
+type htmlPolicy = {
+    createHTML(markup: string): object | string;
+};
+type htmlTagOptions = {
+    policy?: htmlPolicy;
+    reactivity?: boolean;
+};
+declare function createHTMLTag(policyOrOptions: htmlPolicy | htmlTagOptions): typeof html;
 type FragmentCase = {
     children: ReturnType<typeof h>[];
 };
 declare function h(name: string | ((...args: any[]) => ReturnType<typeof h>) | FragmentCase, props: Record<keyof any, any> | null, ...children: Array<any>): ReturnType<typeof html>;
 declare function setReactivity(DOM: ReturnType<typeof html>, eventFunctions?: eventFunctions | Record<string, eventType>): void;
-declare function compare(elem: Element | DocumentFragment, where: Element | DocumentFragment | Text, onlyTextChildren?: boolean): boolean;
+type attributeBinding = {
+    readonly attribute: string | undefined;
+    readonly source: hydroObject | undefined;
+};
+declare function getAttributeBindings(element: Element): readonly attributeBinding[];
+declare function compare(elem: Element | DocumentFragment, where: Element | DocumentFragment | Text, onlyTextChildren?: boolean, reuse?: boolean): boolean;
 declare function render(elem: ReturnType<typeof html> | reactiveObject<any>, where?: ReturnType<typeof html> | string, shouldSchedule?: boolean): ChildNode["remove"];
+declare function discardRenderCandidate(elem: ReturnType<typeof html>): void;
 declare function disposeServerRenders(): void;
 declare function reactive<T>(initial: T): reactiveObject<T>;
 declare function unset(reactiveHydro: reactiveObject<any>): void;
@@ -74,9 +95,13 @@ declare function watchEffect(fn: Function): () => void;
 declare function getValue<T extends object>(reactiveHydro: T): T;
 declare function onRender(fn: Function, elem: ReturnType<typeof html>, ...args: Array<any>): void;
 declare function onCleanup(fn: Function, elem: ReturnType<typeof html>, ...args: Array<any>): void;
+declare function onMount<ElementType extends Element>(setup: (element: ElementType) => void | (() => void), element: ElementType): void;
 declare function onTreeChange(fn: treeChangeHandler, root: Node): () => void;
 declare function onAttributeChange(fn: attributeChangeHandler, element: Element): () => void;
-declare function view(root: string, data: reactiveObject<Array<any>>, renderFunction: (value: any, index: number) => Node): void;
+declare function view<Item>(root: string | Element, data: reactiveObject<Item[]>, renderFunction: (value: Item) => Node, options: {
+    key: (value: Item) => PropertyKey;
+}): void;
+declare function view(root: string | Element, data: reactiveObject<Array<any>>, renderFunction: (value: any, index: number) => Node): void;
 declare const hydro: hydroObject;
 declare const $: <T extends string>(query: T) => QueryResult<T>;
 declare const $$: <T extends string>(query: T) => Array<NonNullable<QueryResult<T>>> | [];
@@ -100,4 +125,4 @@ declare const internals: {
     hydroToReactive: WeakMap<hydroObject, any>;
     readonly boolAttrList: string[];
 };
-export { render, html, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, onRender, onCleanup, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };
+export { render, discardRenderCandidate, html, createHTMLTag, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };

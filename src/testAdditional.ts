@@ -1,3 +1,17 @@
+import { traceUpdates } from "./debug.js";
+import {
+  createHTMLTag,
+  discardRenderCandidate,
+  getAttributeBindings,
+  setShouldSetReactivity,
+} from "./library.js";
+import {
+  diffPerf,
+  type PerfReport,
+  summarizeFirstPaint,
+  toPerfBaseline,
+} from "./benchmark.perf.js";
+
 type AdditionalTestApi = {
   describe: (name: string, fn: () => void) => void;
   it: (name: string, fn: () => boolean | Promise<boolean>) => void;
@@ -45,6 +59,336 @@ export function registerAdditionalTests(
   } = api;
 
   describe("shared coverage additions", () => {
+    it("keeps attribute binding sources distinct across aliasing and replacement", () => {
+      const state = reactive({ label: "before" });
+      const scalar = reactive("scalar");
+      const host = html`<p
+        data-label=${state.label}
+        data-scalar=${scalar}
+      ></p>` as Element;
+      const unmount = render(host, "", false);
+      const before = getAttributeBindings(host);
+      const alias = reactive(getValue(state));
+      const parsed = createHTMLTag({ reactivity: true });
+      const aliased = parsed`<p data-label=${alias.label}></p>` as Element;
+      const unmountAlias = render(aliased, "", false);
+      let replacementAlias: typeof state | undefined;
+      try {
+        const distinct =
+          getAttributeBindings(host)[0].source === state &&
+          getAttributeBindings(aliased)[0].source === alias;
+        state({ label: "after" });
+        const after = getAttributeBindings(host);
+        replacementAlias = reactive(getValue(state));
+        return (
+          getAttributeBindings(document.createElement("p")).length === 0 &&
+          before.length === 2 &&
+          before[0].attribute === "data-label" &&
+          before[0].source === state &&
+          before[1].attribute === "data-scalar" &&
+          before[1].source === undefined &&
+          distinct &&
+          after[0].source === state &&
+          getAttributeBindings(host)[0].source === state &&
+          getAttributeBindings(aliased)[0].source === state &&
+          host.getAttribute("data-label") === "after" &&
+          aliased.getAttribute("data-label") === "after"
+        );
+      } finally {
+        unmountAlias();
+        unmount();
+        if (replacementAlias) unset(replacementAlias);
+        unset(alias);
+        unset(state);
+        unset(scalar);
+      }
+    });
+
+    for (const [kind, replacement] of [
+      ["scalar", () => 42],
+      ["node", () => document.createElement("span")],
+      ["promise", () => Promise.resolve(42)],
+    ] as const) {
+      it(`releases attribute sources after array and ${kind} replacements`, () => {
+        const state = reactive({ label: "before" });
+        const host = html`<p data-label=${state.label}></p>` as Element;
+        const unmount = render(host, "", false);
+        const alias = reactive(getValue(state));
+        try {
+          const before = getAttributeBindings(host)[0]?.source;
+          state([]);
+          const afterArray = getAttributeBindings(host)[0]?.source;
+          alias(replacement());
+          const afterReplacement = getAttributeBindings(host)[0];
+          return (
+            before === state &&
+            afterArray === alias &&
+            afterReplacement?.attribute === "data-label" &&
+            afterReplacement.source === undefined
+          );
+        } finally {
+          unmount();
+          unset(alias);
+          unset(state);
+        }
+      });
+    }
+
+    it("discards only a detached render candidate the caller owns", async () => {
+      const state = reactive("before");
+      let cleanups = 0;
+      let clicks = 0;
+      const candidate = document.createElement("main");
+      const button = html`<button onclick=${() => clicks++}>
+        ${state}
+      </button>` as HTMLButtonElement;
+      const text = button.firstChild!;
+      candidate.append(button);
+      onCleanup(() => cleanups++, button);
+      discardRenderCandidate(button);
+      const stillOwned = internals.allNodeChanges.has(text);
+
+      discardRenderCandidate(candidate);
+      discardRenderCandidate(candidate);
+      button.click();
+
+      const mounted = html`<span>${state}</span>` as Element;
+      const stop = render(mounted, "", false);
+      try {
+        discardRenderCandidate(mounted);
+        await sleep(20);
+        return (
+          stillOwned &&
+          !internals.allNodeChanges.has(text) &&
+          cleanups === 1 &&
+          clicks === 0 &&
+          mounted.isConnected &&
+          internals.allNodeChanges.has(mounted.firstChild)
+        );
+      } finally {
+        stop();
+        unset(state);
+      }
+    });
+
+    it("applies a caller policy to each assembled fragment", () => {
+      const inputs: string[] = [];
+      const checked = createHTMLTag({
+        createHTML(markup) {
+          inputs.push(markup);
+          return markup.replace("unreviewed", "reviewed");
+        },
+      });
+      const paragraph = (label: string) => checked`<p>${label}</p>`;
+      const first = paragraph("unreviewed one");
+      const second = paragraph("unreviewed two");
+      const row = checked`<tr><td>unreviewed three</td></tr>`;
+      return (
+        first.textContent === "reviewed one" &&
+        second.textContent === "reviewed two" &&
+        row.textContent === "reviewed three" &&
+        inputs.join("|") ===
+          "<p>unreviewed one</p>|<p>unreviewed two</p>|<tr><td>unreviewed three</td></tr>"
+      );
+    });
+
+    it("scopes reactivity to one tag without skipping its policy", () => {
+      const state = reactive("bound");
+      const raw = createHTMLTag({
+        reactivity: false,
+        policy: {
+          createHTML: (markup) => markup.replace("unreviewed", "reviewed"),
+        },
+      });
+      const wired = createHTMLTag({ reactivity: true });
+      try {
+        const row =
+          raw`<tr data-policy="unreviewed"><td>${state}</td></tr>` as Element;
+        const defaultWired = html`<p>${state}</p>`.textContent === "bound";
+        setShouldSetReactivity(false);
+        const bound = wired`<p>${state}</p>`.textContent;
+        const defaultRaw = html`<p>${state}</p>`.textContent;
+        return (
+          row.localName === "tr" &&
+          row.getAttribute("data-policy") === "reviewed" &&
+          row.textContent === String(state) &&
+          defaultWired &&
+          bound === "bound" &&
+          defaultRaw === String(state)
+        );
+      } finally {
+        setShouldSetReactivity(true);
+        unset(state);
+      }
+    });
+
+    it("wires an explicit reactive tag before a positional row factory returns", () => {
+      const state = reactive("ready");
+      const rows = reactive(["wired", "deferred", "fragment"]);
+      const root = document.createElement("ul");
+      const unmount = render(root, "", false);
+      const wired = createHTMLTag({ reactivity: true });
+      let immediate = false;
+      let fragmentReady = false;
+      let calls = 0;
+      try {
+        setShouldSetReactivity(false);
+        view(root, rows, (item: string) => {
+          if (item === "deferred") return html`<li>${state}</li>`;
+          if (item === "fragment") {
+            const row = wired`${state}<li>tail</li>`;
+            fragmentReady = row.textContent === "readytail";
+            return row;
+          }
+          const row =
+            wired`<li onclick=${() => calls++}>${state}</li>` as HTMLElement;
+          immediate = row.textContent === "ready";
+          row.click();
+          return row;
+        });
+        (root.firstElementChild as HTMLElement).click();
+        state("updated");
+        return (
+          immediate &&
+          fragmentReady &&
+          calls === 2 &&
+          root.textContent === "updatedupdatedupdatedtail"
+        );
+      } finally {
+        setShouldSetReactivity(true);
+        unmount();
+        unset(rows);
+        unset(state);
+      }
+    });
+
+    it("initializes a multiple select after wiring interpolated options", () => {
+      const selectedValues = reactive(["two", "three"]);
+      const optionValue = reactive("two");
+      const make = (tag: typeof html) =>
+        tag`<select multiple two-way=${selectedValues}>
+          <option value="one">One</option>
+          <option value=${optionValue}>Two</option>
+          <option>${"three"}</option>
+        </select>` as HTMLSelectElement;
+      const parsed = createHTMLTag({ createHTML: (markup) => markup });
+      try {
+        return [html, parsed].every((tag) => {
+          const select = make(tag);
+          const stop = render(select, "", false);
+          try {
+            return (
+              Array.from(select.options, ({ selected }) => selected).join(
+                ",",
+              ) === "false,true,true"
+            );
+          } finally {
+            stop();
+          }
+        });
+      } finally {
+        unset(optionValue);
+        unset(selectedValues);
+      }
+    });
+
+    it("rejects incomplete or duplicate performance baseline entries", () => {
+      const report: PerfReport = {
+        config: { rows: 1, manyRows: 2, repeats: 1, warmups: 0 },
+        results: [
+          {
+            impl: "h",
+            operation: "create rows",
+            rows: 1,
+            samples: [1],
+            medianMs: 1,
+            minMs: 1,
+            spreadPct: 0,
+            ok: true,
+          },
+        ],
+        keyed: [],
+        firstPaint: {
+          results: [
+            summarizeFirstPaint(
+              "h",
+              [
+                {
+                  fcpMs: 20,
+                  importMs: 5,
+                  mountMs: 5,
+                  paintDelayMs: 10,
+                },
+              ],
+              true,
+            ),
+          ],
+          pass: true,
+        },
+        pass: true,
+      };
+      const baseline = toPerfBaseline(report);
+      const paint = baseline.firstPaint!;
+      return (
+        diffPerf(report, baseline).failures.length === 0 &&
+        diffPerf(report, { ...baseline, entries: [] }).failures.length === 1 &&
+        diffPerf({ ...report, results: [] }, baseline).failures.length === 1 &&
+        diffPerf(report, {
+          ...baseline,
+          entries: [...baseline.entries, baseline.entries[0]],
+        }).failures.length === 1 &&
+        diffPerf(
+          { ...report, results: [...report.results, report.results[0]] },
+          baseline,
+        ).failures.length === 1 &&
+        diffPerf(report, { ...baseline, firstPaint: undefined }).failures
+          .length === 1 &&
+        diffPerf(report, { ...baseline, firstPaint: { ...paint, entries: [] } })
+          .failures.length === 1
+      );
+    });
+
+    it("only measures scoped Hydro writes while a trace is active", () => {
+      const state = reactive("before");
+      const root = html`<main>
+        <p data-status="${state}"></p>
+        <span></span>
+      </main>` as Element;
+      const child = root.firstElementChild!;
+      const unmount = render(root, "", false);
+      const samples: Array<{ treeWrites: number; attributeWrites: number }> =
+        [];
+      const trace = traceUpdates(root, {
+        attributes: [child, child],
+        slowMs: 0,
+        report: (sample) => samples.push(sample),
+      });
+      try {
+        const result = trace.measure("test update", () => {
+          state("after");
+          child.setAttribute("data-native", "ignored");
+          render(html`<aside></aside>`, root.lastElementChild, false);
+          return 42;
+        });
+        trace.stop();
+        trace.stop();
+        trace.measure("test stopped update", () => state("untracked"));
+        return (
+          result === 42 &&
+          samples.length === 1 &&
+          samples[0].treeWrites === 1 &&
+          samples[0].attributeWrites === 1 &&
+          performance.getEntriesByName("hydro:test update").length === 1 &&
+          performance.getEntriesByName("hydro:test stopped update").length === 0
+        );
+      } finally {
+        trace.stop();
+        performance.clearMeasures("hydro:test update");
+        unmount();
+        unset(state);
+      }
+    });
+
     it("keeps compiled template instances independent", () => {
       let firstCalls = 0;
       let secondCalls = 0;
@@ -64,6 +408,340 @@ export function registerAdditionalTests(
       );
     });
 
+    it("decodes character references split by an interpolation", () => {
+      const named = (name: string) =>
+        html`<p class="&${name}; ${"tail"}"></p>` as Element;
+      const numeric = html`<p class="&#x${"41"}; ${"tail"}"></p>` as Element;
+      return (
+        named("amp").getAttribute("class") === "& tail" &&
+        named("lt").getAttribute("class") === "< tail" &&
+        numeric.getAttribute("class") === "A tail"
+      );
+    });
+
+    it("caches quoted attribute slots without changing parser-sensitive values", () => {
+      html`<p>init</p>`;
+      const prototype = window.Range.prototype;
+      const parse = prototype.createContextualFragment;
+      let parseCount = 0;
+      prototype.createContextualFragment = function (source) {
+        parseCount++;
+        return parse.call(this, source);
+      };
+      const make = (left: unknown, right: unknown) =>
+        html`<p class="${left} ${right}"></p>` as HTMLParagraphElement;
+      const left = reactive("cold");
+      const right = reactive("start");
+      try {
+        const first = make("one", "two");
+        const second = make("three", "four");
+        const cached = parseCount === 1;
+        const entity = make("&amp;", "literal");
+        const fallback = parseCount === 2;
+        const bound = make(left, right);
+        const unmount = render(bound, "", false);
+        try {
+          left("warm");
+          right("ready");
+          return (
+            cached &&
+            fallback &&
+            parseCount === 2 &&
+            first.className === "one two" &&
+            second.className === "three four" &&
+            entity.className === "& literal" &&
+            bound.className === "warm ready"
+          );
+        } finally {
+          unmount();
+        }
+      } finally {
+        prototype.createContextualFragment = parse;
+        unset(left);
+        unset(right);
+      }
+    });
+
+    it("keeps legacy marker substitution consistent across slot counts", () => {
+      const middle = reactive("before");
+      const show = (attr: string, text: string) =>
+        html`<p data-text="${attr}|${middle}|${"$&"}|${"four"}|${"five"}">
+          ${text}|${middle}|${"$&"}|${"four"}|${"five"}
+        </p>`;
+      const first = show("__hydro1__", "__hydro6__");
+      const second = show("different", "second");
+      const sparse = html`<p data-text="${"__hydro1__"}|${middle}">
+        ${"__hydro3__"}|${middle}
+      </p>`;
+      const stopFirst = render(first, "", false);
+      const stopSecond = render(second, "", false);
+      const stopSparse = render(sparse, "", false);
+
+      try {
+        middle("after");
+        return (
+          first.getAttribute("data-text") === "after|after|$&|four|five" &&
+          first.textContent.trim() === "after|after|$&|four|five" &&
+          second.getAttribute("data-text") === "different|after|$&|four|five" &&
+          second.textContent.trim() === "second|after|$&|four|five" &&
+          sparse.getAttribute("data-text") === "after|after" &&
+          sparse.textContent.trim() === "after|after"
+        );
+      } finally {
+        stopFirst();
+        stopSecond();
+        stopSparse();
+        unset(middle);
+      }
+    });
+
+    it("keeps dense marker replacement sequential for assembled and overlapping tokens", () => {
+      const fields = Array<string>(10).fill("safe_value");
+      const attr = [
+        '<p data-text="',
+        "1__|",
+        ...Array<string>(10).fill("|"),
+        '"></p>',
+      ];
+      const text = [
+        "<p>",
+        "",
+        "",
+        "hydro1",
+        ...Array<string>(8).fill(""),
+        "</p>",
+      ];
+      const attrSite = Object.assign(attr, { raw: [...attr] });
+      const textSite = Object.assign(text, { raw: [...text] });
+      const buildText = () =>
+        html(
+          textSite,
+          "one",
+          "two",
+          "three",
+          "four",
+          "five",
+          ...Array<string>(7).fill(""),
+        );
+      html(attrSite, "warm", "two", ...fields);
+      buildText();
+      const assembled = html(attrSite, "__hydro", "two", ...fields);
+      const overlapping = buildText();
+      return (
+        assembled.getAttribute("data-text") ===
+          ["two", "two", ...fields].join("|") &&
+        overlapping.textContent === "onetwo__hydro2twohydro3__five"
+      );
+    });
+
+    it("refreshes a same-source listener without losing the focused element", () => {
+      const calls: string[] = [];
+      const button = (label: string) =>
+        html`<button onclick=${() => calls.push(label)}>
+          press
+        </button>` as HTMLButtonElement;
+      const first = button("old");
+      const next = button("new");
+      const stop = render(first, "", false);
+
+      try {
+        first.focus();
+        const equal = internals.compare(first, next);
+        first.click();
+        render(next, first, false);
+        first.click();
+        return (
+          equal &&
+          first.isConnected &&
+          document.activeElement === first &&
+          calls.join(",") === "old,new"
+        );
+      } finally {
+        stop();
+        next.remove();
+      }
+    });
+
+    it("keeps tracked listener order and receiver when refreshing a callback", () => {
+      const calls: string[] = [];
+      let receiver: HTMLButtonElement | undefined;
+      const button = (label: string) =>
+        html`<button
+          onclick=${function (this: HTMLButtonElement, event: Event) {
+            receiver = this;
+            calls.push(label);
+            event.stopImmediatePropagation();
+          }}
+        >
+          press
+        </button>` as HTMLButtonElement;
+      const first = button("old");
+      const stop = render(first, "", false);
+      const native = () => calls.push("native");
+      first.addEventListener("click", native);
+
+      try {
+        render(button("new"), first, false);
+        first.click();
+        const preserved =
+          first.isConnected && receiver === first && calls.join(",") === "new";
+        stop();
+        first.click();
+        return preserved && calls.join(",") === "new,native";
+      } finally {
+        stop();
+        first.removeEventListener("click", native);
+      }
+    });
+
+    it("uses the new listener when equal markup captures different values", () => {
+      const calls: string[] = [];
+      const button = (label: string) =>
+        html`<button onclick=${() => calls.push(label)}>press</button>`;
+      const first = button("old");
+      const host = html`<section>${first}</section>`;
+      const stop = render(host, "", false);
+
+      try {
+        render(button("new"), first, false);
+        host.firstElementChild.click();
+        return calls.join(",") === "new";
+      } finally {
+        stop();
+      }
+    });
+
+    it("uses the new listener inside structurally equal descendants", () => {
+      const calls: string[] = [];
+      const panel = (label: string) =>
+        html`<article data-panel=${label}>
+          <section>
+            <button onclick=${() => calls.push(label)}>press</button>
+          </section>
+        </article>`;
+      const first = panel("old");
+      const host = html`<div>${first}</div>`;
+      const stop = render(host, "", false);
+
+      try {
+        render(panel("new"), first, false);
+        host.querySelector("button").click();
+        return calls.join(",") === "new";
+      } finally {
+        stop();
+      }
+    });
+
+    it("reuses equal event registrations and replaces changed names and options", () => {
+      const calls: string[] = [];
+      const handler = (event: Event) => calls.push(event.type);
+      const button = (options: AddEventListenerOptions) =>
+        html`<button onclick=${{ event: handler, options }}>press</button>`;
+      const first = button({});
+      const host = html`<section>${first}</section>`;
+      const stop = render(host, "", false);
+      try {
+        render(button({ capture: false }), first, false);
+        const reused = host.firstElementChild === first;
+        render(button({ once: true }), first, false);
+        const once = host.firstElementChild;
+        once.click();
+        once.click();
+        render(button({ once: true }), once, false);
+        const renewed = host.firstElementChild;
+        renewed.click();
+        renewed.click();
+
+        render(
+          html`<button onchange=${handler}>press</button>`,
+          renewed,
+          false,
+        );
+        const changed = host.firstElementChild;
+        changed.click();
+        changed.dispatchEvent(new window.Event("change"));
+
+        render(button({ capture: true }), changed, false);
+        const capture = host.firstElementChild;
+        const target = document.createElement("span");
+        target.addEventListener("click", () => calls.push("target"));
+        capture.append(target);
+        target.dispatchEvent(new window.Event("click", { bubbles: true }));
+        return reused && calls.join(",") === "click,click,change,click,target";
+      } finally {
+        stop();
+      }
+    });
+
+    it("distinguishes identical hooks registered for different lifecycle phases", () => {
+      const hook = () => undefined;
+      const first = html`<p>same</p>`;
+      const second = html`<p>same</p>`;
+      onRender(hook, first);
+      onCleanup(hook, second);
+      return internals.compare(first, second) === false;
+    });
+
+    it("uses the new JSX event property when markup stays equal", () => {
+      const calls: string[] = [];
+      const button = (label: string) =>
+        h("button", { onclick: () => calls.push(label) }, "press");
+      const first = button("old");
+      const host = h("section", null, first);
+      const stop = render(host, "", false);
+
+      try {
+        render(button("new"), first, false);
+        host.firstElementChild.click();
+        return calls.join(",") === "new";
+      } finally {
+        stop();
+      }
+    });
+
+    it("does not read event properties on nodes JSX did not wire", () => {
+      class ReviewElement extends window.HTMLElement {
+        get onreview() {
+          throw new Error("Unassigned event property was read");
+        }
+
+        set onreview(_handler: () => void) {}
+      }
+      const name = "hydro-review-event-element";
+      window.customElements.define(name, ReviewElement);
+      const configured = h(name, { onreview: () => undefined });
+      const first = document.createElement(name);
+      const second = document.createElement(name);
+
+      return (
+        internals.compare(first, second) &&
+        !internals.compare(configured, first)
+      );
+    });
+
+    it("refreshes a JSX listener on the same focused element", () => {
+      const calls: string[] = [];
+      const button = (label: string) =>
+        h(
+          "button",
+          { onclick: () => calls.push(label) },
+          "press",
+        ) as HTMLButtonElement;
+      const first = button("old");
+      const next = button("new");
+      const stop = render(first, "", false);
+
+      try {
+        first.focus();
+        render(next, first, false);
+        first.click();
+        return document.activeElement === first && calls.join(",") === "new";
+      } finally {
+        stop();
+        next.remove();
+      }
+    });
+
     it("updates one reactive value in multiple nodes", () => {
       const value = reactive("one");
       const first = html`<p>${value}</p>`;
@@ -78,6 +756,204 @@ export function registerAdditionalTests(
       unmountSecond();
       unset(value);
       return condition;
+    });
+
+    it("keeps the most recent signal assignment when promises resolve out of order", async () => {
+      const value = reactive("initial");
+      const older = Promise.withResolvers<string>();
+      const newer = Promise.withResolvers<string>();
+      const publications: string[] = [];
+      const stopWatch = watchEffect(() => publications.push(getValue(value)));
+      const elem = html`<p>${value}</p>`;
+      const stop = render(elem, "", false);
+
+      try {
+        value(older.promise);
+        value(newer.promise);
+        newer.resolve("latest");
+        await newer.promise;
+        const latest = elem.textContent === "latest";
+        older.resolve("obsolete");
+        await older.promise;
+        return (
+          latest &&
+          getValue(value) === "latest" &&
+          elem.textContent === "latest" &&
+          publications.join(",") === "initial,latest"
+        );
+      } finally {
+        stopWatch();
+        stop();
+        unset(value);
+      }
+    });
+
+    it("ignores superseded promise rejection and does not resurrect unset signals", async () => {
+      const value = reactive("initial");
+      const rejected = Promise.withResolvers<string>();
+      const removed = Promise.withResolvers<string>();
+      try {
+        value(rejected.promise);
+        value("current");
+        rejected.reject(new Error("superseded test promise"));
+        await rejected.promise.catch(() => undefined);
+        const kept = getValue(value) === "current";
+
+        value(removed.promise);
+        unset(value);
+        removed.resolve("obsolete");
+        await removed.promise;
+        return kept && getValue(value) === undefined;
+      } finally {
+        unset(value);
+      }
+    });
+
+    it("supports DisposableStack.defer with ordinary cleanup functions", () => {
+      if (typeof DisposableStack !== "function") return true;
+      const stack = new DisposableStack();
+      const value = reactive("first");
+      const elem = html`<p data-value=${value}></p>`;
+      let cleanups = 0;
+      let effects = 0;
+      let attributes = 0;
+      onCleanup(() => cleanups++, elem);
+      const unmount = render(elem, "", false);
+      const stop = watchEffect(() => {
+        getValue(value);
+        effects++;
+      });
+      const unsubscribe = onAttributeChange(() => attributes++, elem);
+      stack.defer(unmount);
+      stack.defer(stop);
+      stack.defer(unsubscribe);
+
+      try {
+        value("second");
+        stack.dispose();
+        value("third");
+        unmount();
+        return (
+          !elem.isConnected &&
+          cleanups === 1 &&
+          effects === 2 &&
+          attributes === 1
+        );
+      } finally {
+        stop();
+        unsubscribe();
+        unmount();
+        unset(value);
+      }
+    });
+
+    it("renders externally provided text without parsing it as markup", () => {
+      const elem = html`<p></p>`;
+      const text = "<em>plain text</em> {{literal}}";
+      elem.textContent = text;
+      const stop = render(elem, "", false);
+      try {
+        return elem.textContent === text && elem.childElementCount === 0;
+      } finally {
+        stop();
+      }
+    });
+
+    it("keeps neighboring text bindings aligned after an empty slot grows", () => {
+      const first = reactive(undefined);
+      const second = reactive("tail");
+      const separator = html`<hr />`;
+      const cached = html`<p>(${first}/${second}/${first})</p>`;
+      const fallback = html`<div>
+        ${separator}
+        <p>(${first}/${second}/${first})</p>
+      </div>`;
+      const stopCached = render(cached, "", false);
+      const stopFallback = render(fallback, "", false);
+
+      try {
+        const paragraph = fallback.querySelector("p");
+        const matches = (text: string) =>
+          cached.textContent === text && paragraph?.textContent === text;
+        const initial = matches("(/tail/)");
+        first("\u{1F642}long");
+        const grew = matches("(\u{1F642}long/tail/\u{1F642}long)");
+        second("x");
+        const neighbor = matches("(\u{1F642}long/x/\u{1F642}long)");
+        first(undefined);
+        return initial && grew && neighbor && matches("(/x/)");
+      } finally {
+        stopCached();
+        stopFallback();
+        unset(first);
+        unset(second);
+      }
+    });
+
+    it("keeps a serialized object and its suffix aligned after replacement", () => {
+      const object = reactive({ name: "short" });
+      const suffix = reactive("tail");
+      const elem = html`<p>(${object}/${suffix})</p>`;
+      const stop = render(elem, "", false);
+
+      try {
+        const initial = elem.textContent === '({"name":"short"}/tail)';
+        object({ name: "a longer value" });
+        const replaced =
+          elem.textContent === '({"name":"a longer value"}/tail)';
+        suffix("x");
+        return (
+          initial &&
+          replaced &&
+          elem.textContent === '({"name":"a longer value"}/x)'
+        );
+      } finally {
+        stop();
+        unset(object);
+        unset(suffix);
+      }
+    });
+
+    it("keeps queued text and attribute slots aligned when a falsy child is replaced", async () => {
+      const data = reactive({ first: false, last: "tail" });
+      const elem = html`<p
+        data-text="(${data.first}/${data.last}/${data.first})"
+      >
+        (${data.first}/${data.last}/${data.first})
+      </p>`;
+      const stop = render(elem, "", false);
+
+      try {
+        setAsyncUpdate(data.first, true);
+        data({ first: "longer", last: "x" });
+        await sleep(20);
+        return (
+          elem.textContent.trim() === "(longer/x/longer)" &&
+          elem.getAttribute("data-text") === "(longer/x/longer)"
+        );
+      } finally {
+        stop();
+        unset(data);
+      }
+    });
+
+    it("keeps neighboring attribute bindings aligned when an empty attribute is removed", () => {
+      const first = reactive("");
+      const second = reactive("");
+      const elem = html`<p data-text="${first}${second}"></p>`;
+      const stop = render(elem, "", false);
+
+      try {
+        first(undefined);
+        const absent = !elem.hasAttribute("data-text");
+        second("second");
+        first("first");
+        return absent && elem.getAttribute("data-text") === "firstsecond";
+      } finally {
+        stop();
+        unset(first);
+        unset(second);
+      }
     });
 
     it("preserves table row attributes", () => {

@@ -2,7 +2,10 @@
 !dist/
 dist/*
 !dist/library.js
+!dist/library.min.js
 !dist/library.d.ts
+!dist/debug.js
+!dist/debug.d.ts
 !dist/jsx-runtime.js
 !dist/jsx-runtime.d.ts
 !dist/jsx-dev-runtime.js

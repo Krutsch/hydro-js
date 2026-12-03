@@ -1,6 +1,6 @@
 {
   "name": "hydro-js",
-  "version": "1.10.3",
+  "version": "2.0.0",
   "description": "A lightweight reactive library",
   "type": "module",
   "main": "./dist/library.js",
@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/library.d.ts",
       "default": "./dist/library.js"
+    },
+    "./debug": {
+      "types": "./dist/debug.d.ts",
+      "default": "./dist/debug.js"
     },
     "./jsx-runtime": {
       "types": "./dist/jsx-runtime.d.ts",
@@ -21,7 +25,7 @@
     }
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && esbuild dist/library.js --minify --format=esm --outfile=dist/library.min.js",
     "dev": "concurrently \"serve dist\" \"tsc -w\"",
     "test": "npm run test:dom && npm run test:browser",
     "test:dom": "tsc && node dist/testHAPPYDOM.js && node dist/testJSDOM.js",
@@ -47,15 +51,15 @@
   "devDependencies": {
     "@esm-bundle/chai": "^4.3.4",
     "@types/jsdom": "^30.0.0",
-    "@web/test-runner": "^1.0.0",
-    "@web/test-runner-playwright": "^1.0.0",
-    "concurrently": "^10.0.7",
+    "@web/test-runner": "^1.0.1",
+    "@web/test-runner-playwright": "^1.0.2",
+    "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
-    "jsdom": "^31.0.0",
-    "playwright": "^1.65.0",
-    "playwright-core": "^1.65.0",
-    "serve": "^14.2.7",
+    "jsdom": "^31.0.1",
+    "playwright": "^1.65.2",
+    "playwright-core": "^1.65.2",
+    "serve": "^14.2.8",
     "typescript": "^7.0.2"
   },
   "repository": {
