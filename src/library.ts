@@ -95,7 +95,7 @@ const enum Placeholder {
 
 // Hoisted out of the hot paths: every `window.X` is a global object lookup.
 const NodeConstructor = window.Node;
-const SHOW_ELEMENT = window.NodeFilter.SHOW_ELEMENT;
+const SHOW_ELEMENT = 0x1; // NodeFilter.SHOW_ELEMENT; LinkeDOM has no NodeFilter
 
 // The Range and its template-context setup are only needed to parse HTML
 // strings, so they are created on the first html() parse instead of at module
@@ -105,7 +105,11 @@ let fragmentRange: Range | undefined;
 function defaultParser(DOMString: string): DocumentFragment {
   if (!fragmentRange) {
     fragmentRange = document.createRange();
-    fragmentRange.selectNodeContents(document.createElement("template"));
+    fragmentRange.selectNodeContents(
+      typeof fragmentRange.setStart === "function"
+        ? document.createElement("template")
+        : document,
+    );
   }
   const fragment = fragmentRange.createContextualFragment(DOMString);
   // Firefox 159 leaves template-context nodes without a custom element registry.
@@ -188,7 +192,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -290,7 +294,13 @@ function isFunction(func: Function | unknown): func is Function {
   return typeof func === Placeholder.function;
 }
 function isTextNode(node: Node): node is Text {
-  return (node as Text).splitText !== undefined;
+  return isTextType(node.nodeType);
+}
+function isTextType(type: number) {
+  return (
+    type === NodeConstructor.TEXT_NODE ||
+    type === NodeConstructor.CDATA_SECTION_NODE
+  );
 }
 function isNode(node: unknown): node is Node {
   return isObject(node) && node instanceof NodeConstructor;
@@ -319,7 +329,11 @@ function proxyOr(value: unknown, fallback: hydroObject): hydroObject {
   return isObject(value) && isProxy(value) ? value : fallback;
 }
 function isServerSide() {
-  return /Node\.js|Deno|Bun|HappyDOM|jsdom/.test(window.navigator.userAgent);
+  return (
+    // LinkeDOM reports a Chrome user agent but, unlike browsers, has no NodeFilter.
+    !window.NodeFilter ||
+    /Node\.js|Deno|Bun|HappyDOM|jsdom/.test(window.navigator.userAgent)
+  );
 }
 let eventFunctionCounter = 0;
 function randomText() {
@@ -1259,43 +1273,57 @@ function setReactivity(
     return;
   }
 
-  const elems = document.createNodeIterator(DOM, SHOW_ELEMENT);
   let selectBindings: selectBinding[] | undefined;
-  let elem;
-  while ((elem = elems.nextNode() as Element)) {
-    for (const key of elem.getAttributeNames()) {
-      // Set functions
-      const val = elem.getAttribute(key)!;
-      if (eventFunctions && key.startsWith("on")) {
-        if (!(eventFunctions instanceof Map)) {
-          eventFunctions = new Map(Object.entries(eventFunctions));
+  // A depth-first walk instead of a NodeIterator: it sees nodes inserted while
+  // wiring (LinkeDOM's iterator is not live), leaves no iterator registered on
+  // the document, and only descends into elements and fragments.
+  let node: Node | null = DOM;
+  while (node) {
+    const parent: Node | null = node === DOM ? null : node.parentNode;
+    const following: Node | null = parent ? node.nextSibling : null;
+    const type = node.nodeType;
+    let next: Node | null = null;
+    if (type === NodeConstructor.ELEMENT_NODE) {
+      const elem = node as Element;
+      for (const key of elem.getAttributeNames()) {
+        // Set functions
+        const val = elem.getAttribute(key)!;
+        if (eventFunctions && key.startsWith("on")) {
+          if (!(eventFunctions instanceof Map)) {
+            eventFunctions = new Map(Object.entries(eventFunctions));
+          }
+          const event = eventFunctions.get(val);
+          if (event) {
+            bindEvent(elem, key, event);
+            continue;
+          }
         }
-        const event = eventFunctions.get(val);
-        if (event) {
-          bindEvent(elem, key, event);
-          continue;
+        if (
+          key === Placeholder.twoWay &&
+          elem instanceof window.HTMLSelectElement
+        ) {
+          (selectBindings ??= []).push([elem, val]);
+        } else {
+          setReactivitySingle(elem, key, val);
         }
       }
-      if (
-        key === Placeholder.twoWay &&
-        elem instanceof window.HTMLSelectElement
-      ) {
-        (selectBindings ??= []).push([elem, val]);
-      } else {
-        setReactivitySingle(elem, key, val);
-      }
+      next = elem.firstChild;
+    } else if (isTextType(type)) {
+      if (containsReactiveMarker(node.nodeValue!))
+        setReactivitySingle(node as Text);
+    } else if (type === NodeConstructor.DOCUMENT_FRAGMENT_NODE) {
+      next = node.firstChild;
     }
 
-    let childNode = elem.firstChild;
-    while (childNode) {
-      if (
-        isTextNode(childNode) &&
-        containsReactiveMarker(childNode.nodeValue ?? "")
-      ) {
-        setReactivitySingle(childNode);
-      }
-      childNode = childNode.nextSibling;
+    if (parent && node.parentNode !== parent) {
+      node = parent;
+      next = following;
     }
+    while (!next && node && node !== DOM) {
+      next = node.nextSibling;
+      node = node.parentNode;
+    }
+    node = next;
   }
   wireSelectBindings(selectBindings);
 }
@@ -2970,32 +2998,33 @@ const proxyHandler = {
           ? (receiver.indexOf(val) as number)
           : -1;
       if (swapIndex !== -1) {
-        /* c8 ignore start */
         const [elem] = bindMap.get(val)!;
         if (lastSwapElem !== elem) {
           const [oldElem] = bindMap.get(oldVal)!;
           lastSwapElem = oldElem;
 
-          const prevElem = elem.previousSibling!;
-          const prevOldElem = oldElem.previousSibling!;
-
           // Move it in the array too without triggering the proxy set
           receiver.splice(Number(key), 1, val);
           receiver.splice(swapIndex, 1, oldVal);
 
-          const changedParents = new Set<Node>();
-          if (prevElem.parentNode)
-            changedParents.add(prevElem.parentNode as Node);
-          if (prevOldElem.parentNode)
-            changedParents.add(prevOldElem.parentNode as Node);
-          prevElem.after(oldElem);
-          prevOldElem.after(elem);
-          for (const parent of changedParents) notifyTreeChange(parent);
+          const elemParent = elem.parentNode;
+          const oldParent = oldElem.parentNode;
+          if (elemParent && oldParent && elem !== oldElem) {
+            const next = elem.nextSibling;
+            if (next === oldElem) {
+              elemParent.insertBefore(oldElem, elem);
+            } else {
+              const adjacent = oldElem.nextSibling === elem;
+              oldParent.insertBefore(elem, oldElem);
+              if (!adjacent) elemParent.insertBefore(oldElem, next);
+            }
+            notifyTreeChange(elemParent);
+            if (oldParent !== elemParent) notifyTreeChange(oldParent);
+          }
           lastSwapElem = null;
         }
         return true;
       } else {
-        /* c8 ignore end */
         returnSet = Reflect.set(target, key, val, receiver);
       }
     }

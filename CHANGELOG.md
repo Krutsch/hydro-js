@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.0 2026-12-04
+
+- feat: support LinkeDOM for server-side rendering
+- fix: swapping bound keyed rows no longer throws when a swapped row has no previous sibling
+
 ## 2.0.0 2026-12-03
 
 ### Breaking Changes

@@ -15,6 +15,7 @@ type AdditionalTestApi = {
     onCleanup: any;
     onAttributeChange: any;
     onTreeChange: any;
+    hydro: any;
     view: any;
     internals: any;
 };
