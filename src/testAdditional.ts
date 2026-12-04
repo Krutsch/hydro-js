@@ -3,6 +3,7 @@ import {
   createHTMLTag,
   discardRenderCandidate,
   getAttributeBindings,
+  setReactivity,
   setShouldSetReactivity,
 } from "./library.js";
 import {
@@ -29,6 +30,7 @@ type AdditionalTestApi = {
   onCleanup: any;
   onAttributeChange: any;
   onTreeChange: any;
+  hydro: any;
   view: any;
   internals: any;
 };
@@ -54,11 +56,79 @@ export function registerAdditionalTests(
     onCleanup,
     onAttributeChange,
     onTreeChange,
+    hydro,
     view,
     internals,
   } = api;
 
   describe("shared coverage additions", () => {
+    it("wires reactive nodes inserted while traversing", () => {
+      const child = document.createElement("span");
+      child.textContent = "{{nestedDuringTraversal}}";
+      hydro.nestedDuringTraversal = "before";
+      hydro.nestedDuringTraversalChild = child;
+      const root = html`<div>{{nestedDuringTraversalChild}}</div>` as Element;
+      const stop = render(root, "", false);
+      try {
+        const initial = root.textContent === "before";
+        hydro.nestedDuringTraversal = "after";
+        return initial && root.textContent === "after";
+      } finally {
+        stop();
+        hydro.nestedDuringTraversalChild = null;
+        hydro.nestedDuringTraversal = null;
+      }
+    });
+
+    it("continues wiring after a reactive attribute removes its element", () => {
+      class RemoveDuringWiring extends window.HTMLElement {
+        static observedAttributes = ["data-remove"];
+
+        attributeChangedCallback(
+          _name: string,
+          _previous: string | null,
+          value: string | null,
+        ) {
+          if (value === "remove") this.remove();
+        }
+      }
+      const name = "hydro-remove-during-wiring";
+      window.customElements.define(name, RemoveDuringWiring);
+      const root = document.createElement("section");
+      const branch = document.createElement("div");
+      const removing = [
+        document.createElement(name),
+        document.createElement(name),
+      ];
+      const following = document.createElement("p");
+      for (const element of removing)
+        element.setAttribute("data-remove", "{{removeDuringWiring}}");
+      following.setAttribute("title", "{{followingDuringWiring}}");
+      following.textContent = "{{followingDuringWiring}}";
+      branch.append(removing[1]);
+      root.append(removing[0], branch, following);
+      hydro.removeDuringWiring = "remove";
+      hydro.followingDuringWiring = "before";
+      const stop = render(root, "", false);
+      const matches = (value: string) =>
+        following.title === value && following.textContent === value;
+
+      try {
+        setReactivity(root);
+        const initialized = matches("before");
+        hydro.followingDuringWiring = "after";
+        return (
+          removing.every((element) => element.parentNode === null) &&
+          initialized &&
+          matches("after")
+        );
+      } finally {
+        stop();
+        hydro.removeDuringWiring = null;
+        hydro.followingDuringWiring = null;
+      }
+    });
+
     it("keeps attribute binding sources distinct across aliasing and replacement", () => {
       const state = reactive({ label: "before" });
       const scalar = reactive("scalar");
@@ -237,7 +307,9 @@ export function registerAdditionalTests(
           if (item === "deferred") return html`<li>${state}</li>`;
           if (item === "fragment") {
             const row = wired`${state}<li>tail</li>`;
-            fragmentReady = row.textContent === "readytail";
+            fragmentReady =
+              row.firstChild?.textContent === "ready" &&
+              row.lastChild?.textContent === "tail";
             return row;
           }
           const row =
@@ -258,6 +330,20 @@ export function registerAdditionalTests(
         setShouldSetReactivity(true);
         unmount();
         unset(rows);
+        unset(state);
+      }
+    });
+
+    it("keeps comments beside explicitly wired elements", () => {
+      const state = reactive("ready");
+      const wired = createHTMLTag({ reactivity: true });
+      try {
+        const fragment = wired`<!--kept--><p>${state}</p>`;
+        return (
+          fragment.firstChild?.nodeType === window.Node.COMMENT_NODE &&
+          fragment.lastChild?.textContent === "ready"
+        );
+      } finally {
         unset(state);
       }
     });
@@ -421,7 +507,7 @@ export function registerAdditionalTests(
 
     it("caches quoted attribute slots without changing parser-sensitive values", () => {
       html`<p>init</p>`;
-      const prototype = window.Range.prototype;
+      const prototype: Range = Object.getPrototypeOf(document.createRange());
       const parse = prototype.createContextualFragment;
       let parseCount = 0;
       prototype.createContextualFragment = function (source) {
@@ -660,14 +746,30 @@ export function registerAdditionalTests(
         const changed = host.firstElementChild;
         changed.click();
         changed.dispatchEvent(new window.Event("change"));
+        return reused && calls.join(",") === "click,click,change";
+      } finally {
+        stop();
+      }
+    });
 
-        render(button({ capture: true }), changed, false);
-        const capture = host.firstElementChild;
+    it("dispatches tracked capture listeners before target listeners", () => {
+      const calls: string[] = [];
+      const handler = (event: Event) => calls.push(event.type);
+      const previous = html`<button onchange=${handler}>press</button>`;
+      const host = html`<section>${previous}</section>`;
+      const stop = render(host, "", false);
+      try {
+        const capture = { event: handler, options: { capture: true } };
+        render(
+          html`<button onclick=${capture}>press</button>`,
+          previous,
+          false,
+        );
         const target = document.createElement("span");
         target.addEventListener("click", () => calls.push("target"));
-        capture.append(target);
+        host.firstElementChild.append(target);
         target.dispatchEvent(new window.Event("click", { bubbles: true }));
-        return reused && calls.join(",") === "click,click,change,click,target";
+        return calls.join(",") === "click,target";
       } finally {
         stop();
       }
@@ -1139,16 +1241,12 @@ export function registerAdditionalTests(
         id="viewAppendScopedScan"
       ></ul>` as HTMLUListElement;
       const unmount = render(list, "", false);
-      const originalIterator = document.createNodeIterator;
+      const getAttributeNames = list.getAttributeNames;
       let fullRootScans = 0;
-      document.createNodeIterator = ((
-        root: Node,
-        whatToShow: number,
-        filter?: NodeFilter | null,
-      ) => {
-        if (root === list) fullRootScans++;
-        return originalIterator.call(document, root, whatToShow, filter);
-      }) as typeof document.createNodeIterator;
+      list.getAttributeNames = function () {
+        fullRootScans++;
+        return getAttributeNames.call(this);
+      };
       let clicks = 0;
       try {
         view(
@@ -1167,7 +1265,7 @@ export function registerAdditionalTests(
         (list.lastElementChild as HTMLLIElement).click();
         return fullRootScans === 0 && clicks === 1;
       } finally {
-        document.createNodeIterator = originalIterator;
+        list.getAttributeNames = getAttributeNames;
         unmount();
         unset(data);
         setReuseElements(true);
@@ -1331,18 +1429,39 @@ export function registerAdditionalTests(
       const data = reactive([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const list = html`<ul id="shared-keyed"></ul>`;
       const unmount = render(list, "", false);
-      view("#shared-keyed", data, (_item: any, index: number) =>
-        h("li", { bind: data[index] }, data[index].id),
-      );
-      data((current: any[]) => {
-        [current[1], current[2]] = [current[2], current[1]];
-      });
-      await sleep(5);
-      const condition = list.textContent === "132";
-      unmount();
-      unset(data);
-      setReuseElements(true);
-      return condition;
+      try {
+        view("#shared-keyed", data, (_item: any, index: number) =>
+          h("li", { bind: data[index] }, data[index].id),
+        );
+        const nodes = Array.from<Element>(list.children);
+        const order = [1, 2, 3];
+        if (nodes.length !== order.length || list.textContent !== "123")
+          return false;
+        for (const [left, right] of [
+          [1, 2],
+          [0, 1],
+          [1, 0],
+          [0, 2],
+        ]) {
+          [nodes[left], nodes[right]] = [nodes[right], nodes[left]];
+          [order[left], order[right]] = [order[right], order[left]];
+          data((current: any[]) => {
+            [current[left], current[right]] = [current[right], current[left]];
+          });
+          await sleep(5);
+          if (
+            list.textContent !== order.join("") ||
+            list.children.length !== nodes.length ||
+            nodes.some((node, index) => list.children[index] !== node)
+          )
+            return false;
+        }
+        return true;
+      } finally {
+        unmount();
+        unset(data);
+        setReuseElements(true);
+      }
     });
   });
 }

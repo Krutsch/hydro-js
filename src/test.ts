@@ -14,6 +14,7 @@ import {
   onRender,
   onCleanup,
   onMount,
+  disposeServerRenders,
   onAttributeChange,
   onTreeChange,
   internals,
@@ -43,6 +44,31 @@ export function registerTestSuite(
     Array.from(document.body.children).filter(
       (element) => element.localName !== "script",
     ).length;
+  if (runtime !== "browser") {
+    it("serializes reactive server markup and disposes it without client setup", () => {
+      const label = reactive("before");
+      const paragraph = html`<p data-label=${label}>${label}</p>` as Element;
+      let mounted = 0;
+      let cleaned = 0;
+      onMount(() => {
+        mounted++;
+      }, paragraph);
+      onCleanup(() => cleaned++, paragraph);
+      const unmount = render(paragraph, "", false);
+      try {
+        label("after");
+        const serialized =
+          paragraph.outerHTML === '<p data-label="after">after</p>';
+        disposeServerRenders();
+        return (
+          serialized && !paragraph.isConnected && mounted === 0 && cleaned === 1
+        );
+      } finally {
+        unmount();
+        unset(label);
+      }
+    });
+  }
   registerAdditionalTests(
     {
       describe,
@@ -61,6 +87,7 @@ export function registerTestSuite(
       onCleanup,
       onAttributeChange,
       onTreeChange,
+      hydro,
       view,
       internals,
     },
@@ -73,24 +100,26 @@ export function registerTestSuite(
     describe("functions", () => {
       describe("h", () => {
         it("does not scan static nested elements for reactivity", () => {
-          const createNodeIterator = document.createNodeIterator;
+          const prototype = window.Element.prototype;
+          const getAttributeNames = prototype.getAttributeNames;
           let scans = 0;
-          document.createNodeIterator = ((
-            root: Node,
-            whatToShow: number,
-            filter?: NodeFilter | null,
-          ) => {
+          prototype.getAttributeNames = function () {
             scans++;
-            return createNodeIterator.call(document, root, whatToShow, filter);
-          }) as typeof document.createNodeIterator;
+            return getAttributeNames.call(this);
+          };
 
           try {
-            h("div", null, h("span", null, h("b", null, "static")));
+            const tree = h(
+              "div",
+              null,
+              h("span", null, h("b", null, "static")),
+            );
+            const skipped = scans === 0;
+            setReactivity(tree);
+            return skipped && scans > 0;
           } finally {
-            document.createNodeIterator = createNodeIterator;
+            prototype.getAttributeNames = getAttributeNames;
           }
-
-          return scans === 0;
         });
 
         it("keeps event props on static elements", () => {
@@ -406,7 +435,7 @@ export function registerTestSuite(
           </tr>` as HTMLTableRowElement;
           const tbody = document.createElement("tbody");
           tbody.append(row);
-          row.querySelector("a")!.dispatchEvent(new window.MouseEvent("click"));
+          row.querySelector("a")!.click();
 
           return (
             row.localName === "tr" &&
@@ -878,11 +907,10 @@ export function registerTestSuite(
           return elem.id === "test" && !elem.hasAttribute("{{attr}}");
         });
 
-        it("two-way attribute", () => {
+        it("binds two-way input and textarea attributes", () => {
           const text = reactive("text");
           const checked = reactive(true);
           const checkedRadio = reactive("A");
-          const select = reactive("cat");
           const datetime = reactive("2018-06-08T00:00");
 
           const unmount = render(html`
@@ -925,17 +953,6 @@ export function registerTestSuite(
                 />
                 B
               </label>
-
-              <label for="pet-select">Choose a pet:</label>
-              <select name="pets" id="pet-select" two-way=${select}>
-                <option value="">--Please choose an option--</option>
-                <option value="dog">Dog</option>
-                <option value="cat">Cat</option>
-                <option value="hamster">Hamster</option>
-                <option value="parrot">Parrot</option>
-                <option value="spider">Spider</option>
-                <option value="goldfish">Goldfish</option>
-              </select>
             </div>
           `);
           let cond =
@@ -950,8 +967,6 @@ export function registerTestSuite(
             //@ts-ignore
             !$("#radio2").checked &&
             //@ts-ignore
-            $("select").value === "cat" &&
-            //@ts-ignore
             $("#datetime").value === "2018-06-08T00:00";
 
           // Code Coverage
@@ -962,7 +977,6 @@ export function registerTestSuite(
           text("haha");
           checked(false);
           checkedRadio("B");
-          select("dog");
           datetime("2018-06-09T00:00");
 
           setTimeout(() => {
@@ -970,7 +984,6 @@ export function registerTestSuite(
             unset(text);
             unset(checked);
             unset(checkedRadio);
-            unset(select);
             unset(datetime);
           });
 
@@ -987,10 +1000,28 @@ export function registerTestSuite(
             //@ts-ignore
             $("#radio2").checked &&
             //@ts-ignore
-            $("select").value === "dog" &&
-            //@ts-ignore
             $("#datetime").value === "2018-06-09T00:00"
           );
+        });
+
+        it("binds a two-way single select", () => {
+          const value = reactive("cat");
+          const select = html`<select two-way=${value}>
+            <option value="dog">Dog</option>
+            <option value="cat">Cat</option>
+          </select>` as HTMLSelectElement;
+          const unmount = render(select, "", false);
+          try {
+            if (select.value !== "cat") return false;
+            value("dog");
+            if (String(select.value) !== "dog") return false;
+            select.value = "cat";
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+            return getValue(value) === "cat";
+          } finally {
+            unmount();
+            unset(value);
+          }
         });
 
         it("binds every selection in a native multiple select", () => {
@@ -1275,23 +1306,16 @@ export function registerTestSuite(
           const number = reactive(5);
           const elem = reactive(html`<p>${number}</p>`);
           const unmount = render(elem);
-          const cond = getValue(elem).textContent!.includes(
-            String(getValue(number)),
-          );
-
-          setTimeout(() => number(6), 50);
-
-          setTimeout(() => {
+          try {
+            const initial = getValue(elem).textContent === "5";
+            await sleep(50);
+            number(6);
+            return initial && getValue(elem).textContent === "6";
+          } finally {
+            unmount();
             unset(number);
             unset(elem);
-            unmount();
-          }, 150);
-
-          await sleep(100);
-          return (
-            cond &&
-            getValue(elem).textContent!.includes(String(getValue(number)))
-          );
+          }
         });
 
         it("where does not exist - no render", () => {
@@ -3646,7 +3670,7 @@ export function registerTestSuite(
           element.getAttribute("data-value") !== null &&
           element.textContent === "[object Object]" &&
           fragment.nodeType === 11 &&
-          fragment.textContent === "fragment" &&
+          fragment.firstChild?.textContent === "fragment" &&
           withNode.firstChild === node;
         unset(value);
         return condition;

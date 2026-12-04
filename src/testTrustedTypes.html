@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="require-trusted-types-for 'script'; trusted-types default hydro-test"
+    />
+    <title>Trusted Types test</title>
+    <script type="module">
+      import { createHTMLTag } from "../dist/library.js";
+
+      let implicitPolicyCalls = 0;
+      trustedTypes.createPolicy("default", {
+        createHTML() {
+          implicitPolicyCalls++;
+          return null;
+        },
+      });
+      const policy = trustedTypes.createPolicy("hydro-test", {
+        createHTML: (markup) => markup,
+      });
+      document.addEventListener("securitypolicyviolation", () => {
+        document.body.dataset.passed = "false";
+      });
+
+      const tag = createHTMLTag(policy);
+      const paragraph = tag`<p>approved</p>`;
+      document.body.dataset.passed = String(
+        implicitPolicyCalls === 0 && paragraph.outerHTML === "<p>approved</p>",
+      );
+    </script>
+  </head>
+  <body></body>
+</html>

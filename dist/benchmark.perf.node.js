@@ -1,7 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Window } from "happy-dom";
 const distDir = dirname(fileURLToPath(import.meta.url));
 const rootDir = dirname(distDir);
 const args = process.argv.slice(2);
@@ -13,15 +12,40 @@ const writeBaselinePath = flag("--write-baseline");
 const baselinePath = flag("--baseline");
 const maxRegressionPercent = flag("--max-regression-percent");
 const asJson = args.includes("--json");
-const window = new Window({ url: "https://localhost:8080" });
-window.document.write(`<!doctype html><html lang="en"><head></head><body></body></html>`);
-// @ts-expect-error - install DOM globals before importing the library
-globalThis.window = window;
-// @ts-expect-error
-globalThis.document = window.document;
-// @ts-expect-error
-globalThis.MouseEvent = window.MouseEvent;
-await window.happyDOM.waitUntilComplete();
+const engine = flag("--dom") ?? "happy-dom";
+async function createWindow(engine) {
+    const markup = `<!doctype html><html lang="en"><head></head><body></body></html>`;
+    const url = "https://localhost:8080";
+    switch (engine) {
+        case "happy-dom": {
+            const { Window } = await import("happy-dom");
+            const window = new Window({ url });
+            window.document.write(markup);
+            await window.happyDOM.waitUntilComplete();
+            return window;
+        }
+        case "jsdom": {
+            const { JSDOM } = await import("jsdom");
+            return new JSDOM(markup, { url }).window;
+        }
+        case "linkedom":
+        case "linkedom/cached": {
+            const { parseHTML } = engine === "linkedom"
+                ? await import("linkedom")
+                : await import("linkedom/cached");
+            return parseHTML(markup).window;
+        }
+        default:
+            throw new Error(`Unknown DOM engine: ${engine}`);
+    }
+}
+const window = await createWindow(engine);
+Object.assign(globalThis, {
+    window,
+    document: window.document,
+    MouseEvent: window.MouseEvent ?? window.Event,
+    MutationObserver: window.MutationObserver,
+});
 const { runPerfScenarios, formatPerfReport, toPerfBaseline, diffPerf } = await import("./benchmark.perf.js");
 const report = await runPerfScenarios({
     rows: process.env.PERF_ROWS ? Number(process.env.PERF_ROWS) : 1000,
@@ -50,9 +74,10 @@ const tolerance = maxRegressionPercent !== undefined ? Number(maxRegressionPerce
 const diff = baseline ? diffPerf(report, baseline, tolerance) : undefined;
 const failures = diff?.failures ?? [];
 if (asJson) {
-    console.log(JSON.stringify({ report, deltas: diff?.deltas, failures }, null, 2));
+    console.log(JSON.stringify({ engine, report, deltas: diff?.deltas, failures }, null, 2));
 }
 else {
+    console.log(`DOM engine: ${engine}`);
     console.log(formatPerfReport(report, baseline, failures, tolerance));
 }
 process.exit(report.pass && !failures.length ? 0 : 1);
