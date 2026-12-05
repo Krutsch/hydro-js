@@ -1,5 +1,3 @@
-<img align="right" alt="100% Coverage" src="coverage.svg">
-
 # hydro-js
 
 > A lightweight reactive UI library via template literal tags.<br> Support in all modern Browsers and with Server-Side Rendering!
@@ -394,7 +392,7 @@ Removes all observers from the reactive Proxy. This will not be called recursive
 args: `function`
 returns: a stop `function`
 
-`watchEffect` runs immediately and subscribes to reactive values read synchronously during that first run. Reads after `await` do not become dependencies, and subsequent runs use the original subscriptions. Call the returned stop function to unsubscribe.
+`watchEffect` runs immediately and subscribes to reactive values read synchronously during that first run. Reads after `await` do not become dependencies, and subsequent runs use the original subscriptions. The callback's return value is ignored. Call the stop function returned by `watchEffect` to unsubscribe.
 
 #### Example
 
