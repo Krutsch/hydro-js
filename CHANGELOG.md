@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.1 2026-12-05
+
+- fix: `h()` and `html` write `draggable` and `spellcheck` values as text (`"true"`/`"false"`) instead of treating them as boolean attributes, and keep `hidden="until-found"` distinct from `hidden=""`
+- fix: `h()` and the `hydro-js/jsx-runtime` `Fragment` flatten nested child arrays at any depth. A plain-object child is no longer expanded to its values when an array sibling is present
+- fix: unmounted two-way controls ignore late events while listener cleanup is pending
+
 ## 2.1.0 2026-12-04
 
 - feat: support LinkeDOM for server-side rendering

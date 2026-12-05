@@ -28,6 +28,7 @@ import {
   view,
 } from "./library.js";
 import { registerAdditionalTests } from "./testAdditional.js";
+import { jsx, Fragment } from "./jsx-runtime.js";
 
 export type TestRunner = {
   runtime: string;
@@ -169,6 +170,30 @@ export function registerTestSuite(
           }) as HTMLImageElement;
 
           return image.getAttribute("data-src") === "/images/005.avif";
+        });
+
+        it("flattens nested child arrays", () => {
+          const List = ({ children }: { children: unknown[] }) =>
+            h("ul", null, children);
+          const list = h(
+            List,
+            null,
+            ["a", "b"].map((item) => h("li", null, item)),
+            [[h("li", null, "c")]],
+          ) as Element;
+          const fragment = jsx(Fragment, {
+            children: [
+              jsx("b", { children: "0" }),
+              [jsx("i", { children: "a" }), [jsx("i", { children: "b" })]],
+            ],
+          });
+          const host = document.createElement("div");
+          host.append(fragment);
+
+          return (
+            list.outerHTML === "<ul><li>a</li><li>b</li><li>c</li></ul>" &&
+            host.innerHTML === "<b>0</b><i>a</i><i>b</i>"
+          );
         });
       });
 
@@ -2871,6 +2896,59 @@ export function registerTestSuite(
           return !elem.hasAttribute("checked");
         });
 
+        it("writes enumerated draggable and spellcheck values as text", () => {
+          const draggable = reactive(true);
+          const elem = html`<div
+            draggable=${draggable}
+            spellcheck=${false}
+          ></div>` as Element;
+          const unmount = render(elem);
+          const fromH = h("p", {
+            draggable: false,
+            spellcheck: "true",
+          }) as Element;
+
+          let cond =
+            elem.getAttribute("draggable") === "true" &&
+            elem.getAttribute("spellcheck") === "false" &&
+            fromH.getAttribute("draggable") === "false" &&
+            fromH.getAttribute("spellcheck") === "true";
+          draggable(false);
+          cond = cond && elem.getAttribute("draggable") === "false";
+          draggable(true);
+          cond = cond && elem.getAttribute("draggable") === "true";
+
+          setTimeout(() => {
+            unset(draggable);
+            unmount();
+          });
+
+          return cond;
+        });
+
+        it("keeps hidden until-found apart from boolean hidden", () => {
+          const hidden = reactive<string | boolean>("until-found");
+          const elem = html`<p hidden=${hidden}>x</p>` as Element;
+          const unmount = render(elem);
+
+          let cond = elem.getAttribute("hidden") === "until-found";
+          hidden(false);
+          cond = cond && !elem.hasAttribute("hidden");
+          hidden("until-found");
+          cond = cond && elem.getAttribute("hidden") === "until-found";
+          hidden(true);
+          cond = cond && elem.getAttribute("hidden") === "";
+          hidden("until-found");
+          cond = cond && elem.getAttribute("hidden") === "until-found";
+
+          setTimeout(() => {
+            unset(hidden);
+            unmount();
+          });
+
+          return cond;
+        });
+
         it("updateDOM does not remove focus", () => {
           const count = reactive(0);
           const increment = () => count(1);
@@ -4917,6 +4995,32 @@ export function registerTestSuite(
         unmount();
         unset(state);
         return shown && written;
+      });
+
+      it("ignores two-way input during deferred cleanup after unmount", () => {
+        const state = reactive({ text: "initial" });
+        const input = html`<input
+          title="${state.text}"
+          two-way="${state.text}"
+        />` as HTMLInputElement;
+        const unmount = render(input, "", false);
+        try {
+          input.value = "typed";
+          input.dispatchEvent(new window.Event("input"));
+          const written = getValue(state).text === "typed";
+
+          setGlobalSchedule(true);
+          unmount();
+          input.value = "obsolete";
+          input.dispatchEvent(new window.Event("input"));
+          return (
+            written && !input.isConnected && getValue(state).text === "typed"
+          );
+        } finally {
+          setGlobalSchedule(false);
+          unmount();
+          unset(state);
+        }
       });
     });
   });

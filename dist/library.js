@@ -69,7 +69,7 @@ const serverRenderUnmounts = new Set();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.1.0";
+const VERSION = "2.1.1";
 /* c8 ignore start */
 if (!isServerSideCached) {
     const instanceKey = Symbol.for("hydro-js.instance");
@@ -110,7 +110,7 @@ const propChainRegex = /[\.\[\]]/;
 const onEventRegex = /^on/;
 // https://html.spec.whatwg.org/#attributes-3
 // if value for bool attr is falsy, then remove attr
-// INFO: draggable and spellcheck are actually using booleans as string! Also, hidden is not really a bool attr, but is making use of the empty string too. Might consider to add 'translate' (yes and no as string)
+// INFO: hidden is not really a bool attr, but is making use of the empty string too - except for its distinct "until-found" state. Might consider to add 'translate' (yes and no as string)
 const boolAttrSet = new Set([
     "allowfullscreen",
     "alpha",
@@ -119,7 +119,6 @@ const boolAttrSet = new Set([
     "autoplay",
     "checked",
     "controls",
-    "draggable",
     "default",
     "defer",
     "disabled",
@@ -143,8 +142,10 @@ const boolAttrSet = new Set([
     "shadowrootcustomelementregistry",
     "shadowrootdelegatesfocus",
     "shadowrootserializable",
-    "spellcheck",
 ]);
+// Enumerated attributes take "true"/"false" as text, so h() must not assign
+// their IDL properties: those coerce nullish to false and "false" to true.
+const attributeOnlySet = new Set([...boolAttrSet, "draggable", "spellcheck"]);
 let lastSwapElem = null;
 let reactiveKeyCounter = 0;
 const primitiveTypes = new Set([
@@ -227,16 +228,19 @@ function setHydroRecursive(obj) {
         }
     }
 }
+function isBoolAttr(key, val) {
+    return boolAttrSet.has(key) && !(key === "hidden" && val === "until-found");
+}
 function setAttribute(node, key, val) {
-    const isBoolAttr = boolAttrSet.has(key);
+    const isBool = isBoolAttr(key, val);
     // Nullish means "no value" - stringifying it would write the literal
     // "null"/"undefined" as the attribute content.
-    if (val == null || (isBoolAttr && !val)) {
+    if (val == null || (isBool && !val)) {
         node.removeAttribute(key);
         notifyAttributeChange(node, key);
         return false;
     }
-    node.setAttribute(key, isFunction(val) && reactiveSymbol in val ? val : isBoolAttr ? "" : val);
+    node.setAttribute(key, isFunction(val) && reactiveSymbol in val ? val : isBool ? "" : val);
     notifyAttributeChange(node, key);
     return true;
 }
@@ -809,7 +813,9 @@ function wireReactiveValue(node, variable, key) {
         return false;
     }
     const applied = setAttribute(elem, key, resolvedValue);
-    const length = applied && !boolAttrSet.has(key) ? String(resolvedValue).length : 0;
+    const length = applied && !isBoolAttr(key, resolvedValue)
+        ? String(resolvedValue).length
+        : 0;
     setTraces(0, length, elem, lastProp, resolvedObj, key, keys[0]);
     return true;
 }
@@ -892,7 +898,7 @@ function h(name, props, ...children) {
             (i === "bind" || i === "two-way" /* Placeholder.twoWay */ || containsReactiveValue(value))) {
             needsScan = true;
         }
-        if (isElementProperty(elem, i, isFragment) && !boolAttrSet.has(i)) {
+        if (isElementProperty(elem, i, isFragment) && !attributeOnlySet.has(i)) {
             elem[i] = value;
             if (!isFragment && i.startsWith("on") && isFunction(value)) {
                 const element = elem;
@@ -915,9 +921,7 @@ function h(name, props, ...children) {
             break;
         }
     }
-    const flatChildren = hasNestedChildren
-        ? children.map(getChildren).flat()
-        : children;
+    const flatChildren = hasNestedChildren ? children.flat(Infinity) : children;
     for (let index = 0; index < flatChildren.length; index++) {
         const child = flatChildren[index];
         let childIsNode = false;
@@ -972,11 +976,6 @@ function isElementProperty(elem, prop, isFragment) {
         properties.set(prop, known);
     }
     return known;
-}
-function getChildren(child) {
-    return isObject(child) && !isNode(child)
-        ? Object.values(child)
-        : child;
 }
 /* c8 ignore end */
 function wireNewRows(elements, eventFunctions) {
@@ -1149,7 +1148,7 @@ function setReactivitySingle(node, key, val) {
                     else {
                         lastProp = subKey;
                         if (setAttribute(node, subKey, subVal) &&
-                            !boolAttrSet.has(subKey)) {
+                            !isBoolAttr(subKey, subVal)) {
                             end = start + String(subVal).length;
                         }
                         else {
@@ -1165,8 +1164,9 @@ function setReactivitySingle(node, key, val) {
                 const prefix = attr_OR_text.slice(0, start);
                 const suffix = attr_OR_text.slice(start + hydroMatch.length);
                 attr_OR_text = prefix + value + suffix;
-                if (setAttribute(node, key, prefix || suffix ? attr_OR_text : resolvedValue)) {
-                    if (!boolAttrSet.has(key))
+                const written = prefix || suffix ? attr_OR_text : resolvedValue;
+                if (setAttribute(node, key, written)) {
+                    if (!isBoolAttr(key, written))
                         end += value.length;
                 }
                 else {
@@ -1222,6 +1222,11 @@ function changeAttrVal(eventName, node, change, isChecked = false) {
     // Writes to the trace's current Proxy: adoptBindings retargets it when the
     // bound object is replaced, so input keeps reaching the live object.
     function changeHandler() {
+        const changes = allNodeChanges.get(node);
+        if (changes !== change &&
+            !(changes && isNodeChangeList(changes) && changes.includes(change))) {
+            return;
+        }
         let value;
         if (node instanceof window.HTMLSelectElement && node.multiple) {
             value = [];
@@ -2880,8 +2885,9 @@ function applyNodeChanges(node, changes, val, oldVal, replaced) {
                 const next = attr
                     ? attr.substring(0, start) + valString + attr.substring(end)
                     : valString;
-                const applied = setAttribute(node, key, next === valString ? val : next);
-                length = applied && !boolAttrSet.has(key) ? valString.length : 0;
+                const written = next === valString ? val : next;
+                const applied = setAttribute(node, key, written);
+                length = applied && !isBoolAttr(key, written) ? valString.length : 0;
             }
         }
         if (length !== undefined) {

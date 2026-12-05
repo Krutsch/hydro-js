@@ -12,7 +12,7 @@ export const jsxs = jsx;
 export const jsxDEV = jsx; // for jsx-dev-runtime
 export function Fragment(props: Props) {
   const frag = document.createDocumentFragment();
-  frag.append(...(toChildren(props?.children) as Node[]));
+  frag.append(...(toChildren(props?.children).flat(Infinity) as Node[]));
   return frag;
 }
 
