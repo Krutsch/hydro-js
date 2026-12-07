@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.0 2026-12-06
+## 2.2.0 2026-12-07
 
 - feat: add experimental `createCompiledTemplate()` and `bindCompiledValue()` APIs for generated client templates in `hydro-js-integrations`. Factories clone trusted static markup, support a caller-owned Trusted Types policy, and wire known DOM positions without a `view()` reactivity scan
 - test: cover compiled updates and bound row identity, native event validation and cleanup after failed setup, and two-way select initialization
