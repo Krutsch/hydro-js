@@ -22,10 +22,10 @@ Alternatively you can use a CDN:
 ```html
 <link
   rel="modulepreload"
-  href="https://unpkg.com/hydro-js@2.3.0/dist/reactivity.js"
->
+  href="https://unpkg.com/hydro-js@2.3.1/dist/reactivity.js"
+/>
 <script type="module">
-  import { render, html } from "https://unpkg.com/hydro-js@2.3.0";
+  import { render, html } from "https://unpkg.com/hydro-js@2.3.1";
 </script>
 ```
 
@@ -36,7 +36,7 @@ it in the entry module. For a locally served package, use its `dist/reactivity.j
 URL:
 
 ```html
-<link rel="modulepreload" href="/vendor/hydro-js/dist/reactivity.js">
+<link rel="modulepreload" href="/vendor/hydro-js/dist/reactivity.js" />
 ```
 
 Bundlers generally resolve and bundle this module graph for you.
@@ -46,7 +46,10 @@ standalone build loads in a single request:
 
 ```html
 <script type="module">
-  import { render, html } from "https://unpkg.com/hydro-js@2.3.0/dist/library.standalone.min.js";
+  import {
+    render,
+    html,
+  } from "https://unpkg.com/hydro-js@2.3.1/dist/library.standalone.min.js";
 </script>
 ```
 
@@ -315,7 +318,9 @@ const query = reactive("");
 const results = createResource(
   () => getValue(query).trim() || undefined,
   async (query, { signal }) => {
-    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`, { signal });
+    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`, {
+      signal,
+    });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return response.text();
   },
@@ -355,7 +360,9 @@ import { html, reactive, getValue } from "hydro-js";
 import { hydrate } from "hydro-js/hydrate";
 
 const count = reactive(0);
-const candidate = html`<button onclick=${() => count(getValue(count) + 1)}>${count}</button>`;
+const candidate = html`<button onclick=${() => count(getValue(count) + 1)}>
+  ${count}
+</button>`;
 const container = document.getElementById("counter");
 if (!container) throw new Error("Missing counter island");
 const unmount = hydrate(candidate, container);
