@@ -323,7 +323,50 @@ export function registerAdditionalTests(api, sleep) {
             };
             const baseline = toPerfBaseline(report);
             const paint = baseline.firstPaint;
+            const operationRegression = {
+                ...report,
+                results: [{ ...report.results[0], medianMs: 2.6 }],
+                firstPaint: {
+                    ...report.firstPaint,
+                    results: [
+                        summarizeFirstPaint("h", [
+                            {
+                                fcpMs: 26,
+                                importMs: 11,
+                                mountMs: 5,
+                                paintDelayMs: 10,
+                            },
+                        ], true),
+                    ],
+                },
+            };
+            const operationNoise = {
+                ...report,
+                results: [{ ...report.results[0], medianMs: 2.4 }],
+            };
+            const firstPaintNoise = {
+                ...report,
+                firstPaint: {
+                    ...report.firstPaint,
+                    results: [
+                        summarizeFirstPaint("h", [
+                            {
+                                fcpMs: 24,
+                                importMs: 9,
+                                mountMs: 5,
+                                paintDelayMs: 10,
+                            },
+                        ], true),
+                    ],
+                },
+            };
+            const operationDelta = diffPerf(operationRegression, baseline).deltas[0];
+            const firstPaintDelta = diffPerf(operationRegression, baseline).firstPaintDeltas[0];
             return (diffPerf(report, baseline).failures.length === 0 &&
+                operationDelta.regressed &&
+                firstPaintDelta.regressed &&
+                diffPerf(operationNoise, baseline).failures.length === 0 &&
+                diffPerf(firstPaintNoise, baseline).failures.length === 0 &&
                 diffPerf(report, { ...baseline, entries: [] }).failures.length === 1 &&
                 diffPerf({ ...report, results: [] }, baseline).failures.length === 1 &&
                 diffPerf(report, {

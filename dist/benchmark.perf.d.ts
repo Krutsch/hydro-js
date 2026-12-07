@@ -108,8 +108,8 @@ export interface PerfBaseline {
 export interface PerfDelta {
     impl: ImplName;
     operation: OperationName;
-    beforeMinMs: number;
-    afterMinMs: number;
+    beforeMedianMs: number;
+    afterMedianMs: number;
     deltaPct: number;
     regressed: boolean;
 }
@@ -149,8 +149,8 @@ export interface FirstPaintBaseline {
 }
 export interface FirstPaintDelta {
     impl: ImplName;
-    beforeMinMs: number;
-    afterMinMs: number;
+    beforeMedianMs: number;
+    afterMedianMs: number;
     deltaPct: number;
     regressed: boolean;
 }

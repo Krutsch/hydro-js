@@ -90,7 +90,7 @@ if (baselinePath) {
 }
 
 const tolerance =
-  maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 15;
+  maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 5;
 const diff = baseline ? diffPerf(report, baseline, tolerance) : undefined;
 const failures = diff?.failures ?? [];
 

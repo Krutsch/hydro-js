@@ -17,6 +17,7 @@ import {
   onCleanup,
   onMount,
   disposeServerRenders,
+  discardRenderCandidate,
   onAttributeChange,
   onTreeChange,
   internals,
@@ -31,6 +32,13 @@ import {
 } from "./library.js";
 import { registerAdditionalTests } from "./testAdditional.js";
 import { jsx, Fragment } from "./jsx-runtime.js";
+import { batch, computed, effect } from "./composition.js";
+import { createResource } from "./async.js";
+import { hydrate, HydrationMismatchError } from "./hydrate.js";
+import {
+  createRenderer,
+  type RendererHost,
+} from "./renderer.js";
 
 export type TestRunner = {
   runtime: string;
@@ -98,6 +106,811 @@ export function registerTestSuite(
   );
 
   // --------- TESTS START ------------
+
+  describe("reactive composition", () => {
+    it("does not rerun an effect stopped by its own invalidation cleanup", () => {
+      const source = reactive(0);
+      let runs = 0;
+      let stop = () => {};
+      stop = effect((cleanup) => {
+        getValue(source);
+        runs++;
+        cleanup(() => stop());
+      });
+      try {
+        source(1);
+        source(2);
+        return runs === 1;
+      } finally {
+        stop();
+        unset(source);
+      }
+    });
+
+    it("recollects effect branches, runs cleanup, and does not track writes", () => {
+      const chooseLeft = reactive(true), left = reactive(1), right = reactive(10);
+      const written = reactive(0);
+      const values: number[] = [];
+      let cleanups = 0;
+      const stop = effect((cleanup) => {
+        values.push(getValue(chooseLeft) ? getValue(left) : getValue(right));
+        written(1);
+        cleanup(() => cleanups++);
+      });
+      try {
+        chooseLeft(false);
+        right(11);
+        left(2);
+        written(2);
+        const switched = values.join(",") === "1,10,11" && cleanups === 2;
+        stop();
+        stop();
+        right(12);
+        return switched && values.length === 3 && cleanups === 3;
+      } finally {
+        stop();
+        [chooseLeft, left, right, written].forEach(unset);
+      }
+    });
+
+    it("settles computed diamonds, suppresses equal results, and retains nullable bindings", () => {
+      const source = reactive(1);
+      const first = computed(() => getValue(source) * 2);
+      const second = computed(() => getValue(source) + 1);
+      let calculations = 0;
+      const total = computed(() => {
+        calculations++;
+        return getValue(first)! + getValue(second)!;
+      });
+      const nullable = computed(() => getValue(source) % 2 ? null : "even");
+      const values: number[] = [], publications: unknown[] = [];
+      const stop = effect(() => { values.push(getValue(total)!); });
+      const stopObserve = observe(nullable, (value: unknown) => publications.push(value));
+      const node = html`<p>${nullable}</p>`;
+      const unmount = render(node, "", false);
+      try {
+        batch(() => { source(2); source(4); });
+        const settled = values.join(",") === "4,13" && calculations === 2 &&
+          node.textContent === "even";
+        source(6);
+        source(7);
+        const empty = node.textContent === "";
+        source(8);
+        return settled && empty && node.textContent === "even" &&
+          JSON.stringify(publications) === '["even",null,"even"]';
+      } finally {
+        unmount();
+        stop();
+        stopObserve?.();
+        [total, first, second, nullable].forEach((value) => value.dispose());
+        unset(source);
+      }
+    });
+
+    it("batches observers and DOM publication while reads see current values", () => {
+      const a = reactive(0), b = reactive(0);
+      const sum = computed(() => getValue(a) + getValue(b));
+      const pairs: number[][] = [], notifications: number[] = [];
+      const stop = effect(() => { pairs.push([getValue(a), getValue(b), getValue(sum)!]); });
+      const shared = (value: number) => notifications.push(value);
+      const stopA = observe(a, shared), stopB = observe(b, shared);
+      const node = html`<p data-count="${a}">${a}</p>` as Element;
+      const unmount = render(node, "", false);
+      let writes = 0;
+      const stopWrites = onAttributeChange(() => writes++, node);
+      let immediate = false;
+      try {
+        batch(() => {
+          a(1);
+          batch(() => { a(2); b(3); });
+          immediate = getValue(sum) === 5 && node.textContent === "0";
+        });
+        return immediate && JSON.stringify(pairs) === "[[0,0,0],[2,3,5]]" &&
+          notifications.join(",") === "2,3" && node.textContent === "2" &&
+          node.getAttribute("data-count") === "2" && writes === 1;
+      } finally {
+        stopWrites();
+        unmount();
+        stop();
+        stopA?.();
+        stopB?.();
+        sum.dispose();
+        [a, b].forEach(unset);
+      }
+    });
+
+    it("restores tracking after failures and flushes writes from a throwing batch", () => {
+      const value = reactive(0);
+      const expected = new Error("expected composition failure");
+      let partialCleanup = 0, executions = 0, observed = 0;
+      try {
+        effect((cleanup) => {
+          getValue(value);
+          executions++;
+          cleanup(() => partialCleanup++);
+          throw expected;
+        });
+        return false;
+      } catch (error) {
+        if (error !== expected) throw error;
+      }
+      const stop = effect(() => { observed = getValue(value); });
+      try {
+        try {
+          batch(() => { value(2); throw expected; });
+          return false;
+        } catch (error) {
+          if (error !== expected) throw error;
+        }
+        return partialCleanup === 1 && executions === 1 && observed === 2;
+      } finally {
+        stop();
+        unset(value);
+      }
+    });
+
+    it("drains writes from DOM notifications and cancels stopped batch observers", () => {
+      const a = reactive(0), b = reactive(0);
+      const values: number[] = [];
+      let notifications = 0;
+      const node = html`<p data-value="${a}"></p>` as Element;
+      const unmount = render(node, "", false);
+      const stopObserve = observe(a, () => notifications++);
+      const stopFirst = observe(a, () => stopSecond?.());
+      const stopSecond = observe(a, () => notifications++);
+      const stopEffect = effect(() => { values.push(getValue(b)); });
+      const stopWrites = onAttributeChange(() => b(2), node);
+      try {
+        batch(() => { a(1); stopObserve?.(); });
+        return notifications === 0 && values.join(",") === "0,2";
+      } finally {
+        stopWrites();
+        stopObserve?.();
+        stopFirst?.();
+        stopSecond?.();
+        stopEffect();
+        unmount();
+        [a, b].forEach(unset);
+      }
+    });
+
+    it("distinguishes batched observer fan-out from cycles", () => {
+      const source = reactive(0);
+      const inputs = Array.from({ length: 150 }, () => reactive(0));
+      let notifications = 0;
+      const handler = () => notifications++;
+      const stops = inputs.map((input) => observe(input, handler));
+      let runs = 0;
+      const stop = observe(source, () => {
+        if (++runs > 150) throw new Error("Test safety limit");
+        batch(() => source(getValue(source) + 1));
+      });
+      try {
+        batch(() => inputs.forEach((input) => input(1)));
+        if (notifications !== inputs.length) return false;
+        try {
+          batch(() => source(1));
+          return false;
+        } catch (error) {
+          return error instanceof Error && error.message.includes("cycle") &&
+            runs < 150;
+        }
+      } finally {
+        stop?.();
+        stops.forEach((stop) => stop?.());
+        inputs.forEach(unset);
+        unset(source);
+      }
+    });
+
+    it("rejects computed writes and stops cyclic effects without retaining subscriptions", () => {
+      const value = reactive(0);
+      const derived = computed(() => getValue(value));
+      let rejected = false, cycles = 0;
+      try {
+        try {
+          Reflect.set(hydro, Reflect.get(derived, "keys")[0], 10);
+        } catch (error) {
+          if (!(error instanceof TypeError)) throw error;
+          rejected = true;
+        }
+        try {
+          effect(() => {
+            const previous = getValue(value);
+            cycles++;
+            value(previous + 1);
+          });
+          return false;
+        } catch (error) {
+          const errors = error instanceof AggregateError ? error.errors : [error];
+          if (!errors.every((error) =>
+            error instanceof Error && error.message.includes("cycle")))
+            throw error;
+        }
+        const before = cycles;
+        value(0);
+        derived.dispose();
+        derived.dispose();
+        return rejected && cycles === before && cycles < 150 &&
+          getValue(derived) === undefined;
+      } finally {
+        derived.dispose();
+        unset(value);
+      }
+    });
+  });
+
+  describe("async resources", () => {
+    it("aborts superseded reads and ignores late successes and failures", async () => {
+      const key = reactive("a");
+      const requests: {
+        key: string;
+        signal: AbortSignal;
+        resolve(value: string): void;
+        reject(error: unknown): void;
+      }[] = [];
+      const resource = createResource(() => getValue(key), (key, { signal }) =>
+        new Promise<string>((resolve, reject) => requests.push({ key, signal, resolve, reject })),
+      );
+      try {
+        await sleep(0);
+        key("b");
+        await sleep(0);
+        requests[1].resolve("B");
+        await sleep(0);
+        requests[0].reject(new Error("obsolete"));
+        await sleep(0);
+        const state = getValue(resource.state);
+        const won = state?.status === "ready" && state.value === "B" &&
+          requests[0].signal.aborted;
+        key("c");
+        await sleep(0);
+        resource.dispose();
+        requests[2].resolve("C");
+        await sleep(0);
+        return won && requests[2].signal.aborted &&
+          getValue(resource.state) === undefined;
+      } finally {
+        resource.dispose();
+        unset(key);
+      }
+    });
+
+    it("keeps previous success on refresh, exposes current errors, and retries", async () => {
+      const key = reactive(1), loaderOnly = reactive(0);
+      const expected = new Error("current failure");
+      expected.name = "AbortError";
+      let calls = 0;
+      const resource = createResource(() => getValue(key), () => {
+        getValue(loaderOnly);
+        if (++calls === 2) throw expected;
+        return calls === 1 ? null : undefined;
+      });
+      try {
+        await sleep(0);
+        const initial = getValue(resource.state);
+        loaderOnly(1);
+        await sleep(0);
+        const initialCalls = calls;
+        if (initialCalls !== 1 || initial?.status !== "ready" || initial.value !== null)
+          return false;
+        resource.reload();
+        const pending = getValue(resource.state);
+        await sleep(0);
+        const failed = getValue(resource.state);
+        resource.reload();
+        await sleep(0);
+        const retried = getValue(resource.state);
+        return pending?.status === "pending" && pending.previous?.value === null &&
+          failed?.status === "error" && failed.error === expected &&
+          failed.previous?.value === null && retried?.status === "ready" &&
+          retried.value === undefined && calls === 3;
+      } finally {
+        resource.dispose();
+        [key, loaderOnly].forEach(unset);
+      }
+    });
+
+    it("handles idle sources and source failures without losing ownership", async () => {
+      const key = reactive(0);
+      const expected = new Error("source failure");
+      let calls = 0, aborted = 0;
+      const resource = createResource(() => {
+        const current = getValue(key);
+        if (current < 0) throw expected;
+        return current || undefined;
+      }, (_key, { signal }) => {
+        calls++;
+        signal.addEventListener("abort", () => aborted++, { once: true });
+        return new Promise<number>(() => {});
+      });
+      try {
+        if (getValue(resource.state)?.status !== "idle" || resource.reload())
+          return false;
+        key(-1);
+        const failed = getValue(resource.state);
+        key(1);
+        await sleep(0);
+        key(0);
+        const idle = getValue(resource.state)?.status === "idle";
+        resource.dispose();
+        resource.dispose();
+        let rejected = false;
+        try {
+          resource.reload();
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          rejected = true;
+        }
+        return failed?.status === "error" && failed.error === expected &&
+          idle && rejected && calls === 1 && aborted === 1;
+      } finally {
+        resource.dispose();
+        unset(key);
+      }
+    });
+  });
+
+  describe("hydration", () => {
+    it("validates initial one-way control values while preserving edits", () => {
+      const host = document.createElement("div");
+      host.innerHTML = '<input value="server">';
+      document.body.append(host);
+      const input = host.firstElementChild as HTMLInputElement;
+      const source = reactive("client");
+      const wrong = html`<input value=${source}>` as HTMLInputElement;
+      let candidate: Element | undefined;
+      let dispose: (() => void) | undefined;
+      try {
+        try {
+          dispose = hydrate(wrong, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+        }
+        discardRenderCandidate(wrong);
+        source("server");
+        candidate = html`<input value=${source}>` as HTMLInputElement;
+        input.value = "edited";
+        dispose = hydrate(candidate, host);
+        const preserved = host.firstChild === input && input.value === "edited";
+        source("updated");
+        return preserved && input.getAttribute("value") === "updated" &&
+          input.value === "edited";
+      } finally {
+        dispose?.();
+        discardRenderCandidate(wrong);
+        if (candidate) discardRenderCandidate(candidate);
+        unset(source);
+        host.remove();
+      }
+    });
+
+    it("accepts detached template children but rejects parented and shadow candidates", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>server</p>";
+      const original = host.firstChild;
+      const parent = document.createElement("div");
+      parent.innerHTML = "<p>server</p>";
+      const shadow = document.createElement("div").attachShadow({ mode: "open" });
+      shadow.innerHTML = "<p>server</p>";
+      for (const candidate of [parent.firstElementChild!, shadow, shadow.firstElementChild!]) {
+        try {
+          hydrate(candidate, host)();
+          return false;
+        } catch (error) {
+          if (!(error instanceof TypeError)) throw error;
+        }
+      }
+      const template = document.createElement("template");
+      template.innerHTML = "<p>server</p>";
+      const dispose = hydrate(template.content.firstElementChild!, host);
+      try {
+        return host.firstChild === original;
+      } finally {
+        dispose();
+      }
+    });
+
+    it("adopts compiled bindings, native handlers, and two-way ownership onto server nodes", () => {
+      const host = document.createElement("div");
+      host.innerHTML = '<section><button>0</button><input value="Original"></section>';
+      document.body.append(host);
+      const root = host.firstElementChild!, button = host.querySelector("button")!;
+      const text = button.firstChild, input = host.querySelector("input")!;
+      const count = reactive<number>(0), name = reactive<string>("Original");
+      let cleanups = 0, mounted: Element | undefined;
+      const template = createCompiledTemplate("<section><button> </button><input></section>", (node) => {
+        bindCompiledValue(node.firstChild!.firstChild as Text, count);
+        bindCompiledValue(node.firstChild as Element, () => count(getValue(count) + 1), "onclick");
+        bindCompiledValue(node.lastChild as Element, name, "two-way");
+        onMount((committed) => { mounted = committed; }, node);
+        onCleanup(() => cleanups++, node);
+      });
+      const candidate = template(undefined);
+      let dispose: (() => void) | undefined;
+      try {
+        dispose = hydrate(candidate, host);
+        discardRenderCandidate(candidate);
+        button.dispatchEvent(new window.Event("click"));
+        input.value = "Typed";
+        input.dispatchEvent(new window.Event("input"));
+        const adopted = host.firstElementChild === root &&
+          button.firstChild === text && button.textContent === "1" &&
+          getValue(name) === "Typed" && (runtime !== "browser" || mounted === root);
+        dispose();
+        dispose();
+        button.dispatchEvent(new window.Event("click"));
+        input.value = "Late";
+        input.dispatchEvent(new window.Event("input"));
+        return adopted && getValue(count) === 1 && getValue(name) === "Typed" &&
+          cleanups === 1 && host.childNodes.length === 0;
+      } finally {
+        dispose?.();
+        discardRenderCandidate(candidate);
+        host.remove();
+        [count, name].forEach(unset);
+      }
+    });
+
+    it("reconstructs serialized text boundaries and disposes islands independently", () => {
+      const first = document.createElement("div"), second = document.createElement("div");
+      first.innerHTML = "<p>left0right</p>";
+      second.innerHTML = "<p></p>";
+      document.body.append(first, second);
+      const original = first.firstChild!.firstChild;
+      const count = reactive(0), label = reactive("");
+      const candidate = h("p", null, "left", count, "right") as Element;
+      const empty = h("p", null, label) as Element;
+      const stopFirst = hydrate(candidate, first), stopSecond = hydrate(empty, second);
+      try {
+        count(2);
+        label("ready");
+        const updated = first.firstChild!.firstChild === original &&
+          first.textContent === "left2right" && second.textContent === "ready";
+        stopFirst();
+        label("independent");
+        return updated && first.childNodes.length === 0 && second.textContent === "independent";
+      } finally {
+        stopFirst();
+        stopSecond();
+        first.remove();
+        second.remove();
+        [count, label].forEach(unset);
+      }
+    });
+
+    it("validates the entire island before splitting text or moving ownership", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<section><p>left0right</p><aside>server</aside></section>";
+      document.body.append(host);
+      const original = host.firstChild, text = host.querySelector("p")!.firstChild;
+      const before = host.innerHTML;
+      const count = reactive(0);
+      const candidate = h("section", null, h("p", null, "left", count, "right"),
+        h("aside", null, "client")) as Element;
+      let cleanups = 0;
+      onCleanup(() => cleanups++, candidate);
+      try {
+        try {
+          hydrate(candidate, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+        }
+        const unchanged = host.innerHTML === before && host.firstChild === original &&
+          host.querySelector("p")!.firstChild === text && cleanups === 0;
+        discardRenderCandidate(candidate);
+        return unchanged && cleanups === 1;
+      } finally {
+        discardRenderCandidate(candidate);
+        host.remove();
+        unset(count);
+      }
+    });
+
+    it("rejects repeated activation and initialized views without duplicate listeners", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<button>press</button>";
+      document.body.append(host);
+      let clicks = 0;
+      const candidate = h("button", { onclick: () => clicks++ }, "press") as Element;
+      const second = h("button", { onclick: () => clicks++ }, "press") as Element;
+      const dispose = hydrate(candidate, host);
+      const viewHost = document.createElement("div");
+      viewHost.innerHTML = "<section><p>row</p></section>";
+      document.body.append(viewHost);
+      const rows = reactive(["row"]);
+      const viewCandidate = h("section", null) as Element;
+      view(viewCandidate, rows, (value) => h("p", null, value));
+      try {
+        try {
+          hydrate(second, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes("already")) throw error;
+        }
+        host.firstElementChild!.dispatchEvent(new window.Event("click"));
+        try {
+          hydrate(viewCandidate, viewHost);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+        }
+        return clicks === 1 && viewHost.innerHTML === "<section><p>row</p></section>";
+      } finally {
+        dispose();
+        discardRenderCandidate(second);
+        discardRenderCandidate(viewCandidate);
+        unset(rows);
+        host.remove();
+        viewHost.remove();
+      }
+    });
+
+    it("cleans a failed activation without removing the server tree", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<button>0</button>";
+      document.body.append(host);
+      const original = host.firstChild;
+      const count = reactive(0);
+      const expected = new Error("failed hydration setup");
+      let cleanups = 0;
+      const candidate = h("button", { onclick: () => count(1) }, count) as Element;
+      onRender(() => { throw expected; }, candidate);
+      onCleanup(() => cleanups++, candidate);
+      try {
+        try {
+          hydrate(candidate, host);
+          return false;
+        } catch (error) {
+          if (error !== expected) throw error;
+        }
+        host.firstElementChild!.dispatchEvent(new window.Event("click"));
+        const released = getValue(count) === 0;
+        count(2);
+        return released && cleanups === 1 && host.firstChild === original &&
+          host.textContent === "0";
+      } finally {
+        discardRenderCandidate(candidate);
+        host.remove();
+        unset(count);
+      }
+    });
+
+    it("transfers fragment lifecycle ownership without retaining the discarded candidate", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>0</p><p>tail</p>";
+      document.body.append(host);
+      const count = reactive(0);
+      const candidate = h({ children: [h("p", null, count), h("p", null, "tail")] }, null) as DocumentFragment;
+      let cleanups = 0;
+      onCleanup(() => cleanups++, candidate);
+      const dispose = hydrate(candidate, host);
+      try {
+        discardRenderCandidate(candidate);
+        const retained = cleanups === 0;
+        count(2);
+        const updated = host.textContent === "2tail";
+        dispose();
+        dispose();
+        return retained && updated && cleanups === 1 && host.childNodes.length === 0;
+      } finally {
+        dispose();
+        host.remove();
+        unset(count);
+      }
+    });
+
+    if (runtime === "browser") {
+      it("preserves edited controls, focus, selection, and disclosure state with default scheduling", async () => {
+        setGlobalSchedule(true);
+        const host = document.createElement("div");
+        host.innerHTML = '<section><input value="Original"><input type="checkbox"><select multiple><option value="a" selected>A</option><option value="b">B</option></select><textarea>Original</textarea><details><summary>More</summary></details><button>0</button></section>';
+        document.body.append(host);
+        const input = host.querySelector("input")!, checkbox = host.querySelector<HTMLInputElement>('[type="checkbox"]')!;
+        const select = host.querySelector("select")!, textarea = host.querySelector("textarea")!;
+        const details = host.querySelector("details")!, button = host.querySelector("button")!;
+        const originals = Array.from(host.querySelectorAll("*"));
+        input.value = "Edited";
+        input.focus();
+        input.setSelectionRange(1, 4);
+        checkbox.checked = true;
+        select.options[0].selected = false;
+        select.options[1].selected = true;
+        textarea.value = "Notes";
+        details.open = true;
+        const name = reactive<string>("Original"), checked = reactive<boolean>(false);
+        const selected = reactive(["a"]), notes = reactive<string>("Original"), count = reactive<number>(0);
+        const candidate = html`<section><input two-way=${name}><input type="checkbox" two-way=${checked}><select multiple two-way=${selected}><option value="a">A</option><option value="b">B</option></select><textarea two-way=${notes}></textarea><details><summary>More</summary></details><button onclick=${() => count(getValue(count) + 1)}>${count}</button></section>` as Element;
+        let dispose: (() => void) | undefined;
+        try {
+          dispose = hydrate(candidate, host);
+          await sleep(30);
+          const retained = originals.every((node, at) => host.querySelectorAll("*")[at] === node);
+          const preserved = document.activeElement === input && input.value === "Edited" &&
+            input.selectionStart === 1 && input.selectionEnd === 4 && checkbox.checked &&
+            select.options[1].selected && !select.options[0].selected &&
+            textarea.value === "Notes" && details.open &&
+            getValue(name) === "Edited" && getValue(checked) === true &&
+            getValue(selected).join(",") === "b" && getValue(notes) === "Notes";
+          button.click();
+          await sleep(30);
+          const updated = getValue(count) === 1 && button.textContent === "1";
+          dispose();
+          input.value = "Late";
+          input.dispatchEvent(new window.Event("input"));
+          button.click();
+          await sleep(30);
+          return retained && preserved && updated && getValue(name) === "Edited" &&
+            getValue(count) === 1 && host.childNodes.length === 0;
+        } finally {
+          dispose?.();
+          discardRenderCandidate(candidate);
+          host.remove();
+          [name, checked, selected, notes, count].forEach(unset);
+          setGlobalSchedule(false);
+        }
+      });
+
+      it("composes hydration, computed resources, batching, effects, and a custom renderer", async () => {
+        setGlobalSchedule(true);
+        const host = document.createElement("div");
+        host.innerHTML = '<section><input value="server"><button>go</button><output>idle</output></section>';
+        document.body.append(host);
+        const section = host.firstElementChild!;
+        const input = host.querySelector("input")!;
+        const button = host.querySelector("button")!;
+        const output = host.querySelector("output")!;
+        input.value = "typed";
+        input.focus();
+        input.setSelectionRange(1, 3);
+
+        const query = reactive<string | undefined>(undefined);
+        const clicks = reactive<number>(0);
+        const key = computed(() => getValue(query)?.toUpperCase());
+        const requests: {
+          key: string;
+          signal: AbortSignal;
+          resolve(value: string): void;
+        }[] = [];
+        const resource = createResource(
+          () => getValue(key),
+          (requestKey, { signal }) =>
+            new Promise<string>((resolve) =>
+              requests.push({ key: requestKey, signal, resolve })
+            ),
+        );
+        const display = computed(() => {
+          const state = getValue(resource.state);
+          if (!state || state.status === "idle") return "idle";
+          if (state.status === "pending") {
+            return `pending:${getValue(key) ?? ""}`;
+          }
+          return state.status === "ready"
+            ? `ready:${state.value}`
+            : `error:${String(state.error)}`;
+        });
+        const events: string[] = [];
+        let cleanups = 0;
+        const stopEffect = effect((onCleanup) => {
+          events.push(getValue(display) ?? "undefined");
+          onCleanup(() => cleanups++);
+        });
+        const candidate = html`<section><input value=${query} two-way=${query}><button onclick=${() => clicks(getValue(clicks) + 1)}>go</button><output>${display}</output></section>` as HTMLElement;
+        const rendererRoot = document.createElement("div");
+        document.body.append(rendererRoot);
+        const rendererHost: RendererHost<
+          HTMLElement,
+          HTMLElement,
+          Text,
+          Comment
+        > = {
+          createElement: (tag) => document.createElement(tag),
+          createText: (value) => document.createTextNode(value),
+          createAnchor: () => document.createComment(""),
+          insert: (parent, node, before) => parent.insertBefore(node, before),
+          remove: (parent, node) => parent.removeChild(node),
+          setText: (node, value) => {
+            node.nodeValue = value;
+          },
+          patchProp: (node, name, _previous, next) => {
+            if (next === undefined) node.removeAttribute(name);
+            else node.setAttribute(name, String(next));
+          },
+        };
+        const renderer = createRenderer(rendererHost);
+        let disposeHydration: (() => void) | undefined;
+        let unmountRenderer: (() => void) | undefined;
+        try {
+          disposeHydration = hydrate(candidate, host);
+          unmountRenderer = renderer.mount(rendererRoot, () =>
+            renderer.bind(display, (value) => value ?? "undefined")
+          );
+          await sleep(30);
+          const adopted =
+            host.firstElementChild === section &&
+            host.querySelector("input") === input &&
+            document.activeElement === input &&
+            input.selectionStart === 1 &&
+            input.selectionEnd === 3 &&
+            getValue(query) === "typed" &&
+            getValue(key) === "TYPED" &&
+            requests.length === 1 &&
+            requests[0].key === "TYPED" &&
+            output.textContent === "pending:TYPED" &&
+            rendererRoot.textContent === "pending:TYPED";
+
+          const beforeBatch = output.textContent;
+          let deferredPublication = false;
+          batch(() => {
+            query("discarded");
+            query("one");
+            deferredPublication = output.textContent === beforeBatch;
+          });
+          await sleep(30);
+          const batched =
+            deferredPublication &&
+            getValue(key) === "ONE" &&
+            requests.length === 2 &&
+            requests[0].signal.aborted &&
+            requests[1].key === "ONE" &&
+            output.textContent === "pending:ONE" &&
+            rendererRoot.textContent === "pending:ONE";
+
+          query("two");
+          button.click();
+          await sleep(30);
+          const latest = requests[2];
+          const superseded =
+            requests.length === 3 &&
+            requests[1].signal.aborted &&
+            latest.key === "TWO" &&
+            getValue(clicks) === 1;
+          latest.resolve("fresh");
+          await sleep(30);
+          requests[0].resolve("stale");
+          requests[1].resolve("stale");
+          await sleep(30);
+          const current =
+            getValue(resource.state)?.status === "ready" &&
+            output.textContent === "ready:fresh" &&
+            rendererRoot.textContent === "ready:fresh" &&
+            events.includes("ready:fresh");
+
+          disposeHydration();
+          unmountRenderer();
+          stopEffect();
+          resource.dispose();
+          display.dispose();
+          key.dispose();
+          return (
+            adopted &&
+            batched &&
+            superseded &&
+            current &&
+            requests[2].signal.aborted &&
+            cleanups >= 2 &&
+            getValue(resource.state) === undefined &&
+            host.childNodes.length === 0 &&
+            rendererRoot.childNodes.length === 0
+          );
+        } finally {
+          disposeHydration?.();
+          unmountRenderer?.();
+          stopEffect();
+          resource.dispose();
+          display.dispose();
+          key.dispose();
+          unset(query);
+          unset(clicks);
+          host.remove();
+          rendererRoot.remove();
+          setGlobalSchedule(false);
+        }
+      });
+    }
+  });
 
   describe("library", () => {
     describe("functions", () => {

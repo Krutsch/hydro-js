@@ -453,7 +453,7 @@ function runKeyedChecks(impls, config) {
     }
     return keyed;
 }
-export function formatPerfReport(report, baseline, failures = [], tolerancePct = 15, firstPaintTolerancePct = 25, minAbsoluteRegressionMs = 0.5) {
+export function formatPerfReport(report, baseline, failures = [], tolerancePct = 5, firstPaintTolerancePct = 10, minAbsoluteRegressionMs = 1.5) {
     const comparison = baseline
         ? diffPerf(report, baseline, tolerancePct, firstPaintTolerancePct, minAbsoluteRegressionMs)
         : undefined;
@@ -463,7 +463,7 @@ export function formatPerfReport(report, baseline, failures = [], tolerancePct =
     lines.push("");
     lines.push("hydro-js performance benchmark");
     lines.push("=".repeat(100));
-    lines.push(`${"impl".padEnd(9)} ${"operation".padEnd(28)} ${"rows".padStart(7)} ${"median".padStart(9)} ${"min".padStart(9)} ${"spread".padStart(7)} ${"Δmin".padStart(9)}  status`);
+    lines.push(`${"impl".padEnd(9)} ${"operation".padEnd(28)} ${"rows".padStart(7)} ${"median".padStart(9)} ${"min".padStart(9)} ${"spread".padStart(7)} ${"Δmedian".padStart(9)}  status`);
     lines.push("-".repeat(100));
     for (const result of report.results) {
         const delta = deltaByKey.get(`${result.impl}|${result.operation}`);
@@ -476,7 +476,7 @@ export function formatPerfReport(report, baseline, failures = [], tolerancePct =
         lines.push("=".repeat(100));
         lines.push("navigation first contentful paint (fresh browser context)");
         lines.push("-".repeat(100));
-        lines.push(`${"impl".padEnd(9)} ${"import".padStart(10)} ${"mount".padStart(10)} ${"paint wait".padStart(12)} ${"median FCP".padStart(12)} ${"min FCP".padStart(12)} ${"spread".padStart(9)} ${"Δmin".padStart(11)}  status`);
+        lines.push(`${"impl".padEnd(9)} ${"import".padStart(10)} ${"mount".padStart(10)} ${"paint wait".padStart(12)} ${"median FCP".padStart(12)} ${"min FCP".padStart(12)} ${"spread".padStart(9)} ${"Δmedian".padStart(11)}  status`);
         for (const result of report.firstPaint.results) {
             const delta = firstPaintByImpl.get(result.impl);
             const deltaStr = delta ? formatPct(delta.deltaPct) : "-";
@@ -548,9 +548,8 @@ function indexBaselineCases(baseline, results, keyOf, label) {
         failures.push(`${label} has no cases`);
     return { before, failures };
 }
-// Compare on minMs. A regression only counts when the new best sample is slower
-// than the baseline best by more than `tolerancePct` – below that it is noise.
-export function diffPerf(report, baseline, tolerancePct = 15, firstPaintTolerancePct = 25, minAbsoluteRegressionMs = 0.5) {
+// Require both a relative and absolute median increase to avoid flagging noise.
+export function diffPerf(report, baseline, tolerancePct = 5, firstPaintTolerancePct = 10, minAbsoluteRegressionMs = 1.5) {
     if (!baseline.config) {
         return {
             deltas: [],
@@ -578,9 +577,9 @@ export function diffPerf(report, baseline, tolerancePct = 15, firstPaintToleranc
         const base = before.get(`${r.impl}|${r.operation}`);
         if (!base)
             continue;
-        const deltaMs = r.minMs - base.minMs;
-        const deltaPct = base.minMs
-            ? (deltaMs / base.minMs) * 100
+        const deltaMs = r.medianMs - base.medianMs;
+        const deltaPct = base.medianMs
+            ? (deltaMs / base.medianMs) * 100
             : deltaMs > 0
                 ? Infinity
                 : 0;
@@ -588,13 +587,13 @@ export function diffPerf(report, baseline, tolerancePct = 15, firstPaintToleranc
         deltas.push({
             impl: r.impl,
             operation: r.operation,
-            beforeMinMs: base.minMs,
-            afterMinMs: r.minMs,
+            beforeMedianMs: base.medianMs,
+            afterMedianMs: r.medianMs,
             deltaPct,
             regressed,
         });
         if (regressed) {
-            failures.push(`${r.impl} | ${r.operation} min +${deltaPct.toFixed(1)}% (> ${tolerancePct}%)`);
+            failures.push(`${r.impl} | ${r.operation} median +${deltaPct.toFixed(1)}% (> ${tolerancePct}%)`);
         }
     }
     if (report.firstPaint && baseline.firstPaint) {
@@ -640,30 +639,30 @@ export function toFirstPaintBaseline(report) {
         })),
     };
 }
-export function diffFirstPaint(report, baseline, tolerancePct = 25) {
-    const minAbsoluteRegressionMs = 20;
+export function diffFirstPaint(report, baseline, tolerancePct = 10) {
+    const minAbsoluteRegressionMs = 4;
     const { before, failures } = indexBaselineCases(baseline.entries, report.results, (entry) => entry.impl, "first-paint");
     const deltas = [];
     for (const result of report.results) {
         const base = before.get(result.impl);
         if (!base)
             continue;
-        const deltaMs = result.minMs - base.minMs;
-        const deltaPct = base.minMs
-            ? (deltaMs / base.minMs) * 100
+        const deltaMs = result.medianMs - base.medianMs;
+        const deltaPct = base.medianMs
+            ? (deltaMs / base.medianMs) * 100
             : deltaMs > 0
                 ? Infinity
                 : 0;
         const regressed = deltaMs > minAbsoluteRegressionMs && deltaPct > tolerancePct;
         deltas.push({
             impl: result.impl,
-            beforeMinMs: base.minMs,
-            afterMinMs: result.minMs,
+            beforeMedianMs: base.medianMs,
+            afterMedianMs: result.medianMs,
             deltaPct,
             regressed,
         });
         if (regressed) {
-            failures.push(`${result.impl} | navigation FCP min +${deltaPct.toFixed(1)}% (> ${tolerancePct}%)`);
+            failures.push(`${result.impl} | navigation FCP median +${deltaPct.toFixed(1)}% (> ${tolerancePct}%)`);
         }
     }
     return { deltas, failures };

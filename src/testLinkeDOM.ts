@@ -13,6 +13,8 @@ const { registerTestSuite } = await import("./test.js");
 const noFocus = "no document.activeElement";
 const noSelect = "no writable select.value or native multiple selection";
 await runNodeTestSuite("LinkeDOM", registerTestSuite, {
+  "validates initial one-way control values while preserving edits":
+    "no input.defaultValue or dirty-value tracking",
   "refreshes a same-source listener without losing the focused element":
     noFocus,
   "refreshes a JSX listener on the same focused element": noFocus,

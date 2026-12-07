@@ -20,10 +20,52 @@ import { render, html } from 'hydro-js';
 Alternatively you can use a CDN:
 
 ```html
+<link
+  rel="modulepreload"
+  href="https://unpkg.com/hydro-js@2.3.0/dist/reactivity.js"
+>
 <script type="module">
-  import { render, html } from "https://unpkg.com/hydro-js";
+  import { render, html } from "https://unpkg.com/hydro-js@2.3.0";
 </script>
 ```
+
+For direct native-ESM loading (without an app bundler), preload the shared
+runtime module from the same package version and origin as the Hydro entry. This
+lets the browser fetch it alongside `library.js` instead of waiting to discover
+it in the entry module. For a locally served package, use its `dist/reactivity.js`
+URL:
+
+```html
+<link rel="modulepreload" href="/vendor/hydro-js/dist/reactivity.js">
+```
+
+Bundlers generally resolve and bundle this module graph for you.
+
+For a no-bundler page that uses only the core `hydro-js` API, the self-contained
+standalone build loads in a single request:
+
+```html
+<script type="module">
+  import { render, html } from "https://unpkg.com/hydro-js@2.3.0/dist/library.standalone.min.js";
+</script>
+```
+
+It bundles its own reactive runtime, so its signals are not shared with
+`hydro-js/renderer`, `composition`, `async`, `hydrate`, `debug`, or
+`jsx-runtime`. Use `library.js` or `library.min.js` with those entries.
+
+## What's New in 2.3.0
+
+- [Custom renderers](#custom-renderers-experimental) share signals with the DOM
+  runtime and support DOM-free hosts.
+- [Reactive composition](#reactive-composition-experimental) adds dynamic
+  effects, read-only computed values, and explicit batching in an optional entry.
+- [Async resources](#async-resources-experimental) add cancellation, state,
+  reload, and disposal without changing direct promise assignment.
+- [Hydration](#hydration-experimental) adopts matching server nodes through an
+  optional entry. Existing marker activation and `render()` are unchanged.
+- `dist/library.standalone.min.js` loads the core API without a second module
+  request.
 
 ## What's New in 2.0.0
 
@@ -69,6 +111,109 @@ When a render might reuse an existing element, use [`onMount()`](#onmount) to re
 
 See the [changelog](CHANGELOG.md#200-2026-12-02) for the full release notes.
 
+## Custom Renderers (Experimental)
+
+`hydro-js/renderer` lets Hydro signals drive a live node tree without a browser
+or DOM shim. Provide a host adapter and a root from that host. The default DOM
+API and HTML SSR are unchanged. Signals from the two entry points can be shared
+when both are imported from the same Hydro installation.
+
+Run the [terminal counter](examples/terminal-counter.ts) from a checkout:
+
+```sh
+npm run build && npm exec -- tsc -p examples && node examples/terminal-counter.js
+```
+
+Use `+`/`-` or the up/down arrow keys to change the count, `r` to reset, and `q`
+to quit. The example uses Node's built-in terminal APIs and needs no DOM shim.
+
+The [Canvas layer stack](examples/canvas-layers.html) uses a Canvas 2D host.
+Switch the front layer with the radios or by clicking a plate, toggle the hatch
+bitmap, and unmount and remount the scene to exercise cleanup.
+
+The [scene](examples/canvas-scene.tsx) declares its own `<plate>` and `<hatch>`
+tags. Its [TypeScript config](examples/tsconfig.json) compiles JSX to calls to the
+renderer instance's `h` factory, with no import of Hydro's DOM JSX runtime.
+
+```sh
+npm run build
+npm exec -- tsc -p examples
+npm exec -- serve --listen tcp://127.0.0.1:4173 .
+```
+
+Open the [Canvas-only demo](http://127.0.0.1:4173/examples/canvas-layers) or
+[Canvas and DOM together](http://127.0.0.1:4173/examples/canvas-layers?view=shared).
+In shared mode, both views read and update the same front-layer signal. Unmount
+either view, change the layer from the other, and remount to see the current
+selection. Canvas-only mode does not load Hydro's DOM renderer.
+
+`npm test` checks node ordering and binding cleanup against the terminal and
+Canvas adapters, and verifies Canvas resource disposal and independent DOM and
+Canvas mounts in Chromium, Firefox, and WebKit.
+
+```ts
+import { createRenderer, reactive } from "hydro-js/renderer";
+import { host, root } from "./my-host.js";
+
+const ui = createRenderer(host);
+const count = reactive<number>(0);
+
+const unmount = ui.mount(root, () =>
+  ui.h(
+    "row",
+    null,
+    ui.h(
+      "button",
+      {
+        onPress: () => count((value: number | undefined) => (value ?? 0) + 1),
+      },
+      "Increment",
+    ),
+    ui.bind(count, (value) => `Count: ${value ?? 0}`),
+    ui.block(count, (value) => (value ? ui.h("label", null, "Active") : null)),
+  ),
+);
+```
+
+`h()` creates a real host element and must run within a synchronous `mount()`
+or `block()` builder. Strings and numbers become text; arrays are flattened;
+`null`, `undefined`, and booleans are ignored as static children. A node may
+appear only once in the build that created it. `mount()` appends its output
+without clearing the caller-owned root. Its disposer is idempotent and does not
+unset inputs or remove other mounts.
+
+`bind(signal, project?)` updates a single prop or text node in place. Text
+bindings accept strings, numbers, booleans, and nullish values (empty text).
+`block(signal, build)` replaces only its own children at a stable anchor. A
+failed build leaves the previous branch in place. Updates are batched into a
+microtask per mount. An unset source reads as `undefined`; the binding remains
+subscribed and sees later writes. Use top-level signals and replace the top-level
+value to publish object or list changes. Nested paths and Promise-valued bindings
+are not supported.
+
+Read-only computed and resource handles from the optional entries below are
+also accepted by `bind()` and `block()`. Their disposal does not dispose a
+mount; an unset/disposed binding reads as `undefined`.
+
+A `RendererHost<Root, Element, Text, Anchor>` supplies:
+
+- `createElement(tag)`, `createText(value)`, and `createAnchor()`, each returning
+  a fresh object. Anchors are ordered but not visible.
+- `insert(parent, node, before)` and `remove(parent, node)`. A `null` anchor means
+  append. `insert` can move a node without destroying it. Do not reparent
+  Hydro-owned nodes externally.
+- `setText(node, value)` and `patchProp(node, name, previous, next)`. The host owns
+  event dispatch and receives raw prop values, including functions. `undefined`
+  means removal, including when Hydro releases applied props on unmount.
+- Optional `disposeNode(node)` to release resources once the node is detached.
+
+Host operations are synchronous and should throw before mutation if they cannot
+complete. Hydro rolls back successful insertions when a build fails and cancels
+pending bindings before releasing a branch. Queued errors are thrown after
+other pending bindings have been processed. Do not write signals from builders
+or projections. Custom renderers do not use `html()`, the default JSX runtime,
+hydration, or keyed `view()`.
+
 ## Examples
 
 - [Simple Counter](https://stackblitz.com/edit/hydro-simple-counter)
@@ -94,6 +239,156 @@ In order to make the DOM reactive, `ES6 Proxy` objects are being used to map dat
 Almost all intern maps are using `WeakMap` with DOM Elements or Proxy objects as keys and thus memory is cleared efficiently.
 
 ## Documentation
+
+### Reactive composition (Experimental)
+
+Import these APIs from `hydro-js/composition`, not the root entry. They use the
+same signals as both renderers and do not require a DOM:
+
+```js
+import { reactive, getValue, unset } from "hydro-js/renderer";
+import { effect, computed, batch } from "hydro-js/composition";
+
+const first = reactive(1);
+const second = reactive(2);
+const total = computed(() => getValue(first) + getValue(second));
+const stop = effect(() => {
+  console.log(getValue(total));
+});
+
+batch(() => {
+  first(3);
+  second(4);
+}); // one effect update, with total 7
+
+stop();
+total.dispose();
+unset(first);
+unset(second);
+```
+
+`effect(callback)` runs synchronously, recollecting synchronous reads on every
+run. Use its `onCleanup` argument, or return a disposer, to release each run's
+resources before rerunning and when stopped. Registration must be synchronous.
+The returned stop function is idempotent. Cleanup reads and writes made through
+signal setters do not become dependencies. Nested effects require explicit
+ownership, for example `onCleanup(effect(...))`; there is no implicit scope.
+Async effect callbacks and async computed getters are unsupported.
+
+`computed(getter)` eagerly calculates a cached, read-only handle. Consumers
+share the calculation, and `Object.is`-equal outputs do not notify them.
+`null` and `undefined` are data, not destructive unset operations. Use
+`getValue`, `observe`, HTML/JSX bindings, or custom-renderer bindings to consume
+the handle; do not use it as a two-way input. Writes throw. `dispose()` releases
+its subscriptions and value; subsequent reads return `undefined`. Dispose
+owned consumers before their computed source. This does not dispose its inputs.
+
+`batch(fn)` keeps writes immediately readable, settles computed values before
+effects, and coalesces observer notifications and DOM publications at the
+outermost boundary. Reads of computed values inside a batch see current inputs.
+It is not a rollback transaction and does not span `await`. If the callback
+throws, pending work is still drained and the error propagates. Failed
+computations release their subscriptions and cleanup; cycles throw rather than
+running indefinitely. Multiple failures can produce an `AggregateError`.
+
+The first `effect()`, `computed()`, or `batch()` call (including calls made by
+`hydrate()` and `createResource()`) adds a small cost to every later reactive
+write. The first `effect()` or `computed()` also instruments reactive reads.
+Both hooks stay installed for the page's lifetime.
+
+The existing first-run-only `watchEffect` contract is unchanged. Own an effect
+with `onMount(() => effect(...), element)`, and explicitly dispose owned computed
+values in the same mount's cleanup.
+
+### Async resources (Experimental)
+
+`hydro-js/async` exports `createResource(source, loader)`. The source is
+synchronously tracked; `undefined` means idle. The loader starts in a microtask
+outside source tracking and receives `(key, { signal })`. It may return a value
+or a promise. Source/loader failures become observable error state.
+
+```js
+import { reactive, getValue } from "hydro-js/renderer";
+import { createResource } from "hydro-js/async";
+
+const query = reactive("");
+const results = createResource(
+  () => getValue(query).trim() || undefined,
+  async (query, { signal }) => {
+    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`, { signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.text();
+  },
+);
+```
+
+The result has a read-only `state` signal, `reload(): boolean`, and an idempotent
+`dispose()`. State is one discriminated union:
+
+- `{ status: "idle" }`
+- `{ status: "pending", previous?: { value } }`
+- `{ status: "ready", value }`
+- `{ status: "error", error, previous?: { value } }`
+
+Successful empty strings, `null`, and `undefined` remain successes. Refreshes
+and failures preserve the last successful value in `previous`. Reload requests
+source reevaluation and reports whether the currently evaluated source has a
+key. Reevaluation is deferred inside a batch; reloading after disposal throws.
+Source changes and disposal abort the previous request, and
+generation checks reject late results even when a loader ignores cancellation.
+A current error named `AbortError` is not silently suppressed.
+
+There is no cache, automatic retry, mutation framework, or Suspense. Return the
+resource's disposer from `onMount` or dispose it explicitly. The
+[cancellable reads recipe](docs/cancellable-reads.md) shows accessible status and
+retry UI, as well as the dependency-free manual alternative.
+
+### Hydration (Experimental)
+
+`hydro-js/hydrate` exports
+`hydrate(candidate: Element | DocumentFragment, container: Element): () => void`
+and `HydrationMismatchError`. It is not a root export. Given server markup such
+as `<div id="counter"><button>0</button></div>`:
+
+```js
+import { html, reactive, getValue } from "hydro-js";
+import { hydrate } from "hydro-js/hydrate";
+
+const count = reactive(0);
+const candidate = html`<button onclick=${() => count(getValue(count) + 1)}>${count}</button>`;
+const container = document.getElementById("counter");
+if (!container) throw new Error("Missing counter island");
+const unmount = hydrate(candidate, container);
+```
+
+The detached candidate supplies bindings, handlers, and lifecycle ownership.
+It must be a root or a child of a detached document fragment in the same DOM
+realm. The container's children must match its structure and initial content.
+Hydration validates the whole island before committing. A mismatch reports a
+path and leaves both trees untouched; the caller must render or discard the
+unused candidate. No implicit remount occurs in core.
+
+Matching elements and existing text nodes are reused. Serialized adjacent text
+is split when necessary, retaining the original first text node; empty dynamic
+text slots can be inserted. Already split, ambiguous text boundaries are
+rejected. Edited inputs, selections, focus, selects, textareas, and open
+disclosures are preserved. Edited two-way controls initialize writable client
+state before DOM publication; conflicting edits to the same source are rejected.
+
+Use the committed element supplied to `onMount`, not a captured candidate node.
+After success the candidate's ownership is consumed. The disposer removes only
+the adopted roots and releases their bindings and lifecycle resources, including
+after native DOM removal. Repeated activation is rejected until the previous
+island has been disposed. Activation/setup failures propagate and release
+partial ownership; unlike validation failures, they may have already split text
+or reconciled client state.
+
+Registered custom elements, shadow roots, templates, and pre-initialized
+`view()` trees are adapter boundaries. Only Hydro-managed handlers are
+transferred. There is no serialized manifest, event replay, streaming, or
+automatic initial-data transfer/cache. Pass the server's public initial data to
+the client factory explicitly. Astro activation and mismatch policy belong to
+`hydro-js-integrations`; its updated adapter requires this optional entry.
 
 ### Experimental compiled client templates
 
