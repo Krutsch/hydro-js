@@ -8,7 +8,11 @@
     />
     <title>Trusted Types test</title>
     <script type="module">
-      import { createHTMLTag } from "../dist/library.js";
+      import {
+        bindCompiledValue,
+        createCompiledTemplate,
+        createHTMLTag,
+      } from "../dist/library.js";
 
       let implicitPolicyCalls = 0;
       trustedTypes.createPolicy("default", {
@@ -17,8 +21,12 @@
           return null;
         },
       });
+      let explicitPolicyCalls = 0;
       const policy = trustedTypes.createPolicy("hydro-test", {
-        createHTML: (markup) => markup,
+        createHTML(markup) {
+          explicitPolicyCalls++;
+          return markup;
+        },
       });
       document.addEventListener("securitypolicyviolation", () => {
         document.body.dataset.passed = "false";
@@ -26,8 +34,36 @@
 
       const tag = createHTMLTag(policy);
       const paragraph = tag`<p>approved</p>`;
+      const compiled = createCompiledTemplate(
+        '<button type="button"> </button>',
+        (root, value) => {
+          bindCompiledValue(root.firstChild, value);
+          bindCompiledValue(root, () => false, "onclick");
+        },
+        policy,
+      );
+      const compiledRow = createCompiledTemplate(
+        "<tr><td>approved</td></tr>",
+        () => {},
+        policy,
+      );
+      const lazy = explicitPolicyCalls === 1;
+      const first = compiled("first <&>");
+      const second = compiled("second");
+      const row = compiledRow(undefined);
+      const click = new MouseEvent("click", { cancelable: true });
+      first.dispatchEvent(click);
       document.body.dataset.passed = String(
-        implicitPolicyCalls === 0 && paragraph.outerHTML === "<p>approved</p>",
+        implicitPolicyCalls === 0 &&
+          lazy &&
+          explicitPolicyCalls === 3 &&
+          paragraph.outerHTML === "<p>approved</p>" &&
+          first !== second &&
+          first.textContent === "first <&>" &&
+          second.textContent === "second" &&
+          click.defaultPrevented &&
+          !first.hasAttribute("onclick") &&
+          row.outerHTML === "<tr><td>approved</td></tr>",
       );
     </script>
   </head>

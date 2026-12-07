@@ -1,6 +1,8 @@
 import {
   html,
   h,
+  createCompiledTemplate,
+  bindCompiledValue,
   hydro,
   render,
   setGlobalSchedule,
@@ -99,6 +101,272 @@ export function registerTestSuite(
 
   describe("library", () => {
     describe("functions", () => {
+      describe("compiled templates", () => {
+        it("rejects reactive and unknown native event props without writing attributes", () => {
+          const label = reactive("data only");
+          const button = document.createElement("button");
+          const invalid: [unknown, string][] = [
+            [label, "onclick"],
+            [() => {}, "ONCLICK"],
+            [() => {}, "onhydrotest"],
+          ];
+          try {
+            for (const [value, name] of invalid) {
+              try {
+                bindCompiledValue(button, value, name);
+                return false;
+              } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+              }
+            }
+            return button.getAttributeNames().length === 0;
+          } finally {
+            unset(label);
+          }
+        });
+
+        it("keeps reactive named values from writing other attributes", () => {
+          const value = reactive<unknown>({
+            onclick: "data only",
+            title: "other",
+          });
+          const template = createCompiledTemplate(
+            '<button title="static">Test</button>',
+            (root) => bindCompiledValue(root, value, "data-value"),
+          );
+          const button = template(undefined);
+          const unmount = render(button, "", false);
+          const isScoped = () =>
+            !button.hasAttribute("onclick") &&
+            button.getAttribute("title") === "static";
+          try {
+            const initialized =
+              isScoped() && !button.hasAttribute("data-value");
+            value("first");
+            const updated = button.getAttribute("data-value") === "first";
+            value({ onclick: "data only", title: "other" });
+            const ignored = isScoped() && !button.hasAttribute("data-value");
+            value("second");
+            return (
+              initialized &&
+              updated &&
+              ignored &&
+              isScoped() &&
+              button.getAttribute("data-value") === "second"
+            );
+          } finally {
+            unmount();
+            unset(value);
+          }
+        });
+
+        it("binds reactive text, attributes and native events, then cleans up bindings", () => {
+          const label = reactive("before");
+          const className = reactive("");
+          let clicks = 0;
+          const template = createCompiledTemplate(
+            '<button type="button"> </button>',
+            (root, text: typeof label) => {
+              bindCompiledValue(root, className, "class");
+              bindCompiledValue(root.firstChild as Text, text);
+              bindCompiledValue(
+                root,
+                () => {
+                  clicks++;
+                  return false;
+                },
+                "onclick",
+              );
+            },
+          );
+          const button = template(label) as HTMLButtonElement;
+          const unmount = render(button, "", false);
+          try {
+            label("after <&>");
+            className("active");
+            button.click();
+            const updated =
+              button.textContent === "after <&>" &&
+              button.className === "active" &&
+              clicks === 1;
+            unmount();
+            label("detached");
+            return (
+              updated && clicks === 1 && button.textContent === "after <&>"
+            );
+          } finally {
+            unmount();
+            unset(label);
+            unset(className);
+          }
+        });
+
+        it("preserves bound row identity through swaps, updates and removals", () => {
+          setReuseElements(false);
+          const data = reactive([
+            { id: 1, label: "one" },
+            { id: 2, label: "two" },
+          ]);
+          const table = h("table", null, h("tbody", null)) as HTMLTableElement;
+          const tbody = table.firstChild as Element;
+          const template = createCompiledTemplate(
+            "<tr><td> </td></tr>",
+            (root, row: (typeof data)[number]) => {
+              bindCompiledValue(root, row, "bind");
+              bindCompiledValue(root.firstChild!.firstChild as Text, row.label);
+              bindCompiledValue(root, row.id, "data-id");
+            },
+          );
+          const unmount = render(table, "", false);
+          try {
+            view(tbody, data, (_item, index) => template(data[index]));
+            const first = tbody.firstChild;
+            const second = tbody.lastChild;
+            data((rows: typeof data) => {
+              [rows[0], rows[1]] = [rows[1], rows[0]];
+            });
+            data[0].label("updated");
+            data[0].id(3);
+            const swapped =
+              tbody.firstChild === second &&
+              tbody.lastChild === first &&
+              second!.textContent === "updated" &&
+              (second as Element).getAttribute("data-id") === "3";
+            data[1](null);
+            return (
+              swapped && tbody.children.length === 1 && !first!.isConnected
+            );
+          } finally {
+            unmount();
+            unset(data);
+            setReuseElements(true);
+          }
+        });
+
+        it("removes all bound elements after adopting their owner", () => {
+          const owner = reactive({ label: "one" });
+          const template = createCompiledTemplate("<p> </p>", (root) => {
+            bindCompiledValue(root, owner, "bind");
+            bindCompiledValue(root.firstChild as Text, owner.label);
+          });
+          const first = template(undefined);
+          const second = template(undefined);
+          const unmountFirst = render(first, "", false);
+          const unmountSecond = render(second, "", false);
+          try {
+            owner({ label: "adopted" });
+            const adopted =
+              first.textContent === "adopted" &&
+              second.textContent === "adopted";
+            unset(owner);
+            return adopted && !first.isConnected && !second.isConnected;
+          } finally {
+            unmountFirst();
+            unmountSecond();
+            unset(owner);
+          }
+        });
+
+        it("initializes a compiled select after its options are wired", () => {
+          const selected = reactive("chosen");
+          const optionValue = reactive("chosen");
+          const option = createCompiledTemplate(
+            "<option>Chosen</option>",
+            (root) => bindCompiledValue(root, optionValue, "value"),
+          );
+          const template = createCompiledTemplate(
+            '<select><option value="other">Other</option></select>',
+            (root) => {
+              bindCompiledValue(root, selected, "two-way");
+              root.appendChild(option(undefined));
+            },
+          );
+          const select = template(undefined) as HTMLSelectElement;
+          const unmount = render(select, "", false);
+          try {
+            const initialized = select.value === "chosen";
+            selected("other");
+            const updated = select.value === "other";
+            select.value = "chosen";
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+            return (
+              !select.hasAttribute("two-way") &&
+              initialized &&
+              updated &&
+              getValue(selected) === "chosen"
+            );
+          } finally {
+            unmount();
+            unset(selected);
+            unset(optionValue);
+          }
+        });
+
+        it("does not add the two-way marker to compiled inputs", () => {
+          const text = reactive<string>("before");
+          const template = createCompiledTemplate(
+            "<input>",
+            (root) => bindCompiledValue(root, text, "two-way"),
+          );
+          const input = template(undefined) as HTMLInputElement;
+          const unmount = render(input, "", false);
+          try {
+            input.value = "typed";
+            input.dispatchEvent(new window.Event("input", { bubbles: true }));
+            return (
+              !input.hasAttribute("two-way") &&
+              input.value === "typed" &&
+              getValue(text) === "typed"
+            );
+          } finally {
+            unmount();
+            unset(text);
+          }
+        });
+
+        it("disposes partial bindings when template setup throws", () => {
+          const label = reactive("before");
+          let abandonedRoot: HTMLElement | undefined;
+          let abandonedButton: HTMLButtonElement | undefined;
+          let abandoned: Text | undefined;
+          let clicks = 0;
+          const handleClick = () => {
+            clicks++;
+          };
+          const template = createCompiledTemplate(
+            '<section><button type="button"> </button></section>',
+            (root) => {
+              abandonedRoot = root as HTMLElement;
+              abandonedButton = root.firstChild as HTMLButtonElement;
+              abandoned = abandonedButton.firstChild as Text;
+              bindCompiledValue(abandoned, label);
+              bindCompiledValue(root, handleClick, "onclick");
+              bindCompiledValue(abandonedButton, handleClick, "onclick");
+              bindCompiledValue(root, 0, "bind");
+            },
+          );
+          try {
+            try {
+              template(undefined);
+              return false;
+            } catch (error) {
+              if (!(error instanceof TypeError)) throw error;
+            }
+            label("after");
+            abandonedRoot?.click();
+            abandonedButton?.click();
+            return (
+              abandoned?.nodeValue === "before" &&
+              !internals.allNodeChanges.has(abandoned) &&
+              clicks === 0 &&
+              abandonedRoot?.onclick == null &&
+              abandonedButton?.onclick == null
+            );
+          } finally {
+            unset(label);
+          }
+        });
+      });
       describe("h", () => {
         it("does not scan static nested elements for reactivity", () => {
           const prototype = window.Element.prototype;
@@ -3648,6 +3916,53 @@ export function registerTestSuite(
         return condition;
       });
 
+      it("keeps adopted nested bindings live through promotion and cleanup", () => {
+        const owner = reactive({ label: "one", detail: "original" });
+        const first = html`<p>${owner.label}</p>`;
+        const second = html`<span>${owner.label}</span>`;
+        const unmountFirst = render(first, "", false);
+        const unmountSecond = render(second, "", false);
+
+        owner({ label: "two", detail: "adopted" });
+        const adopted =
+          first.textContent === "two" && second.textContent === "two";
+        const detail = html`<strong>${owner.detail}</strong>`;
+        const unmountDetail = render(detail, "", false);
+        try {
+          owner({ label: "three", detail: "promoted" });
+          const promoted =
+            first.textContent === "three" &&
+            second.textContent === "three" &&
+            detail.textContent === "promoted";
+
+          unmountFirst();
+          owner((current: typeof owner) => {
+            current.label = "remaining";
+          });
+          const oneNodeRemoved =
+            first.textContent === "three" && second.textContent === "remaining";
+
+          unmountSecond();
+          owner((current: typeof owner) => {
+            current.label = "detached";
+            current.detail = "live";
+          });
+          return (
+            adopted &&
+            promoted &&
+            oneNodeRemoved &&
+            second.textContent === "remaining" &&
+            !internals.allNodeChanges.has(second.firstChild as Text) &&
+            detail.textContent === "live"
+          );
+        } finally {
+          unmountFirst();
+          unmountSecond();
+          unmountDetail();
+          unset(owner);
+        }
+      });
+
       it("replaces reactive text with an element and fragment", () => {
         const value = reactive("text");
         const elem = html`<div>${value}</div>` as HTMLDivElement;
@@ -4218,14 +4533,17 @@ export function registerTestSuite(
         return condition;
       });
 
-      it("skips identical ternary output", () => {
+      it("checks the live output before skipping identical ternary values", () => {
         const condition = reactive(true);
         const value = ternary(condition, "same", "same");
         condition(false);
-        const result = getValue(value) === "same";
+        const unchanged = getValue(value) === "same";
+        value("override");
+        condition(true);
+        const restored = getValue(value) === "same";
         unset(value);
         unset(condition);
-        return result;
+        return unchanged && restored;
       });
 
       it("covers tracking while proxy checks are nested", () => {

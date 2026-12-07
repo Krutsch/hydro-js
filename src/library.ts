@@ -45,6 +45,7 @@ type nodeChange = [
   hydroObject,
   string,
   PropertyKey?,
+  compiledAttribute?: true,
 ];
 // Keep one change inline for the common case; upgrade to an array only when a
 // Node carries multiple reactive markers.
@@ -55,7 +56,80 @@ type nodeToChangeMap = Map<Element | Text, nodeChanges>;
 // rare multi-Node key upgrades to a Map.
 type singleNodeChanges = { node: Element | Text; changes: nodeChanges };
 type nodeChangeEntry = singleNodeChanges | nodeToChangeMap;
-interface keyToNodeMap extends Map<string, nodeChangeEntry> {}
+type keyToNodeMap = Map<string, nodeChangeEntry> | InlineTraceOwner;
+
+class InlineTraceOwner {
+  private keyOrMap: string | Map<string, nodeChangeEntry> | undefined;
+  private entry: nodeChangeEntry | undefined;
+
+  constructor(key: string, entry: nodeChangeEntry) {
+    this.keyOrMap = key;
+    this.entry = entry;
+  }
+
+  get size() {
+    const current = this.keyOrMap;
+    return typeof current === "object"
+      ? current.size
+      : current === undefined
+        ? 0
+        : 1;
+  }
+
+  get(key: string): nodeChangeEntry | undefined {
+    const current = this.keyOrMap;
+    return typeof current === "object"
+      ? current.get(key)
+      : current === key
+        ? this.entry
+        : undefined;
+  }
+
+  has(key: string) {
+    return this.get(key) !== undefined;
+  }
+
+  set(key: string, entry: nodeChangeEntry) {
+    const current = this.keyOrMap;
+    if (typeof current === "object") {
+      current.set(key, entry);
+    } else if (current === undefined || current === key) {
+      this.keyOrMap = key;
+      this.entry = entry;
+    } else {
+      this.keyOrMap = new Map([
+        [current, this.entry!],
+        [key, entry],
+      ]);
+      this.entry = undefined;
+    }
+  }
+
+  delete(key: string) {
+    const current = this.keyOrMap;
+    if (typeof current === "object") return current.delete(key);
+    if (current !== key) return false;
+    this.keyOrMap = undefined;
+    this.entry = undefined;
+    return true;
+  }
+
+  keys(): Iterable<string> {
+    const current = this.keyOrMap;
+    return typeof current === "object"
+      ? current.keys()
+      : current === undefined
+        ? []
+        : [current];
+  }
+
+  forEach(visit: (entry: nodeChangeEntry) => void) {
+    const current = this.keyOrMap;
+    if (typeof current === "object") current.forEach(visit);
+    else if (this.entry !== undefined) visit(this.entry);
+  }
+}
+
 interface EventObject {
   event: EventListener;
   options: AddEventListenerOptions;
@@ -145,8 +219,8 @@ function runOneOrMany(value: Function | Function[]) {
     value();
   }
 }
-const reactivityMap = new WeakMap<hydroObject, keyToNodeMap>(); // Maps Proxy Objects to another Map(proxy-key, node).
-const bindMap = new WeakMap<hydroObject, Array<Element>>(); // Bind an Element to data. If the data is being unset, the DOM Element disappears too.
+const reactivityMap = new WeakMap<hydroObject, keyToNodeMap>();
+const bindMap = new WeakMap<hydroObject, Element | Element[]>(); // Bind an Element to data. If the data is being unset, the DOM Element disappears too.
 const boundElemProxies = new WeakMap<
   Element,
   hydroObject | Array<hydroObject>
@@ -192,7 +266,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.1.1";
+const VERSION = "2.2.0";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -530,11 +604,8 @@ function purgeTrackedEventListeners(node: Element) {
 
 function trackBoundElement(proxy: hydroObject, elem: Element) {
   const boundElements = bindMap.get(proxy);
-  if (boundElements) {
-    boundElements.push(elem);
-  } else {
-    bindMap.set(proxy, [elem]);
-  }
+  const updated = addToOneOrMany(boundElements, elem);
+  if (updated !== boundElements) bindMap.set(proxy, updated);
 
   const current = boundElemProxies.get(elem);
   const next = addToOneOrMany(current, proxy, true);
@@ -544,10 +615,27 @@ function trackBoundElement(proxy: hydroObject, elem: Element) {
 function untrackBoundElement(proxy: hydroObject, elem: Element) {
   const elements = bindMap.get(proxy);
   if (!elements) return;
+  if (!Array.isArray(elements)) {
+    if (elements === elem) bindMap.delete(proxy);
+    return;
+  }
 
   const index = elements.indexOf(elem);
   if (index !== -1) elements.splice(index, 1);
   if (elements.length === 0) bindMap.delete(proxy);
+}
+
+function firstBoundElement(proxy: hydroObject) {
+  const elements = bindMap.get(proxy)!;
+  return Array.isArray(elements) ? elements[0] : elements;
+}
+
+function removeBoundElements(proxy: hydroObject) {
+  const elements = bindMap.get(proxy);
+  if (!elements) return;
+  bindMap.delete(proxy);
+  if (Array.isArray(elements)) elements.forEach(removeElement);
+  else removeElement(elements);
 }
 
 function html(
@@ -816,6 +904,141 @@ function markCachedHTMLWired(node: Node) {
 function isViewPrewired(node: Node) {
   return (node as prewirable)[prewiredSymbol] === true;
 }
+const emptyCompiledSelectBindings: selectBinding[] = [];
+let compiledSelectBindings: selectBinding[] | undefined;
+function createCompiledTemplate<T>(
+  markup: string,
+  setup: (root: Element, values: T) => void,
+  policy?: htmlPolicy,
+): (values: T) => Element {
+  let template: Element | undefined;
+  return (values) => {
+    if (!template) {
+      const fragment = parser(markup, policy);
+      const root = fragment.firstChild;
+      if (
+        !root ||
+        root.nextSibling ||
+        root.nodeType !== NodeConstructor.ELEMENT_NODE
+      ) {
+        throw new TypeError("A compiled template must have one element root");
+      }
+      template = root as Element;
+    }
+    const root = template.cloneNode(true) as Element;
+    try {
+      const previousSelectBindings = compiledSelectBindings;
+      compiledSelectBindings = emptyCompiledSelectBindings;
+      let selectBindings: selectBinding[];
+      try {
+        setup(root, values);
+        selectBindings = compiledSelectBindings;
+      } finally {
+        compiledSelectBindings = previousSelectBindings;
+      }
+      if (selectBindings !== emptyCompiledSelectBindings) {
+        wireSelectBindings(selectBindings);
+      }
+      markCachedHTMLWired(root);
+      return root;
+    } catch (error) {
+      purgeCompiledEventProperties(root);
+      purgeSubtree(root, true);
+      throw error;
+    }
+  };
+}
+function purgeCompiledEventProperties(root: Element) {
+  for (const elem of [root, ...root.querySelectorAll("*")]) {
+    const node = elem as jsxEventElement;
+    const names = node[nativeEventNames];
+    if (names === undefined) continue;
+    if (Array.isArray(names)) {
+      for (const name of names) Reflect.set(elem, name, null);
+    } else {
+      Reflect.set(elem, names, null);
+    }
+    delete node[nativeEventNames];
+  }
+}
+function bindCompiledValue(
+  node: Element | Text,
+  value: unknown,
+  attribute?: string,
+): void {
+  const isEvent = attribute !== undefined && /^on/i.test(attribute);
+  const isReactive = isReactiveValue(value);
+  if (isEvent && (isReactive || (value != null && !isFunction(value)))) {
+    throw new TypeError(
+      "Compiled event props require non-reactive functions or nullish values",
+    );
+  }
+  if (isReactive) {
+    if (
+      attribute === Placeholder.twoWay &&
+      compiledSelectBindings !== undefined &&
+      node instanceof window.HTMLSelectElement
+    ) {
+      if (compiledSelectBindings === emptyCompiledSelectBindings) {
+        compiledSelectBindings = [];
+      }
+      compiledSelectBindings.push([node, String(value)]);
+      return;
+    }
+    const compiledAttribute =
+      attribute !== undefined &&
+      attribute !== "bind" &&
+      attribute !== Placeholder.twoWay;
+    if (wireReactiveValue(node, value, attribute, compiledAttribute)) return;
+    if (attribute === undefined) {
+      node.nodeValue = String(value);
+      setReactivitySingle(node as Text);
+    } else {
+      setReactivitySingle(
+        node as Element,
+        attribute,
+        String(value),
+        compiledAttribute,
+      );
+    }
+    return;
+  }
+  if (attribute === undefined) {
+    if (
+      value !== null &&
+      (typeof value === "object" || typeof value === "function")
+    ) {
+      throw new TypeError(
+        "Compiled text bindings require primitives or Hydro reactive values",
+      );
+    }
+    node.nodeValue = String(value);
+    return;
+  }
+  if (attribute === "bind") {
+    throw new TypeError("A compiled bind prop requires a Hydro reactive value");
+  }
+  const elem = node as Element;
+  if (
+    isElementProperty(elem, attribute, false) &&
+    !attributeOnlySet.has(attribute)
+  ) {
+    if (!Reflect.set(elem, attribute, value)) {
+      throw new TypeError(`Cannot set compiled property ${attribute}`);
+    }
+    if (isEvent && isFunction(value)) {
+      const element = elem as jsxEventElement;
+      element[nativeEventNames] = addToOneOrMany(
+        element[nativeEventNames],
+        attribute,
+      );
+    }
+  } else if (isEvent) {
+    throw new TypeError(`Unknown compiled event property ${attribute}`);
+  } else {
+    setAttribute(elem, attribute, value);
+  }
+}
 function buildHTMLParts(root: DocumentFragment) {
   const parts: htmlPart[] = [];
   walkHTMLParts(root, [], parts);
@@ -1008,6 +1231,7 @@ function wireReactiveValue(
   node: Element | Text,
   variable: reactiveObject<any>,
   key?: string,
+  compiledAttribute?: boolean,
 ): boolean {
   const keys = keysOf(variable);
   const [resolvedValue, resolvedObj] = resolveObject(keys);
@@ -1052,7 +1276,16 @@ function wireReactiveValue(
     applied && !isBoolAttr(key, resolvedValue)
       ? String(resolvedValue).length
       : 0;
-  setTraces(0, length, elem, lastProp, resolvedObj, key, keys[0]);
+  setTraces(
+    0,
+    length,
+    elem,
+    lastProp,
+    resolvedObj,
+    key,
+    keys[0],
+    compiledAttribute,
+  );
   return true;
 }
 function fillDOM(elem: DocumentFragment, insertNodes: Node[]) {
@@ -1327,11 +1560,17 @@ function setReactivity(
   wireSelectBindings(selectBindings);
 }
 function setReactivitySingle(node: Text): void; // TS function overload
-function setReactivitySingle(node: Element, key: string, val: string): void; // TS function overload
+function setReactivitySingle(
+  node: Element,
+  key: string,
+  val: string,
+  compiledAttribute?: boolean,
+): void;
 function setReactivitySingle(
   node: Element | Text,
   key?: string,
   val?: string,
+  compiledAttribute?: boolean,
 ): void {
   let attr_OR_text: string, match: RegExpMatchArray | null;
   let twoWayEvent: string | undefined;
@@ -1364,7 +1603,11 @@ function setReactivitySingle(
       .replace(newLineRegex, "")
       .split(propChainRegex)
       .filter(Boolean);
-    const [resolvedValue, resolvedObj] = resolveObject(properties);
+    const [resolved, resolvedObj] = resolveObject(properties);
+    const resolvedValue =
+      compiledAttribute && (isObject(resolved) || isFunction(resolved))
+        ? null
+        : resolved;
     let lastProp = properties[properties.length - 1];
     const start = match.index!;
     let end = start;
@@ -1421,7 +1664,7 @@ function setReactivitySingle(
         }
 
         attr_OR_text = attr_OR_text.replace(hydroMatch, "");
-        node.toggleAttribute(Placeholder.twoWay);
+        node.removeAttribute(Placeholder.twoWay);
       } else if (isFunction(resolvedValue) || isEventObject(resolvedValue)) {
         attr_OR_text = attr_OR_text.replace(hydroMatch, "");
         bindEvent(node, key!, resolvedValue);
@@ -1478,6 +1721,7 @@ function setReactivitySingle(
       resolvedObj,
       key,
       properties[0],
+      compiledAttribute,
     );
     if (twoWayEvent) {
       changeAttrVal(
@@ -1599,11 +1843,17 @@ function setTraces(
   resolvedObj: hydroObject,
   key?: string,
   root?: PropertyKey,
+  compiledAttribute?: boolean,
 ): nodeChange {
   // Set WeakMaps, that will be used to track a change for a Node but also to check if a Node has any other changes.
-  const change: nodeChange =
+  const source =
     key !== undefined && root !== undefined && reactiveAliases?.has(resolvedObj)
-      ? [start, end, key, resolvedObj, hydroKey, root]
+      ? root
+      : undefined;
+  const change: nodeChange = compiledAttribute
+    ? [start, end, key, resolvedObj, hydroKey, source, true]
+    : source !== undefined
+      ? [start, end, key, resolvedObj, hydroKey, source]
       : [start, end, key, resolvedObj, hydroKey];
 
   const changesForNode = allNodeChanges.get(node);
@@ -1633,9 +1883,12 @@ function setTraces(
       );
     }
   } else {
+    const entry = { node, changes: change };
     reactivityMap.set(
       resolvedObj,
-      new Map([[hydroKey, { node, changes: change }]]),
+      resolvedObj === hydro
+        ? new Map([[hydroKey, entry]])
+        : new InlineTraceOwner(hydroKey, entry),
     );
   }
   return change;
@@ -2578,6 +2831,7 @@ function ternary(
         : falseVal;
 
   const ternaryValue = reactive(checkCondition(getValue(reactiveHydro)));
+  const outputKey = keysOf(ternaryValue)[0];
 
   const stopObserving = observe(reactiveHydro, (newVal: any) => {
     if (newVal === null) {
@@ -2588,7 +2842,7 @@ function ternary(
     const nextValue = checkCondition(newVal);
     // Setting the identical value is a no-op inside the Proxy anyway - skip the
     // setter round trip for every row whose derived value did not change.
-    if (nextValue === getValue(ternaryValue)) return;
+    if (nextValue === Reflect.get(hydro, outputKey)) return;
 
     ternaryValue(nextValue);
   });
@@ -2932,11 +3186,7 @@ const proxyHandler = {
         oldVal.unobserve();
         reactivityMap.delete(oldVal);
       }
-      const boundElements = bindMap.get(boundTo);
-      if (boundElements) {
-        bindMap.delete(boundTo);
-        boundElements.forEach(removeElement);
-      }
+      removeBoundElements(boundTo);
 
       // Remove item from array
       /* c8 ignore next 4 */
@@ -3000,9 +3250,9 @@ const proxyHandler = {
           ? (receiver.indexOf(val) as number)
           : -1;
       if (swapIndex !== -1) {
-        const [elem] = bindMap.get(val)!;
+        const elem = firstBoundElement(val);
         if (lastSwapElem !== elem) {
-          const [oldElem] = bindMap.get(oldVal)!;
+          const oldElem = firstBoundElement(oldVal);
           lastSwapElem = oldElem;
 
           // Move it in the array too without triggering the proxy set
@@ -3178,7 +3428,7 @@ function adoptBindings(
   if (elements) {
     bindMap.delete(previous);
     bindMap.set(next, elements);
-    for (const elem of elements) {
+    for (const elem of Array.isArray(elements) ? elements : [elements]) {
       const proxies = boundElemProxies.get(elem);
       boundElemProxies.set(
         elem,
@@ -3248,12 +3498,7 @@ function cleanProxy(proxy: any) {
   if (isObject(proxy) && isProxy(proxy)) {
     proxy.unobserve();
     reactivityMap.delete(proxy);
-    /* c8 ignore next 5 */
-    const boundElements = bindMap.get(proxy);
-    if (boundElements) {
-      bindMap.delete(proxy);
-      boundElements.forEach(removeElement);
-    }
+    removeBoundElements(proxy);
   }
 }
 
@@ -3392,7 +3637,10 @@ function applyNodeChanges(
     let length: number | undefined;
     node = (mapped ?? node) as Element | Text;
 
-    if (replaced && (!isServerSideCached || val !== node)) {
+    if (change[6] && (isObject(val) || isFunction(val))) {
+      setAttribute(node as Element, key!, null);
+      length = 0;
+    } else if (replaced && (!isServerSideCached || val !== node)) {
       replaceElement(val as Element, node);
       // Given the guard above, this is the original "server || val !== node".
       if (val !== node) {
@@ -3865,6 +4113,8 @@ export {
   discardRenderCandidate,
   html,
   createHTMLTag,
+  createCompiledTemplate,
+  bindCompiledValue,
   h,
   hydro,
   setGlobalSchedule,
