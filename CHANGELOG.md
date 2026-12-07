@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.0 2026-12-xx
+
+- feat: add optional `hydro-js/composition` with dynamically tracked effects, per-run cleanup, read-only computed values, and explicit batching; preserve legacy `watchEffect` behavior
+- feat: add optional `hydro-js/async` read resources with observable state, cancellation, stale-result protection, reload, and disposal
+- feat: add optional `hydro-js/hydrate` for strict candidate adoption, preserving matching server nodes and edited controls with explicit mismatch diagnostics
+- test: cover composition and resource lifetime, hydration ownership and browser control state, and collection with retained disposers; measure optional entries and the complete direct-module graph
+- feat: add the experimental `hydro-js/renderer` entry point for mounting reactive interfaces through custom host adapters, without requiring the DOM
+- feat: extract the shared reactivity runtime so signals can be used across the DOM and custom renderer entry points
+- examples: add Canvas and terminal custom-renderer examples, with TypeScript sources and renderer lifecycle tests
+- feat: ship `dist/library.standalone.min.js`, a self-contained core build that loads in one request without a bundler; `dist/library.min.js` still shares the runtime with the other entries
+- perf: optional composition no longer flushes when no work is queued, allocates no closure per reactive write, and instruments reads only after the first `effect()` or `computed()`
+- test: `bench:size` reports and limits native-ESM import round trips for each direct entry
+
 ## 2.2.0 2026-12-07
 
 - feat: add experimental `createCompiledTemplate()` and `bindCompiledValue()` APIs for generated client templates in `hydro-js-integrations`. Factories clone trusted static markup, support a caller-owned Trusted Types policy, and wire known DOM positions without a `view()` reactivity scan

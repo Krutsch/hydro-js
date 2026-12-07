@@ -1,5 +1,6 @@
 node_modules
 dist/.size-benchmark/
+examples/*.js
 dist/test.d.ts
 dist/test.js
 coverage

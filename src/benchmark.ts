@@ -313,6 +313,61 @@ export async function runScenarios(deps: BenchDeps): Promise<BenchReport> {
   });
   unset(watchedObject);
 
+  const { computed, effect } = await import("./composition.js");
+  const { createResource } = await import("./async.js");
+  const { hydrate } = await import("./hydrate.js");
+  const shared = reactive(0);
+  await scenario("composition/resources release captured values", false, (refs) => {
+    const keys = Object.keys(hydro).length;
+    const observers = hydro.getObservers().size;
+    for (let index = 0; index < N; index++) {
+      const payload = { index };
+      const derived = computed(() => getValue(shared) + payload.index);
+      const stop = effect(() => { getValue(derived); });
+      const resource = createResource(() => getValue(shared), () => payload);
+      refs.push(new WeakRef(payload));
+      stop();
+      derived.dispose();
+      resource.dispose();
+    }
+    if (Object.keys(hydro).length !== keys || hydro.getObservers().size !== observers)
+      throw new Error("Composition/resource disposal retained signal slots or observers");
+  });
+  unset(shared);
+
+  const label = reactive("server");
+  const activeHydration: (() => void)[] = [];
+  await scenario("hydration releases detached candidates", false, (refs) => {
+    for (let index = 0; index < N; index++) {
+      const host = document.createElement("div");
+      host.innerHTML = '<section><input value="server"><p>server</p></section>';
+      document.body.append(host);
+      const candidate = html`<section><input two-way=${label}><p>${label}</p></section>` as Element;
+      const dispose = hydrate(candidate, host);
+      refs.push(new WeakRef(candidate));
+      activeHydration.push(() => { dispose(); host.remove(); });
+    }
+  });
+  for (const dispose of activeHydration) dispose();
+  activeHydration.length = 0;
+  const retiredHydration: (() => void)[] = [];
+  await scenario("hydration releases nodes with retained disposers", false, (refs) => {
+    for (let index = 0; index < N; index++) {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>server</p>";
+      document.body.append(host);
+      const candidate = html`<p>${label}</p>` as Element;
+      const node = host.firstChild!;
+      const dispose = hydrate(candidate, host);
+      refs.push(new WeakRef(node));
+      retiredHydration.push(dispose);
+      dispose();
+      host.remove();
+    }
+  });
+  retiredHydration.length = 0;
+  unset(label);
+
   // 5. view() registers multiple root cleanup callbacks. They must all run on
   //    unmount, otherwise the reactive view data remains reachable from hydro.
   await scenario("view unmount releases reactive data", false, (refs) => {

@@ -32,7 +32,7 @@ const timeout = Number(process.env.PERF_TIMEOUT_MS ?? 120000);
 const firstPaintTimeout = Number(process.env.PERF_FIRST_PAINT_TIMEOUT_MS ?? 30000);
 const firstPaintRepeats = Number(process.env.PERF_FIRST_PAINT_REPEATS ?? 3);
 const firstPaintWarmups = Number(process.env.PERF_FIRST_PAINT_WARMUPS ?? 1);
-const minAbsoluteRegressionMs = Number(process.env.PERF_MIN_ABSOLUTE_REGRESSION_MS ?? 50);
+const minAbsoluteRegressionMs = Number(process.env.PERF_MIN_ABSOLUTE_REGRESSION_MS ?? 1.5);
 // `benchmark.perf.js` -> `library.js` touches `window`/`document` at module
 // top-level (Safari polyfills, a shared Range). The actual benchmark runs in
 // a REAL browser via CDP below - this fake window only exists so importing
@@ -230,10 +230,10 @@ try {
         // Real-browser DOM/GC noise is far higher than happy-dom's. The percentage
         // tolerance catches large regressions, while the absolute floor prevents
         // a small best-sample baseline from flagging ordinary scheduler variance.
-        const tolerance = maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 100;
+        const tolerance = maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 5;
         const firstPaintTolerance = maxFirstPaintRegressionPercent !== undefined
             ? Number(maxFirstPaintRegressionPercent)
-            : 25;
+            : 10;
         const diff = baseline
             ? diffPerf(report, baseline, tolerance, firstPaintTolerance, minAbsoluteRegressionMs)
             : undefined;

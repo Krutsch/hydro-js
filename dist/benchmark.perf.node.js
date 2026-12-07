@@ -70,7 +70,7 @@ let baseline;
 if (baselinePath) {
     baseline = JSON.parse(await readFile(resolve(rootDir, baselinePath), "utf8"));
 }
-const tolerance = maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 15;
+const tolerance = maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 5;
 const diff = baseline ? diffPerf(report, baseline, tolerance) : undefined;
 const failures = diff?.failures ?? [];
 if (asJson) {

@@ -6,6 +6,7 @@ import { build, transform } from "esbuild";
 
 type SizeTarget =
   | { name: string; type: "source"; path: string }
+  | { name: string; type: "modules"; entry: string }
   | { name: string; type: "bundle"; entry: string; source: string };
 
 type SizeResult = {
@@ -18,9 +19,17 @@ type SizeResult = {
 
 type SizeDelta = Partial<Record<keyof Omit<SizeResult, "name">, number>>;
 
+type DirectLoad = {
+  name: string;
+  requests: number;
+  roundTrips: number;
+  maxRoundTrips: number;
+};
+
 type SizeReport = {
   generatedAt: string;
   results: SizeResult[];
+  directLoads?: DirectLoad[];
 };
 
 type Options = {
@@ -37,6 +46,17 @@ const rootDir = dirname(distDir);
 const tempDir = join(distDir, ".size-benchmark");
 const brotliParams = {
   [constants.BROTLI_PARAM_QUALITY]: 9,
+};
+
+// Unbundled native-ESM loads cost one network round trip per import level.
+const directLoadLimits: Record<string, number> = {
+  "library.standalone.min.js": 1,
+  "library.min.js": 2,
+  "library.js": 2,
+  "renderer.js": 2,
+  "composition.js": 2,
+  "async.js": 3,
+  "hydrate.js": 3,
 };
 
 const entrySources: EntrySource[] = [
@@ -60,6 +80,38 @@ const entrySources: EntrySource[] = [
     name: "jsx-runtime",
     source: `export { jsx, jsxs, jsxDEV, Fragment } from "../jsx-runtime.js";\n`,
   },
+  {
+    name: "renderer",
+    source: `export * from "../renderer.js";\n`,
+  },
+  {
+    name: "composition",
+    source: `export * from "../composition.js";\n`,
+  },
+  {
+    name: "full-composition",
+    source: `export * from "../library.js"; export * from "../composition.js";\n`,
+  },
+  {
+    name: "async",
+    source: `export * from "../async.js";\n`,
+  },
+  {
+    name: "full-async",
+    source: `export * from "../library.js"; export * from "../composition.js"; export * from "../async.js";\n`,
+  },
+  {
+    name: "hydrate",
+    source: `export * from "../hydrate.js";\n`,
+  },
+  {
+    name: "full-hydrate",
+    source: `export * from "../library.js"; export * from "../hydrate.js";\n`,
+  },
+  {
+    name: "full-framework",
+    source: `export * from "../library.js"; export * from "../composition.js"; export * from "../async.js"; export * from "../hydrate.js";\n`,
+  },
 ];
 
 async function main() {
@@ -68,6 +120,7 @@ async function main() {
   const report: SizeReport = {
     generatedAt: new Date().toISOString(),
     results: [],
+    directLoads: await measureDirectLoads(),
   };
 
   for (const target of targets) {
@@ -113,6 +166,16 @@ async function createTargets(): Promise<SizeTarget[]> {
       type: "source",
       path: join(distDir, "library.js"),
     },
+    {
+      name: "library-modules",
+      type: "modules",
+      entry: join(distDir, "library.js"),
+    },
+    {
+      name: "standalone-file",
+      type: "source",
+      path: join(distDir, "library.standalone.min.js"),
+    },
   ];
 
   for (const entry of entrySources) {
@@ -125,6 +188,33 @@ async function createTargets(): Promise<SizeTarget[]> {
 }
 
 async function measureTarget(target: SizeTarget): Promise<SizeResult> {
+  if (target.type === "modules") {
+    const graph = await build({
+      entryPoints: [target.entry],
+      bundle: true,
+      write: false,
+      metafile: true,
+      format: "esm",
+      platform: "browser",
+      target: "esnext",
+      logLevel: "silent",
+    });
+    const modules = await Promise.all(
+      Object.keys(graph.metafile.inputs).map((path) =>
+        measureTarget({ name: path, type: "source", path: resolve(path) }),
+      ),
+    );
+    return modules.reduce(
+      (total, module) => ({
+        name: target.name,
+        rawBytes: total.rawBytes + module.rawBytes,
+        minifiedBytes: total.minifiedBytes + module.minifiedBytes,
+        gzipBytes: total.gzipBytes + module.gzipBytes,
+        brotliBytes: total.brotliBytes + module.brotliBytes,
+      }),
+      { name: target.name, rawBytes: 0, minifiedBytes: 0, gzipBytes: 0, brotliBytes: 0 },
+    );
+  }
   const rawCode =
     target.type === "source"
       ? await readFile(target.path, "utf8")
@@ -144,6 +234,47 @@ async function measureTarget(target: SizeTarget): Promise<SizeResult> {
       params: brotliParams,
     }).length,
   };
+}
+
+async function measureDirectLoads(): Promise<DirectLoad[]> {
+  const loads: DirectLoad[] = [];
+  for (const [name, maxRoundTrips] of Object.entries(directLoadLimits)) {
+    const graph = await build({
+      entryPoints: [join(distDir, name)],
+      bundle: true,
+      write: false,
+      metafile: true,
+      format: "esm",
+      platform: "browser",
+      logLevel: "silent",
+    });
+    const inputs = graph.metafile.inputs;
+    const entry = Object.keys(inputs).find(
+      (path) => resolve(path) === join(distDir, name),
+    );
+    if (!entry) throw new Error(`No module graph for ${name}`);
+    const depths = new Map<string, number>();
+    const roundTrips = (path: string): number => {
+      const known = depths.get(path);
+      if (known !== undefined) return known;
+      depths.set(path, 1);
+      let deepest = 0;
+      for (const dependency of inputs[path].imports) {
+        if (dependency.kind === "import-statement") {
+          deepest = Math.max(deepest, roundTrips(dependency.path));
+        }
+      }
+      depths.set(path, deepest + 1);
+      return deepest + 1;
+    };
+    loads.push({
+      name,
+      requests: Object.keys(inputs).length,
+      roundTrips: roundTrips(entry),
+      maxRoundTrips,
+    });
+  }
+  return loads;
 }
 
 async function bundleTarget(entry: string, minify: boolean) {
@@ -184,6 +315,13 @@ function findFailures(
   options: Options,
 ) {
   const failures: string[] = [];
+  for (const load of report.directLoads ?? []) {
+    if (load.roundTrips > load.maxRoundTrips) {
+      failures.push(
+        `${load.name} needs ${load.roundTrips} import round trips > ${load.maxRoundTrips}`,
+      );
+    }
+  }
   const full = report.results.find((result) => result.name === "full");
   if (
     options.maxFullBrotli !== undefined &&
@@ -262,6 +400,20 @@ function formatReport(
     );
   }
   lines.push("=".repeat(86));
+  if (report.directLoads?.length) {
+    lines.push(
+      `${"direct load".padEnd(26)} ${"requests".padStart(9)} ${"round trips".padStart(12)} ${"max".padStart(5)}`,
+    );
+    lines.push("-".repeat(86));
+    for (const load of report.directLoads) {
+      lines.push(
+        `${load.name.padEnd(26)} ${String(load.requests).padStart(9)} ${String(
+          load.roundTrips,
+        ).padStart(12)} ${String(load.maxRoundTrips).padStart(5)}`,
+      );
+    }
+    lines.push("=".repeat(86));
+  }
   if (failures.length) {
     for (const failure of failures) lines.push(`FAIL: ${failure}`);
     lines.push("RESULT: FAIL");
