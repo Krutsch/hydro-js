@@ -286,7 +286,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -315,7 +315,9 @@ type twoWayBinding = {
   eventName: string;
   handleEvent(): void;
 };
-let twoWayBindings: WeakMap<Element, twoWayBinding | twoWayBinding[]> | undefined;
+let twoWayBindings:
+  | WeakMap<Element, twoWayBinding | twoWayBinding[]>
+  | undefined;
 
 /* c8 ignore start */
 const reactivityRegex = new RegExp(
@@ -1774,7 +1776,11 @@ function changeAttrVal(
   change: nodeChange,
   isChecked: boolean = false,
 ) {
-  const binding: twoWayBinding = { node, eventName, handleEvent: changeHandler };
+  const binding: twoWayBinding = {
+    node,
+    eventName,
+    handleEvent: changeHandler,
+  };
   const bindings = (twoWayBindings ??= new WeakMap());
   bindings.set(node, addToOneOrMany(bindings.get(node), binding));
   node.addEventListener(eventName, binding);
@@ -2958,7 +2964,8 @@ function queueDOMUpdate(
   if (deferPublication) {
     deferPublication(keyToNodeMap, key, oldVal, (previous) => {
       if (keyToNodeMap.get(key) !== entry) return;
-      if (deferred) schedule(updateDOM, keyToNodeMap, key, entry, val, previous);
+      if (deferred)
+        schedule(updateDOM, keyToNodeMap, key, entry, val, previous);
       else updateDOM(keyToNodeMap, key, entry, val, previous);
     });
     return;
@@ -3575,7 +3582,8 @@ function adoptNode(from: Element | Text, to: Element | Text) {
   }
   const twoWay = twoWayBindings?.get(from);
   if (twoWay) {
-    if (!isFormField(to)) throw new TypeError("Cannot adopt a form binding onto this node");
+    if (!isFormField(to))
+      throw new TypeError("Cannot adopt a form binding onto this node");
     for (const binding of Array.isArray(twoWay) ? twoWay : [twoWay]) {
       from.removeEventListener(binding.eventName, binding);
       binding.node = to;
@@ -3633,7 +3641,8 @@ function releaseAdopted(
     }
   }
   if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, "Hydration cleanup failed");
+  if (errors.length)
+    throw new AggregateError(errors, "Hydration cleanup failed");
 }
 
 function activateAdopted(
@@ -3672,20 +3681,27 @@ const internals = {
     canWriteReactiveValue,
     bindings(node: Element | Text) {
       const changes = allNodeChanges.get(node);
-      return changes ? isNodeChangeList(changes) ? changes : [changes] : [];
+      return changes ? (isNodeChangeList(changes) ? changes : [changes]) : [];
     },
     canAdopt(node: Element | Text) {
-      return !initializedViews?.has(node as Element) &&
-        !elementMounts?.get(node as Element)?.started;
+      return (
+        !initializedViews?.has(node as Element) &&
+        !elementMounts?.get(node as Element)?.started
+      );
     },
     hasOwnership(node: Element | Text) {
-      return allNodeChanges.has(node) || onRenderMap.has(node) ||
-        onCleanupMap.has(node) || elementMounts?.has(node as Element) ||
+      return (
+        allNodeChanges.has(node) ||
+        onRenderMap.has(node) ||
+        onCleanupMap.has(node) ||
+        elementMounts?.has(node as Element) ||
         elemEventFunctions.has(node as Element) ||
         twoWayBindings?.has(node as Element) ||
         boundElemProxies.has(node as Element) ||
-        treeChangeHandlers.has(node) || attributeChangeHandlers.has(node as Element) ||
-        (node as jsxEventElement)[nativeEventNames] !== undefined;
+        treeChangeHandlers.has(node) ||
+        attributeChangeHandlers.has(node as Element) ||
+        (node as jsxEventElement)[nativeEventNames] !== undefined
+      );
     },
     adoptNode,
     activateAdopted,

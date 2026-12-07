@@ -512,6 +512,63 @@ export function registerTestSuite(
       }
     });
 
+    it("reports attribute, child, and registered element mismatches by path", () => {
+      const name = "hydro-hydration-registered";
+      if (!window.customElements.get(name)) {
+        window.customElements.define(name, class extends window.HTMLElement {});
+      }
+      const host = document.createElement("div");
+      document.body.append(host);
+      const merged = document.createElement("p");
+      merged.append("a", "0", document.createElement("b"));
+      const cases: [string, string | Element][] = [
+        ['<p class="a" title="server"></p>', '<p class="a"></p>'],
+        ['<p class="a"></p>', '<p title="client" class="a"></p>'],
+        ["<p><b></b></p>", "<p><b></b><i></i></p>"],
+        ["<p><b></b><i></i></p>", "<p><b></b></p>"],
+        ["<p>a0<i></i></p>", merged],
+        [`<${name}></${name}>`, `<${name}></${name}>`],
+        [`<p is="${name}"></p>`, `<p is="${name}"></p>`],
+      ];
+      const reasons: string[] = [];
+      try {
+        for (const [server, client] of cases) {
+          host.innerHTML = server;
+          const template = document.createElement("template");
+          if (typeof client === "string") template.innerHTML = client;
+          try {
+            hydrate(
+              typeof client === "string" ? template.content.firstElementChild! : client,
+              host,
+            )();
+            reasons.push("hydrated");
+          } catch (error) {
+            if (!(error instanceof HydrationMismatchError)) throw error;
+            reasons.push(error.message.replace("Hydration mismatch at ", ""));
+          }
+        }
+        const registered = "templates, shadow roots, and registered custom elements require an adapter";
+        host.innerHTML = "<p>server</p>";
+        const original = host.firstChild;
+        const template = document.createElement("template");
+        template.innerHTML = "<p>server</p><p>sibling</p>";
+        const dispose = hydrate(template.content.firstElementChild!, host);
+        const adopted = host.firstChild === original && host.childNodes.length === 1;
+        dispose();
+        return reasons.join("\n") === [
+          "<div>[0]@title: attribute differs",
+          "<div>[0]@title: attribute differs",
+          "<div>[0][1]: server child is missing",
+          "<div>[0]: unexpected server children",
+          "<div>[0][2]: element name or namespace differs",
+          `<div>[0]: ${registered}`,
+          `<div>[0]: ${registered}`,
+        ].join("\n") && adopted;
+      } finally {
+        host.remove();
+      }
+    });
+
     it("adopts compiled bindings, native handlers, and two-way ownership onto server nodes", () => {
       const host = document.createElement("div");
       host.innerHTML = '<section><button>0</button><input value="Original"></section>';

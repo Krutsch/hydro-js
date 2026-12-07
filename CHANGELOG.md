@@ -1,6 +1,11 @@
 # Changelog
 
-## 2.3.0 2026-12-xx
+## 2.3.1 2026-12-07
+
+- perf: `hydrate()` walks candidate and server children in place, compares attributes without building name sets, and only consults the custom element registry for hyphenated names and `is` values
+- test: cover hydration mismatch paths for attributes, child counts, merged text, registered custom elements, and template candidates with siblings
+
+## 2.3.0 2026-12-07
 
 - feat: add optional `hydro-js/composition` with dynamically tracked effects, per-run cleanup, read-only computed values, and explicit batching; preserve legacy `watchEffect` behavior
 - feat: add optional `hydro-js/async` read resources with observable state, cancellation, stale-result protection, reload, and disposal

@@ -88,6 +88,7 @@ export function hydrate(candidate, container) {
         throw new HydrationMismatchError(path, reason);
     };
     const document = container.ownerDocument;
+    const customElements = view.customElements;
     const focused = document.activeElement;
     const selection = focused &&
         (focused.localName === "input" || focused.localName === "textarea")
@@ -122,20 +123,27 @@ export function hydrate(candidate, container) {
             next.namespaceURI !== previous.namespaceURI) {
             fail(path, "element name or namespace differs");
         }
-        const customElements = document.defaultView?.customElements;
+        const is = next.getAttribute("is");
         if (next.localName === "template" || next.shadowRoot || previous.shadowRoot ||
-            customElements?.get(next.localName) ||
-            customElements?.get(next.getAttribute("is") ?? "")) {
+            // Only hyphenated names can be registered.
+            (next.localName.includes("-") && customElements?.get(next.localName)) ||
+            (is && customElements?.get(is))) {
             fail(path, "templates, shadow roots, and registered custom elements require an adapter");
         }
         pair(next, previous, path);
-        const names = new Set([
-            ...next.getAttributeNames(),
-            ...previous.getAttributeNames(),
-        ]);
-        for (const name of names) {
-            if (!liveAttribute(next, name) &&
-                next.getAttribute(name) !== previous.getAttribute(name)) {
+        const nextAttributes = next.attributes;
+        for (let index = 0; index < nextAttributes.length; index++) {
+            const name = nextAttributes[index].name;
+            if (next.getAttribute(name) !== previous.getAttribute(name) &&
+                !liveAttribute(next, name)) {
+                fail(`${path}@${name}`, "attribute differs");
+            }
+        }
+        const previousAttributes = previous.attributes;
+        for (let index = 0; index < previousAttributes.length; index++) {
+            const name = previousAttributes[index].name;
+            if (!next.hasAttribute(name) && previous.getAttribute(name) !== null &&
+                !liveAttribute(next, name)) {
                 fail(`${path}@${name}`, "attribute differs");
             }
         }
@@ -170,27 +178,30 @@ export function hydrate(candidate, container) {
         }
         if (next.localName === "textarea" && !next.hasChildNodes())
             return;
-        matchChildren(Array.from(next.childNodes), previous, path);
+        matchChildren(next.firstChild, previous, path);
     }
-    function matchChildren(children, parent, path) {
-        const previous = Array.from(parent.childNodes);
-        let before = 0;
-        for (let index = 0; index < children.length; index++) {
-            const child = children[index];
+    function matchChildren(child, parent, path, single = false) {
+        let previous = parent.firstChild;
+        for (let index = 0; child; index++) {
             const location = `${path}[${index}]`;
             if (child.nodeType !== 3) {
-                if (!previous[before])
-                    fail(location, "server child is missing");
-                match(child, previous[before++], location);
+                const server = previous ?? fail(location, "server child is missing");
+                previous = server.nextSibling;
+                match(child, server, location);
+                child = single ? null : child.nextSibling;
                 continue;
             }
             const nextTexts = [child];
-            while (children[index + 1]?.nodeType === 3) {
-                nextTexts.push(children[++index]);
+            child = single ? null : child.nextSibling;
+            while (child?.nodeType === 3) {
+                nextTexts.push(child);
+                child = child.nextSibling;
+                index++;
             }
             const oldTexts = [];
-            while (previous[before]?.nodeType === 3) {
-                oldTexts.push(previous[before++]);
+            while (previous?.nodeType === 3) {
+                oldTexts.push(previous);
+                previous = previous.nextSibling;
             }
             if (nextTexts.map((node) => node.data).join("") !==
                 oldTexts.map((node) => node.data).join("")) {
@@ -203,7 +214,7 @@ export function hydrate(candidate, container) {
             else {
                 if (oldTexts.length > 1)
                     fail(location, "ambiguous text boundaries");
-                const anchor = previous[before] ?? null;
+                const anchor = previous;
                 const targets = nextTexts.map((node, at) => at === 0 && oldTexts[0]
                     ? oldTexts[0]
                     : document.createTextNode(node.data));
@@ -218,19 +229,20 @@ export function hydrate(candidate, container) {
                 });
             }
         }
-        if (before !== previous.length)
+        if (previous)
             fail(path, "unexpected server children");
     }
-    const children = candidate.nodeType === 11
-        ? Array.from(candidate.childNodes)
-        : [candidate];
-    if (children.some((node) => node.nodeType !== 1 && node.nodeType !== 3)) {
-        fail(rootPath, "island roots must be elements or text");
-    }
-    matchChildren(children, container, rootPath);
     const fragment = candidate.nodeType === 11
         ? candidate
         : undefined;
+    const first = fragment ? fragment.firstChild : candidate;
+    for (let node = first; node; node = fragment ? node.nextSibling : null) {
+        if (node.nodeType !== 1 && node.nodeType !== 3) {
+            fail(rootPath, "island roots must be elements or text");
+        }
+    }
+    // An element candidate may still have siblings inside a template fragment.
+    matchChildren(first, container, rootPath, !fragment);
     let roots = Array.from(container.childNodes);
     adoptedCandidates.add(candidate);
     try {

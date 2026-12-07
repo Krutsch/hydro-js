@@ -135,7 +135,7 @@ const serverRenderUnmounts = new Set();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 /* c8 ignore start */
 if (!isServerSideCached) {
     const instanceKey = Symbol.for("hydro-js.instance");
@@ -1381,7 +1381,11 @@ function writeTwoWayValue(node, value, initial) {
     }
 }
 function changeAttrVal(eventName, node, change, isChecked = false) {
-    const binding = { node, eventName, handleEvent: changeHandler };
+    const binding = {
+        node,
+        eventName,
+        handleEvent: changeHandler,
+    };
     const bindings = (twoWayBindings ??= new WeakMap());
     bindings.set(node, addToOneOrMany(bindings.get(node), binding));
     node.addEventListener(eventName, binding);
@@ -3034,20 +3038,23 @@ const internals = {
         canWriteReactiveValue,
         bindings(node) {
             const changes = allNodeChanges.get(node);
-            return changes ? isNodeChangeList(changes) ? changes : [changes] : [];
+            return changes ? (isNodeChangeList(changes) ? changes : [changes]) : [];
         },
         canAdopt(node) {
-            return !initializedViews?.has(node) &&
-                !elementMounts?.get(node)?.started;
+            return (!initializedViews?.has(node) &&
+                !elementMounts?.get(node)?.started);
         },
         hasOwnership(node) {
-            return allNodeChanges.has(node) || onRenderMap.has(node) ||
-                onCleanupMap.has(node) || elementMounts?.has(node) ||
+            return (allNodeChanges.has(node) ||
+                onRenderMap.has(node) ||
+                onCleanupMap.has(node) ||
+                elementMounts?.has(node) ||
                 elemEventFunctions.has(node) ||
                 twoWayBindings?.has(node) ||
                 boundElemProxies.has(node) ||
-                treeChangeHandlers.has(node) || attributeChangeHandlers.has(node) ||
-                node[nativeEventNames] !== undefined;
+                treeChangeHandlers.has(node) ||
+                attributeChangeHandlers.has(node) ||
+                node[nativeEventNames] !== undefined);
         },
         adoptNode,
         activateAdopted,
