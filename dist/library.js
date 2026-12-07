@@ -1,3 +1,72 @@
+class InlineTraceOwner {
+    keyOrMap;
+    entry;
+    constructor(key, entry) {
+        this.keyOrMap = key;
+        this.entry = entry;
+    }
+    get size() {
+        const current = this.keyOrMap;
+        return typeof current === "object"
+            ? current.size
+            : current === undefined
+                ? 0
+                : 1;
+    }
+    get(key) {
+        const current = this.keyOrMap;
+        return typeof current === "object"
+            ? current.get(key)
+            : current === key
+                ? this.entry
+                : undefined;
+    }
+    has(key) {
+        return this.get(key) !== undefined;
+    }
+    set(key, entry) {
+        const current = this.keyOrMap;
+        if (typeof current === "object") {
+            current.set(key, entry);
+        }
+        else if (current === undefined || current === key) {
+            this.keyOrMap = key;
+            this.entry = entry;
+        }
+        else {
+            this.keyOrMap = new Map([
+                [current, this.entry],
+                [key, entry],
+            ]);
+            this.entry = undefined;
+        }
+    }
+    delete(key) {
+        const current = this.keyOrMap;
+        if (typeof current === "object")
+            return current.delete(key);
+        if (current !== key)
+            return false;
+        this.keyOrMap = undefined;
+        this.entry = undefined;
+        return true;
+    }
+    keys() {
+        const current = this.keyOrMap;
+        return typeof current === "object"
+            ? current.keys()
+            : current === undefined
+                ? []
+                : [current];
+    }
+    forEach(visit) {
+        const current = this.keyOrMap;
+        if (typeof current === "object")
+            current.forEach(visit);
+        else if (this.entry !== undefined)
+            visit(this.entry);
+    }
+}
 // Hoisted out of the hot paths: every `window.X` is a global object lookup.
 const NodeConstructor = window.Node;
 const SHOW_ELEMENT = 0x1; // NodeFilter.SHOW_ELEMENT; LinkeDOM has no NodeFilter
@@ -42,7 +111,7 @@ function runOneOrMany(value) {
         value();
     }
 }
-const reactivityMap = new WeakMap(); // Maps Proxy Objects to another Map(proxy-key, node).
+const reactivityMap = new WeakMap();
 const bindMap = new WeakMap(); // Bind an Element to data. If the data is being unset, the DOM Element disappears too.
 const boundElemProxies = new WeakMap(); // Reverse of bindMap: which Proxies an Element is bound to.
 const tmpSwap = new WeakMap(); // Take over keyToNodeMap if the new value is a hydro Proxy. Save old reactivityMap entry here, in case for a swap operation.
@@ -69,7 +138,7 @@ const serverRenderUnmounts = new Set();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.1.1";
+const VERSION = "2.2.0";
 /* c8 ignore start */
 if (!isServerSideCached) {
     const instanceKey = Symbol.for("hydro-js.instance");
@@ -363,12 +432,9 @@ function purgeTrackedEventListeners(node) {
 }
 function trackBoundElement(proxy, elem) {
     const boundElements = bindMap.get(proxy);
-    if (boundElements) {
-        boundElements.push(elem);
-    }
-    else {
-        bindMap.set(proxy, [elem]);
-    }
+    const updated = addToOneOrMany(boundElements, elem);
+    if (updated !== boundElements)
+        bindMap.set(proxy, updated);
     const current = boundElemProxies.get(elem);
     const next = addToOneOrMany(current, proxy, true);
     if (next !== current)
@@ -378,11 +444,30 @@ function untrackBoundElement(proxy, elem) {
     const elements = bindMap.get(proxy);
     if (!elements)
         return;
+    if (!Array.isArray(elements)) {
+        if (elements === elem)
+            bindMap.delete(proxy);
+        return;
+    }
     const index = elements.indexOf(elem);
     if (index !== -1)
         elements.splice(index, 1);
     if (elements.length === 0)
         bindMap.delete(proxy);
+}
+function firstBoundElement(proxy) {
+    const elements = bindMap.get(proxy);
+    return Array.isArray(elements) ? elements[0] : elements;
+}
+function removeBoundElements(proxy) {
+    const elements = bindMap.get(proxy);
+    if (!elements)
+        return;
+    bindMap.delete(proxy);
+    if (Array.isArray(elements))
+        elements.forEach(removeElement);
+    else
+        removeElement(elements);
 }
 function html(htmlArray, ...variables) {
     return (createCachedHTML(htmlArray, variables) ?? buildHTML(htmlArray, variables));
@@ -615,6 +700,121 @@ function markCachedHTMLWired(node) {
 function isViewPrewired(node) {
     return node[prewiredSymbol] === true;
 }
+const emptyCompiledSelectBindings = [];
+let compiledSelectBindings;
+function createCompiledTemplate(markup, setup, policy) {
+    let template;
+    return (values) => {
+        if (!template) {
+            const fragment = parser(markup, policy);
+            const root = fragment.firstChild;
+            if (!root ||
+                root.nextSibling ||
+                root.nodeType !== NodeConstructor.ELEMENT_NODE) {
+                throw new TypeError("A compiled template must have one element root");
+            }
+            template = root;
+        }
+        const root = template.cloneNode(true);
+        try {
+            const previousSelectBindings = compiledSelectBindings;
+            compiledSelectBindings = emptyCompiledSelectBindings;
+            let selectBindings;
+            try {
+                setup(root, values);
+                selectBindings = compiledSelectBindings;
+            }
+            finally {
+                compiledSelectBindings = previousSelectBindings;
+            }
+            if (selectBindings !== emptyCompiledSelectBindings) {
+                wireSelectBindings(selectBindings);
+            }
+            markCachedHTMLWired(root);
+            return root;
+        }
+        catch (error) {
+            purgeCompiledEventProperties(root);
+            purgeSubtree(root, true);
+            throw error;
+        }
+    };
+}
+function purgeCompiledEventProperties(root) {
+    for (const elem of [root, ...root.querySelectorAll("*")]) {
+        const node = elem;
+        const names = node[nativeEventNames];
+        if (names === undefined)
+            continue;
+        if (Array.isArray(names)) {
+            for (const name of names)
+                Reflect.set(elem, name, null);
+        }
+        else {
+            Reflect.set(elem, names, null);
+        }
+        delete node[nativeEventNames];
+    }
+}
+function bindCompiledValue(node, value, attribute) {
+    const isEvent = attribute !== undefined && /^on/i.test(attribute);
+    const isReactive = isReactiveValue(value);
+    if (isEvent && (isReactive || (value != null && !isFunction(value)))) {
+        throw new TypeError("Compiled event props require non-reactive functions or nullish values");
+    }
+    if (isReactive) {
+        if (attribute === "two-way" /* Placeholder.twoWay */ &&
+            compiledSelectBindings !== undefined &&
+            node instanceof window.HTMLSelectElement) {
+            if (compiledSelectBindings === emptyCompiledSelectBindings) {
+                compiledSelectBindings = [];
+            }
+            compiledSelectBindings.push([node, String(value)]);
+            return;
+        }
+        const compiledAttribute = attribute !== undefined &&
+            attribute !== "bind" &&
+            attribute !== "two-way" /* Placeholder.twoWay */;
+        if (wireReactiveValue(node, value, attribute, compiledAttribute))
+            return;
+        if (attribute === undefined) {
+            node.nodeValue = String(value);
+            setReactivitySingle(node);
+        }
+        else {
+            setReactivitySingle(node, attribute, String(value), compiledAttribute);
+        }
+        return;
+    }
+    if (attribute === undefined) {
+        if (value !== null &&
+            (typeof value === "object" || typeof value === "function")) {
+            throw new TypeError("Compiled text bindings require primitives or Hydro reactive values");
+        }
+        node.nodeValue = String(value);
+        return;
+    }
+    if (attribute === "bind") {
+        throw new TypeError("A compiled bind prop requires a Hydro reactive value");
+    }
+    const elem = node;
+    if (isElementProperty(elem, attribute, false) &&
+        !attributeOnlySet.has(attribute)) {
+        if (!Reflect.set(elem, attribute, value)) {
+            throw new TypeError(`Cannot set compiled property ${attribute}`);
+        }
+        if (isEvent && isFunction(value)) {
+            const element = elem;
+            element[nativeEventNames] = addToOneOrMany(element[nativeEventNames], attribute);
+        }
+    }
+    else if (isEvent) {
+        throw new TypeError(`Unknown compiled event property ${attribute}`);
+    }
+    else {
+        setAttribute(elem, attribute, value);
+    }
+}
 function buildHTMLParts(root) {
     const parts = [];
     walkHTMLParts(root, [], parts);
@@ -781,7 +981,7 @@ function applyCompiledParts(root, parts, variables) {
 function textOf(value) {
     return String(isObject(value) ? JSON.stringify(value) : (value ?? ""));
 }
-function wireReactiveValue(node, variable, key) {
+function wireReactiveValue(node, variable, key, compiledAttribute) {
     const keys = keysOf(variable);
     const [resolvedValue, resolvedObj] = resolveObject(keys);
     if (isNode(resolvedValue))
@@ -816,7 +1016,7 @@ function wireReactiveValue(node, variable, key) {
     const length = applied && !isBoolAttr(key, resolvedValue)
         ? String(resolvedValue).length
         : 0;
-    setTraces(0, length, elem, lastProp, resolvedObj, key, keys[0]);
+    setTraces(0, length, elem, lastProp, resolvedObj, key, keys[0], compiledAttribute);
     return true;
 }
 function fillDOM(elem, insertNodes) {
@@ -1058,7 +1258,7 @@ function setReactivity(DOM, eventFunctions) {
     }
     wireSelectBindings(selectBindings);
 }
-function setReactivitySingle(node, key, val) {
+function setReactivitySingle(node, key, val, compiledAttribute) {
     let attr_OR_text, match;
     let twoWayEvent;
     let twoWayChecked = false;
@@ -1086,7 +1286,10 @@ function setReactivitySingle(node, key, val) {
             .replace(newLineRegex, "")
             .split(propChainRegex)
             .filter(Boolean);
-        const [resolvedValue, resolvedObj] = resolveObject(properties);
+        const [resolved, resolvedObj] = resolveObject(properties);
+        const resolvedValue = compiledAttribute && (isObject(resolved) || isFunction(resolved))
+            ? null
+            : resolved;
         let lastProp = properties[properties.length - 1];
         const start = match.index;
         let end = start;
@@ -1132,7 +1335,7 @@ function setReactivitySingle(node, key, val) {
                     twoWayChecked = isChecked;
                 }
                 attr_OR_text = attr_OR_text.replace(hydroMatch, "");
-                node.toggleAttribute("two-way" /* Placeholder.twoWay */);
+                node.removeAttribute("two-way" /* Placeholder.twoWay */);
             }
             else if (isFunction(resolvedValue) || isEventObject(resolvedValue)) {
                 attr_OR_text = attr_OR_text.replace(hydroMatch, "");
@@ -1174,7 +1377,7 @@ function setReactivitySingle(node, key, val) {
                 }
             }
         }
-        const change = setTraces(start, end, node, lastProp, resolvedObj, key, properties[0]);
+        const change = setTraces(start, end, node, lastProp, resolvedObj, key, properties[0], compiledAttribute);
         if (twoWayEvent) {
             changeAttrVal(twoWayEvent, node, change, twoWayChecked);
             twoWayEvent = undefined;
@@ -1259,11 +1462,16 @@ function addNodeChange(changes, change) {
         ? (changes.push(change), changes)
         : [changes, change];
 }
-function setTraces(start, end, node, hydroKey, resolvedObj, key, root) {
+function setTraces(start, end, node, hydroKey, resolvedObj, key, root, compiledAttribute) {
     // Set WeakMaps, that will be used to track a change for a Node but also to check if a Node has any other changes.
-    const change = key !== undefined && root !== undefined && reactiveAliases?.has(resolvedObj)
-        ? [start, end, key, resolvedObj, hydroKey, root]
-        : [start, end, key, resolvedObj, hydroKey];
+    const source = key !== undefined && root !== undefined && reactiveAliases?.has(resolvedObj)
+        ? root
+        : undefined;
+    const change = compiledAttribute
+        ? [start, end, key, resolvedObj, hydroKey, source, true]
+        : source !== undefined
+            ? [start, end, key, resolvedObj, hydroKey, source]
+            : [start, end, key, resolvedObj, hydroKey];
     const changesForNode = allNodeChanges.get(node);
     allNodeChanges.set(node, changesForNode ? addNodeChange(changesForNode, change) : change);
     const keyToNodeMap = reactivityMap.get(resolvedObj);
@@ -1287,7 +1495,10 @@ function setTraces(start, end, node, hydroKey, resolvedObj, key, root) {
         }
     }
     else {
-        reactivityMap.set(resolvedObj, new Map([[hydroKey, { node, changes: change }]]));
+        const entry = { node, changes: change };
+        reactivityMap.set(resolvedObj, resolvedObj === hydro
+            ? new Map([[hydroKey, entry]])
+            : new InlineTraceOwner(hydroKey, entry));
     }
     return change;
 }
@@ -2146,6 +2357,7 @@ function ternary(condition, trueVal, falseVal, reactiveHydro = condition) {
             ? falseVal()
             : falseVal;
     const ternaryValue = reactive(checkCondition(getValue(reactiveHydro)));
+    const outputKey = keysOf(ternaryValue)[0];
     const stopObserving = observe(reactiveHydro, (newVal) => {
         if (newVal === null) {
             unset(ternaryValue);
@@ -2154,7 +2366,7 @@ function ternary(condition, trueVal, falseVal, reactiveHydro = condition) {
         const nextValue = checkCondition(newVal);
         // Setting the identical value is a no-op inside the Proxy anyway - skip the
         // setter round trip for every row whose derived value did not change.
-        if (nextValue === getValue(ternaryValue))
+        if (nextValue === Reflect.get(hydro, outputKey))
             return;
         ternaryValue(nextValue);
     });
@@ -2453,11 +2665,7 @@ const proxyHandler = {
                 oldVal.unobserve();
                 reactivityMap.delete(oldVal);
             }
-            const boundElements = bindMap.get(boundTo);
-            if (boundElements) {
-                bindMap.delete(boundTo);
-                boundElements.forEach(removeElement);
-            }
+            removeBoundElements(boundTo);
             // Remove item from array
             /* c8 ignore next 4 */
             if (Array.isArray(receiver)) {
@@ -2518,9 +2726,9 @@ const proxyHandler = {
                 ? receiver.indexOf(val)
                 : -1;
             if (swapIndex !== -1) {
-                const [elem] = bindMap.get(val);
+                const elem = firstBoundElement(val);
                 if (lastSwapElem !== elem) {
-                    const [oldElem] = bindMap.get(oldVal);
+                    const oldElem = firstBoundElement(oldVal);
                     lastSwapElem = oldElem;
                     // Move it in the array too without triggering the proxy set
                     receiver.splice(Number(key), 1, val);
@@ -2666,7 +2874,7 @@ function adoptBindings(previous, next, changed, raw) {
     if (elements) {
         bindMap.delete(previous);
         bindMap.set(next, elements);
-        for (const elem of elements) {
+        for (const elem of Array.isArray(elements) ? elements : [elements]) {
             const proxies = boundElemProxies.get(elem);
             boundElemProxies.set(elem, Array.isArray(proxies)
                 ? proxies.map((proxy) => (proxy === previous ? next : proxy))
@@ -2730,12 +2938,7 @@ function cleanProxy(proxy) {
     if (isObject(proxy) && isProxy(proxy)) {
         proxy.unobserve();
         reactivityMap.delete(proxy);
-        /* c8 ignore next 5 */
-        const boundElements = bindMap.get(proxy);
-        if (boundElements) {
-            bindMap.delete(proxy);
-            boundElements.forEach(removeElement);
-        }
+        removeBoundElements(proxy);
     }
 }
 function checkReactivityMap(obj, key, val, oldVal) {
@@ -2839,7 +3042,11 @@ function applyNodeChanges(node, changes, val, oldVal, replaced) {
         const [start, end, key] = change;
         let length;
         node = (mapped ?? node);
-        if (replaced && (!isServerSideCached || val !== node)) {
+        if (change[6] && (isObject(val) || isFunction(val))) {
+            setAttribute(node, key, null);
+            length = 0;
+        }
+        else if (replaced && (!isServerSideCached || val !== node)) {
             replaceElement(val, node);
             // Given the guard above, this is the original "server || val !== node".
             if (val !== node) {
@@ -3225,4 +3432,4 @@ const internals = {
         return (boolAttrListCache ??= Array.from(boolAttrSet));
     },
 };
-export { render, discardRenderCandidate, html, createHTMLTag, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };
+export { render, discardRenderCandidate, html, createHTMLTag, createCompiledTemplate, bindCompiledValue, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };

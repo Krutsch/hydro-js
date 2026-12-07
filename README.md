@@ -95,6 +95,30 @@ Almost all intern maps are using `WeakMap` with DOM Elements or Proxy objects as
 
 ## Documentation
 
+### Experimental compiled client templates
+
+`createCompiledTemplate(markup, setup, policy?)` lazily parses one trusted,
+static element tree and returns a factory that clones it for each render.
+Synchronous `setup(root, values)` receives the fresh tree, never an existing row.
+Generated code uses `bindCompiledValue(node, value, attribute?)` at known DOM
+paths. The factory initializes two-way selects after their options are wired and
+marks successfully initialized trees as wired so `view()` does not scan them
+again. Failed setup clears installed native handlers and disposes partial bindings.
+
+The optional [Trusted Types policy](#trusted-types) approves the full static
+markup on the first parse. Hydro never installs a default policy. When Trusted
+Types are enforced, generated calls must pass the caller's policy explicitly;
+keep using `h()` where the generator cannot supply one.
+
+These experimental APIs are intended for the `compileClient()` backend in
+`hydro-js-integrations` and require Hydro 2.2.0 or newer. Dynamic primitive text
+is assigned as text, not parsed as HTML. Non-scalar reactive values remove a
+named attribute instead of expanding into other attributes. Native event
+properties only accept non-reactive functions or nullish values and retain `h()`
+semantics, including `return false`. Static markup is trusted compiler output,
+not a sanitizer or a hydration API. Keep using `h()` or `html()` for dynamic tree
+structure and unsupported compiler features.
+
 ### html
 
 args: `string`<br>

@@ -16,6 +16,7 @@ await runNodeTestSuite("LinkeDOM", registerTestSuite, {
     "binds a two-way single select": noSelect,
     "binds every selection in a native multiple select": noSelect,
     "initializes a multiple select after wiring interpolated options": noSelect,
+    "initializes a compiled select after its options are wired": noSelect,
     "dispatches tracked capture listeners before target listeners": "no capture phase for native events",
     "replacing elements will not stop their state": "no HTMLMediaElement.currentTime",
 });

@@ -43,7 +43,8 @@ type nodeChange = [
     string | undefined,
     hydroObject,
     string,
-    PropertyKey?
+    PropertyKey?,
+    compiledAttribute?: true
 ];
 type nodeChanges = nodeChange | nodeChange[];
 interface EventObject {
@@ -70,6 +71,8 @@ type htmlTagOptions = {
     reactivity?: boolean;
 };
 declare function createHTMLTag(policyOrOptions: htmlPolicy | htmlTagOptions): typeof html;
+declare function createCompiledTemplate<T>(markup: string, setup: (root: Element, values: T) => void, policy?: htmlPolicy): (values: T) => Element;
+declare function bindCompiledValue(node: Element | Text, value: unknown, attribute?: string): void;
 type FragmentCase = {
     children: ReturnType<typeof h>[];
 };
@@ -125,4 +128,4 @@ declare const internals: {
     hydroToReactive: WeakMap<hydroObject, any>;
     readonly boolAttrList: string[];
 };
-export { render, discardRenderCandidate, html, createHTMLTag, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };
+export { render, discardRenderCandidate, html, createHTMLTag, createCompiledTemplate, bindCompiledValue, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };
