@@ -22,10 +22,10 @@ Alternatively you can use a CDN:
 ```html
 <link
   rel="modulepreload"
-  href="https://unpkg.com/hydro-js@2.3.2/dist/reactivity.js"
+  href="https://unpkg.com/hydro-js@2.3.3/dist/reactivity.js"
 />
 <script type="module">
-  import { render, html } from "https://unpkg.com/hydro-js@2.3.2";
+  import { render, html } from "https://unpkg.com/hydro-js@2.3.3";
 </script>
 ```
 
@@ -49,20 +49,13 @@ standalone build loads in a single request:
   import {
     render,
     html,
-  } from "https://unpkg.com/hydro-js@2.3.2/dist/library.standalone.min.js";
+  } from "https://unpkg.com/hydro-js@2.3.3/dist/library.standalone.min.js";
 </script>
 ```
 
 It bundles its own reactive runtime, so its signals are not shared with
 `hydro-js/reactivity`, `hydro-js/renderer`, `composition`, `async`, `hydrate`, `debug`, or
 `jsx-runtime`. Use `library.js` or `library.min.js` with those entries.
-
-## What's New in 2.3.2
-
-- [`hydro-js/reactivity`](#reactivity-entry) exports the DOM-free signal API
-  (`reactive`, `observe`, `watchEffect`, ...) without the template, render and
-  diffing runtime. A bundle that only needs signals drops from about 8.3 KB to
-  2.5 KB gzipped.
 
 ## What's New in 2.3.0
 
