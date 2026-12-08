@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.3 2026-12-08
+
+- perf: compare attribute names during hydration without asking the DOM to materialize an `Attr` node for each attribute
+
 ## 2.3.2 2026-12-08
 
 - feat: add `hydro-js/reactivity`, a DOM-free entry for the public signal API (`reactive`, `observe`, `unobserve`, `unset`, `getValue`, `ternary`, `watchEffect`, `setAsyncUpdate`, `setGlobalSchedule`, `hydro`). It shares one runtime with `hydro-js`; a bundle that only uses signals is 2.48 KB instead of 8.29 KB gzipped

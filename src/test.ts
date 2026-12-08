@@ -524,6 +524,8 @@ export function registerTestSuite(
       const cases: [string, string | Element][] = [
         ['<p class="a" title="server"></p>', '<p class="a"></p>'],
         ['<p class="a"></p>', '<p title="client" class="a"></p>'],
+        ['<form title="server"><input name="getAttributeNames"></form>',
+          '<form><input name="getAttributeNames"></form>'],
         ["<p><b></b></p>", "<p><b></b><i></i></p>"],
         ["<p><b></b><i></i></p>", "<p><b></b></p>"],
         ["<p>a0<i></i></p>", merged],
@@ -556,6 +558,7 @@ export function registerTestSuite(
         const adopted = host.firstChild === original && host.childNodes.length === 1;
         dispose();
         return reasons.join("\n") === [
+          "<div>[0]@title: attribute differs",
           "<div>[0]@title: attribute differs",
           "<div>[0]@title: attribute differs",
           "<div>[0][1]: server child is missing",

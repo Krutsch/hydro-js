@@ -111,6 +111,8 @@ export function hydrate(
   };
   const document = container.ownerDocument;
   const customElements = view.customElements;
+  // A form control named "getAttributeNames" can mask the method on its form.
+  const getAttributeNames = view.Element.prototype.getAttributeNames;
   const focused = document.activeElement;
   const selection = focused &&
       (focused.localName === "input" || focused.localName === "textarea")
@@ -159,9 +161,7 @@ export function hydrate(
       );
     }
     pair(next, previous, path);
-    const nextAttributes = next.attributes;
-    for (let index = 0; index < nextAttributes.length; index++) {
-      const name = nextAttributes[index].name;
+    for (const name of getAttributeNames.call(next)) {
       if (
         next.getAttribute(name) !== previous.getAttribute(name) &&
         !liveAttribute(next, name)
@@ -169,9 +169,7 @@ export function hydrate(
         fail(`${path}@${name}`, "attribute differs");
       }
     }
-    const previousAttributes = previous.attributes;
-    for (let index = 0; index < previousAttributes.length; index++) {
-      const name = previousAttributes[index].name;
+    for (const name of getAttributeNames.call(previous)) {
       if (
         !next.hasAttribute(name) && previous.getAttribute(name) !== null &&
         !liveAttribute(next, name)
