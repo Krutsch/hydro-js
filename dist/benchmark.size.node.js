@@ -14,6 +14,7 @@ const directLoadLimits = {
     "library.standalone.min.js": 1,
     "library.min.js": 2,
     "library.js": 2,
+    "reactivity.js": 1,
     "renderer.js": 2,
     "composition.js": 2,
     "async.js": 3,
@@ -31,6 +32,10 @@ const entrySources = [
     {
         name: "reactive-core",
         source: `export { reactive, unset, observe, unobserve, watchEffect, emit, ternary, getValue } from "../library.js";\n`,
+    },
+    {
+        name: "reactivity",
+        source: `export { reactive, unset, observe, unobserve, watchEffect, ternary, getValue } from "../reactivity.js";\n`,
     },
     {
         name: "view",

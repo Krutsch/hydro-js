@@ -22,10 +22,10 @@ Alternatively you can use a CDN:
 ```html
 <link
   rel="modulepreload"
-  href="https://unpkg.com/hydro-js@2.3.1/dist/reactivity.js"
+  href="https://unpkg.com/hydro-js@2.3.2/dist/reactivity.js"
 />
 <script type="module">
-  import { render, html } from "https://unpkg.com/hydro-js@2.3.1";
+  import { render, html } from "https://unpkg.com/hydro-js@2.3.2";
 </script>
 ```
 
@@ -49,13 +49,20 @@ standalone build loads in a single request:
   import {
     render,
     html,
-  } from "https://unpkg.com/hydro-js@2.3.1/dist/library.standalone.min.js";
+  } from "https://unpkg.com/hydro-js@2.3.2/dist/library.standalone.min.js";
 </script>
 ```
 
 It bundles its own reactive runtime, so its signals are not shared with
-`hydro-js/renderer`, `composition`, `async`, `hydrate`, `debug`, or
+`hydro-js/reactivity`, `hydro-js/renderer`, `composition`, `async`, `hydrate`, `debug`, or
 `jsx-runtime`. Use `library.js` or `library.min.js` with those entries.
+
+## What's New in 2.3.2
+
+- [`hydro-js/reactivity`](#reactivity-entry) exports the DOM-free signal API
+  (`reactive`, `observe`, `watchEffect`, ...) without the template, render and
+  diffing runtime. A bundle that only needs signals drops from about 8.3 KB to
+  2.5 KB gzipped.
 
 ## What's New in 2.3.0
 
@@ -664,6 +671,29 @@ const stop = onAttributeChange((name) => {
 label("Submit");
 stop(); // Stop listening
 ```
+
+### Reactivity entry
+
+Import from `hydro-js/reactivity` when a page only needs signals, for example to
+add behavior to server-rendered HTML:
+
+```js
+import { observe, reactive } from "hydro-js/reactivity";
+
+const button = document.querySelector("#counter");
+const count = reactive(0);
+observe(count, (value) => (button.textContent = `Count: ${value}`));
+button.addEventListener("click", () => count((value) => value + 1));
+```
+
+Its public API is `reactive`, `observe`, `unobserve`, `unset`, `getValue`,
+`ternary`, `watchEffect`, `setAsyncUpdate`, `setGlobalSchedule`, and `hydro`.
+Other exports of this module are internal to Hydro's entries and may change in
+any release. The public functions are the same functions as the ones exported by `hydro-js`, so signals created through
+either entry work with `html`, `render`, `view`, and the optional entries.
+The entry does not require a DOM. Bundlers cannot drop the DOM runtime from
+`import { reactive } from "hydro-js"` because importing the core entry also
+registers its DOM bindings.
 
 ### reactive
 

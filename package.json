@@ -1,6 +1,6 @@
 {
   "name": "hydro-js",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "description": "A lightweight reactive library",
   "type": "module",
   "main": "./dist/library.js",
@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/library.d.ts",
       "default": "./dist/library.js"
+    },
+    "./reactivity": {
+      "types": "./dist/reactivity.d.ts",
+      "default": "./dist/reactivity.js"
     },
     "./debug": {
       "types": "./dist/debug.d.ts",
@@ -43,7 +47,7 @@
   "scripts": {
     "build": "tsc && esbuild dist/library.js --minify --format=esm --outfile=dist/library.min.js && esbuild dist/library.js --bundle --minify --format=esm --outfile=dist/library.standalone.min.js",
     "dev": "concurrently \"serve dist\" \"tsc -w\"",
-    "test": "npm run test:dom && tsc -p examples && node --test dist/testRenderer.js examples/terminal-renderer.test.js && npm run test:browser",
+    "test": "npm run test:dom && tsc -p examples && node --test dist/testReactivity.js dist/testRenderer.js examples/terminal-renderer.test.js && npm run test:browser",
     "test:dom": "tsc && node dist/testHAPPYDOM.js && node dist/testJSDOM.js && node dist/testLinkeDOM.js",
     "test:browser": "tsc && tsc -p examples && wtr src/test.html examples/canvas-renderer.test.js --node-resolve --coverage --playwright --browsers chromium firefox webkit",
     "bench": "npm run bench:mem && npm run bench:perf:browser:node && npm run bench:size",

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.2 2026-12-08
+
+- feat: add `hydro-js/reactivity`, a DOM-free entry for the public signal API (`reactive`, `observe`, `unobserve`, `unset`, `getValue`, `ternary`, `watchEffect`, `setAsyncUpdate`, `setGlobalSchedule`, `hydro`). It shares one runtime with `hydro-js`; a bundle that only uses signals is 2.48 KB instead of 8.29 KB gzipped
+- test: run the reactivity entry without a DOM, check that shared exports are identical to the core entry, and include it in `bench:size`
+- build: refresh `dist/library.min.js` and `dist/library.standalone.min.js`, which were stale after the 2.3.1 performance changes
+
 ## 2.3.1 2026-12-07
 
 - perf: `hydrate()` walks candidate and server children in place, compares attributes without building name sets, and only consults the custom element registry for hyphenated names and `is` values

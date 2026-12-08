@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Window } from "happy-dom";
+import * as reactivity from "hydro-js/reactivity";
 import { getValue, reactive, unset } from "./renderer.js";
 import { runNodeTestSuite } from "./testNodeHarness.js";
 const earlySignal = reactive(0);
@@ -19,10 +20,26 @@ globalThis.window = window;
 // @ts-expect-error
 globalThis.document = window.document;
 await window.happyDOM.waitUntilComplete();
-const library = await import("./library.js");
+const library = await import("hydro-js");
 assert.equal(library.reactive, reactive);
 assert.equal(library.getValue, getValue);
 assert.equal(library.unset, unset);
+for (const name of [
+    "reactive",
+    "observe",
+    "unobserve",
+    "unset",
+    "getValue",
+    "ternary",
+    "watchEffect",
+    "setAsyncUpdate",
+    "setGlobalSchedule",
+    "hydro",
+]) {
+    assert.ok(Object.hasOwn(reactivity, name), `Missing hydro-js/reactivity.${name}`);
+    assert.ok(Object.hasOwn(library, name), `Missing hydro-js.${name}`);
+    assert.equal(library[name], reactivity[name], `hydro-js/reactivity.${name}`);
+}
 const label = library.html `<span>${earlySignal}</span>`;
 const stop = library.render(label, undefined, false);
 try {
