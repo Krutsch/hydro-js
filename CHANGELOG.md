@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.4 2026-12-09
+
+- perf: omit unused `render()` and DOM diffing from bundles; improve tree shaking for lifecycle hooks and dependency tracking
+- perf: reduce signal memory and nested-path allocations
+
 ## 2.3.3 2026-12-08
 
 - perf: compare attribute names during hydration without asking the DOM to materialize an `Attr` node for each attribute
