@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { getValue, observe, reactive, ternary } from "hydro-js/reactivity";
+
+test("signal paths read, write and format per path", () => {
+  const state: any = reactive({ user: { name: "a", age: 1 } });
+  assert.equal(state.user, state.user);
+  assert.notEqual(state.user.name, state.user.age);
+  assert.deepEqual(state.user.name.keys.slice(1), ["user", "name"]);
+  assert.match(`${state.user.name}`, /^\{\{hydror\d+\.user\.name\}\}$/);
+
+  state.user.name("b");
+  assert.equal(getValue(state.user.name), "b");
+  state.user.age.setter((age: number) => age + 1);
+  assert.equal(getValue(state.user.age), 2);
+  state.user.name.setter((name: string) => name + "!");
+  assert.equal(getValue(state.user.name), "b!");
+});
 
 test("public reactivity entry runs without a DOM", () => {
   assert.equal(typeof globalThis.document, "undefined");
@@ -16,4 +33,33 @@ test("public reactivity entry runs without a DOM", () => {
   assert.equal(getValue(label), "many");
   count(0);
   assert.equal(getValue(label), "none");
+});
+
+const distDir = fileURLToPath(new URL(".", import.meta.url));
+
+async function bundle(source: string) {
+  const result = await build({
+    stdin: { contents: source, resolveDir: distDir },
+    bundle: true,
+    write: false,
+    format: "esm",
+    minify: false,
+    treeShaking: true,
+    logLevel: "silent",
+  });
+  return result.outputFiles[0].text;
+}
+
+test("render and tree diffing stay out of bundles that do not use render", async () => {
+  const withoutRender = await bundle(
+    `import { reactive, view } from "./library.js"; console.log(reactive, view);`,
+  );
+  assert.doesNotMatch(withoutRender, /function render\(/);
+  assert.doesNotMatch(withoutRender, /function treeDiff\(/);
+
+  const withRender = await bundle(
+    `import { render } from "./library.js"; console.log(render);`,
+  );
+  assert.match(withRender, /function render\(/);
+  assert.match(withRender, /function treeDiff\(/);
 });

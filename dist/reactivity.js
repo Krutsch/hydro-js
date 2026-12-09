@@ -41,6 +41,8 @@ export let reactiveAliases;
 const ternaryDisposers = new WeakMap();
 const stoppedTernary = () => { };
 let rendererSubscribers;
+// Declared before its first use so bundlers can fold it away in apps that never track dependencies.
+let currentTracker;
 export function isObject(value) {
     return value != null && typeof value === "object";
 }
@@ -185,32 +187,41 @@ export function createReadonlyValue(initial, onDispose) {
 export function canWriteReactiveValue(owner, key) {
     return owner !== hydro || !readonlyKeys?.has(key);
 }
-function chainKeys(initial, keys, setterKeys = keys) {
+// One handler object per signal path instead of a handler plus a closure per trap.
+class ChainHandler {
+    keys;
+    setterKeys;
     // A row builder often reads the same path several times.
-    let cachedKey;
-    let cachedProxy;
-    let toPrimitive;
-    return new Proxy(initial, {
-        apply(target, _receiver, args) {
-            target(setterKeys, args[0]);
-        },
-        get(target, subKey) {
-            if (subKey === "reactive")
-                return true;
-            if (subKey === "keys")
-                return keys;
-            if (subKey === Symbol.toPrimitive) {
-                return (toPrimitive ??= () => nodeBindings.at(-1)?.formatMarker(keys) ?? `{{${keys.join(".")}}}`);
-            }
-            if (subKey === cachedKey)
-                return cachedProxy;
-            const childKeys = [...keys, subKey];
-            const chained = chainKeys(target, childKeys, subKey === "setter" ? keys : childKeys);
-            cachedKey = subKey;
-            cachedProxy = chained;
-            return chained;
-        },
-    });
+    cachedKey;
+    cachedProxy;
+    toPrimitive;
+    constructor(keys, setterKeys) {
+        this.keys = keys;
+        this.setterKeys = setterKeys;
+    }
+    apply(target, _receiver, args) {
+        target(this.setterKeys, args[0]);
+    }
+    get(target, subKey) {
+        const keys = this.keys;
+        if (subKey === "reactive")
+            return true;
+        if (subKey === "keys")
+            return keys;
+        if (subKey === Symbol.toPrimitive) {
+            return (this.toPrimitive ??= () => nodeBindings.at(-1)?.formatMarker(keys) ?? `{{${keys.join(".")}}}`);
+        }
+        if (subKey === this.cachedKey)
+            return this.cachedProxy;
+        const childKeys = [...keys, subKey];
+        const chained = chainKeys(target, childKeys, subKey === "setter" ? keys : childKeys);
+        this.cachedKey = subKey;
+        this.cachedProxy = chained;
+        return chained;
+    }
+}
+function chainKeys(initial, keys, setterKeys = keys) {
+    return new Proxy(initial, new ChainHandler(keys, setterKeys));
 }
 export function keysOf(value) {
     return value.keys;
@@ -314,7 +325,6 @@ export function readRendererSignal(key) {
 export function subscribeRendererSignal(key, notify) {
     return subscribe((rendererSubscribers ??= new Map()), key, notify);
 }
-let currentTracker;
 function trackDependency(receiver, key) {
     const tracker = currentTracker;
     if (!tracker)

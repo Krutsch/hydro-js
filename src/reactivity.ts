@@ -131,7 +131,8 @@ export let reactiveAliases:
 const ternaryDisposers = new WeakMap<reactiveObject<any>, () => void>();
 const stoppedTernary = () => {};
 let rendererSubscribers: Map<PropertyKey, Set<() => void>> | undefined;
-
+// Declared before its first use so bundlers can fold it away in apps that never track dependencies.
+let currentTracker: dependencyTracker | undefined;
 const enum ProxyProperty {
   isProxy = "isProxy",
   asyncUpdate = "asyncUpdate",
@@ -289,40 +290,52 @@ export function canWriteReactiveValue(owner: hydroObject, key: PropertyKey) {
   return owner !== hydro || !readonlyKeys?.has(key);
 }
 
+type ChainSetter = (keys: PropertyKey[], value: unknown) => void;
+
+// One handler object per signal path instead of a handler plus a closure per trap.
+class ChainHandler implements ProxyHandler<ChainSetter> {
+  // A row builder often reads the same path several times.
+  private cachedKey: PropertyKey | undefined;
+  private cachedProxy: any;
+  private toPrimitive: (() => string) | undefined;
+
+  constructor(
+    private readonly keys: PropertyKey[],
+    private readonly setterKeys: PropertyKey[],
+  ) {}
+
+  apply(target: ChainSetter, _receiver: unknown, args: unknown[]) {
+    target(this.setterKeys, args[0]);
+  }
+
+  get(target: ChainSetter, subKey: PropertyKey) {
+    const keys = this.keys;
+    if (subKey === "reactive") return true;
+    if (subKey === "keys") return keys;
+    if (subKey === Symbol.toPrimitive) {
+      return (this.toPrimitive ??= () =>
+        nodeBindings.at(-1)?.formatMarker(keys) ?? `{{${keys.join(".")}}}`);
+    }
+    if (subKey === this.cachedKey) return this.cachedProxy;
+
+    const childKeys = [...keys, subKey];
+    const chained = chainKeys(
+      target,
+      childKeys,
+      subKey === "setter" ? keys : childKeys,
+    );
+    this.cachedKey = subKey;
+    this.cachedProxy = chained;
+    return chained;
+  }
+}
+
 function chainKeys(
-  initial: (keys: PropertyKey[], value: unknown) => void,
+  initial: ChainSetter,
   keys: PropertyKey[],
   setterKeys = keys,
 ): any {
-  // A row builder often reads the same path several times.
-  let cachedKey: PropertyKey | undefined;
-  let cachedProxy: any;
-  let toPrimitive: (() => string) | undefined;
-
-  return new Proxy(initial, {
-    apply(target, _receiver, args) {
-      target(setterKeys, args[0]);
-    },
-    get(target, subKey) {
-      if (subKey === "reactive") return true;
-      if (subKey === "keys") return keys;
-      if (subKey === Symbol.toPrimitive) {
-        return (toPrimitive ??= () =>
-          nodeBindings.at(-1)?.formatMarker(keys) ?? `{{${keys.join(".")}}}`);
-      }
-      if (subKey === cachedKey) return cachedProxy;
-
-      const childKeys = [...keys, subKey];
-      const chained = chainKeys(
-        target,
-        childKeys,
-        subKey === "setter" ? keys : childKeys,
-      );
-      cachedKey = subKey;
-      cachedProxy = chained;
-      return chained;
-    },
-  });
+  return new Proxy(initial, new ChainHandler(keys, setterKeys));
 }
 
 export function keysOf(value: object): PropertyKey[] {
@@ -462,7 +475,6 @@ export function subscribeRendererSignal(key: PropertyKey, notify: () => void) {
 }
 
 type dependencyTracker = Map<hydroObject, Set<PropertyKey>>;
-let currentTracker: dependencyTracker | undefined;
 
 function trackDependency(receiver: hydroObject, key: PropertyKey) {
   const tracker = currentTracker;

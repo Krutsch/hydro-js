@@ -262,6 +262,8 @@ const attributeChangeHandlers = new WeakMap<
   Set<attributeChangeHandler>
 >();
 const fragmentToElements = new WeakMap<DocumentFragment, Array<ChildNode>>(); // Used to retreive Elements from DocumentFragment after it has been rendered â€“ for diffing
+// Assigned by render() the first time it records a fragment, so replaceElement does not statically pull render and the diffing code into bundles that never call it.
+let renderFragmentChild: typeof render | undefined;
 type htmlCacheEntry = {
   dom: DocumentFragment;
   parts: htmlPart[];
@@ -286,7 +288,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.3.3";
+const VERSION = "2.3.4";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -309,6 +311,10 @@ let insertBeforeDiffing = false; // Makes sense in Chrome only
 let shouldSetReactivity = true;
 let viewElements = false;
 let ignoreIsConnected = false;
+// Declared before their first use so bundlers can fold them away in apps that never call onRender, onCleanup or onMount.
+let calledOnRender = false;
+let calledOnCleanup = false;
+let elementMounts: WeakMap<Element, elementMount> | undefined;
 let initializedViews: WeakSet<Element> | undefined;
 type twoWayBinding = {
   node: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
@@ -2075,6 +2081,7 @@ function render(
   let elemChildren: Array<ChildNode> = [];
   if (isDocumentFragment(elem)) {
     elemChildren = Array.from(elem.childNodes);
+    renderFragmentChild ??= render;
     fragmentToElements.set(elem, elemChildren); // For diffing later
   }
 
@@ -2479,7 +2486,7 @@ function replaceElement(
         const fragWhere = fragmentChildren[index];
         if (fragWhere.parentNode) changedParents.add(fragWhere.parentNode);
         if (index < fragmentElements.length) {
-          render(fragmentElements[index], fragWhere as Element);
+          renderFragmentChild!(fragmentElements[index], fragWhere as Element);
         } else {
           fragWhere.remove();
         }
@@ -2489,7 +2496,7 @@ function replaceElement(
         const fragWhere = fragmentChildren[index];
         if (fragWhere.parentNode) changedParents.add(fragWhere.parentNode);
         if (index === 0) {
-          render(elem, fragWhere as Element);
+          renderFragmentChild!(elem, fragWhere as Element);
         } else {
           fragWhere.remove();
         }
@@ -2691,7 +2698,6 @@ function emit(
     new window.CustomEvent(eventName, { ...options, detail: data }),
   );
 }
-let calledOnRender = false;
 function addLifecycle(
   lifecycleMap: typeof onRenderMap | typeof onCleanupMap,
   elem: ReturnType<typeof html>,
@@ -2707,7 +2713,6 @@ function onRender(
   calledOnRender = true;
   addLifecycle(onRenderMap, elem, args.length ? fn.bind(fn, ...args) : fn);
 }
-let calledOnCleanup = false;
 function onCleanup(
   fn: Function,
   elem: ReturnType<typeof html>,
@@ -2723,7 +2728,6 @@ type elementMount = {
   started?: true;
   cleanup?: Function | Function[];
 };
-let elementMounts: WeakMap<Element, elementMount> | undefined;
 function onMount<ElementType extends Element>(
   setup: (element: ElementType) => void | (() => void),
   element: ElementType,
