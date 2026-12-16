@@ -426,3 +426,100 @@ test("retries removal without disposing an attached node", () => {
   assert.deepEqual(root.children, []);
   assert(disposed.has(element));
 });
+
+test("releases eagerly constructed children before their parents", () => {
+  const { root, ui, disposed } = fixture();
+  const stop = ui.mount(root, () =>
+    ui.h("outer", null, ui.h("inner", null, ui.h("leaf"))),
+  );
+  const outer = root.children[0];
+  assert(outer.type === "element");
+  const inner = outer.children[0];
+  assert(inner.type === "element");
+  const leaf = inner.children[0];
+  stop();
+  assert.deepEqual(root.children, []);
+  assert(disposed.has(outer) && disposed.has(inner) && disposed.has(leaf));
+});
+
+test("unmount is idempotent when a host disposer calls it again", () => {
+  const { root, host, ui, disposed } = fixture();
+  const stop = ui.mount(root, () => ui.h("parent", null, ui.h("child")));
+  const disposeNode = host.disposeNode!;
+  host.disposeNode = (node) => {
+    disposeNode(node);
+    stop();
+  };
+  stop();
+  assert.deepEqual(root.children, []);
+  assert.equal(disposed.size, 2);
+});
+
+test("honors unmount requested while retiring a block", ({ mock }) => {
+  const scheduled: (() => void)[] = [];
+  mock.method(globalThis, "queueMicrotask", (callback: () => void) =>
+    scheduled.push(callback),
+  );
+  const { root, host, ui, disposed } = fixture();
+  const mode = reactive("first");
+  const stop = ui.mount(root, () =>
+    ui.h("parent", null, ui.block(mode, (value) => ui.h(value ?? "empty"))),
+  );
+  const disposeNode = host.disposeNode!;
+  host.disposeNode = (node) => {
+    disposeNode(node);
+    if (node.type === "element" && node.tag === "first") stop();
+  };
+  try {
+    mode("second");
+    scheduled.shift()!();
+    assert.deepEqual(root.children, []);
+    assert.equal(disposed.size, 4);
+  } finally {
+    stop();
+    unset(mode);
+  }
+});
+
+test("rolls back eagerly constructed trees after insertion fails", () => {
+  const { root, host, ui, disposed } = fixture();
+  const insert = host.insert;
+  host.insert = (parent, node, before) => {
+    if (node.type === "element" && node.tag === "reject")
+      throw new Error("insert failed");
+    insert(parent, node, before);
+  };
+  assert.throws(
+    () =>
+      ui.mount(root, () => [
+        ui.h("outer", null, ui.h("inner")),
+        ui.h("reject"),
+      ]),
+    /insert failed/,
+  );
+  assert.deepEqual(root.children, []);
+  assert.equal(disposed.size, 3);
+});
+
+test("retries a failed child removal before disposing its parent", () => {
+  const { root, host, ui, disposed } = fixture();
+  const stop = ui.mount(root, () => ui.h("parent", null, ui.h("child")));
+  const parent = root.children[0];
+  assert(parent.type === "element");
+  const child = parent.children[0];
+  const remove = host.remove;
+  let reject = true;
+  host.remove = (owner, node) => {
+    if (node === child && reject) {
+      reject = false;
+      throw new Error("child removal failed");
+    }
+    remove(owner, node);
+  };
+  assert.throws(stop, /child removal failed/);
+  assert.deepEqual(root.children, [parent]);
+  assert(!disposed.has(parent) && !disposed.has(child));
+  stop();
+  assert.deepEqual(root.children, []);
+  assert(disposed.has(parent) && disposed.has(child));
+});

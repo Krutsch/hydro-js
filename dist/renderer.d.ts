@@ -1,6 +1,6 @@
 import { type ReadableSignal } from "./reactivity.js";
 export { reactive, unset } from "./reactivity.js";
-export type { ReactiveSignal, ReadableSignal, ReadonlySignal } from "./reactivity.js";
+export type { ReactiveSignal, ReadableSignal, ReadonlySignal, } from "./reactivity.js";
 export declare const getValue: <Value>(source: ReadableSignal<Value>) => Value | undefined;
 export interface RendererHost<Root extends object, Element extends object, Text extends object, Anchor extends object> {
     createElement(tag: string): Element;

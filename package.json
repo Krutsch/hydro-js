@@ -1,6 +1,6 @@
 {
   "name": "hydro-js",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "description": "A lightweight reactive library",
   "type": "module",
   "main": "./dist/library.js",
@@ -76,10 +76,10 @@
     "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "linkedom": "^0.18.15",
-    "playwright": "^1.65.2",
-    "playwright-core": "^1.65.2",
+    "playwright": "^1.66.0",
+    "playwright-core": "^1.66.0",
     "serve": "^14.2.8",
     "typescript": "^7.0.2"
   },

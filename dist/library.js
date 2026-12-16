@@ -137,7 +137,7 @@ const serverRenderUnmounts = new Set();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.3.4";
+const VERSION = "2.3.5";
 /* c8 ignore start */
 if (!isServerSideCached) {
     const instanceKey = Symbol.for("hydro-js.instance");
@@ -1047,10 +1047,12 @@ function wireViewHChild(elem, child) {
 function h(name, props, ...children) {
     if (isFunction(name))
         return name({ ...props, children });
-    const isFragment = typeof name !== "string" /* Placeholder.string */;
+    const isFragment = typeof name !== "string";
     const elem = isFragment
         ? document.createDocumentFragment()
-        : document.createElement(name, props?.["is"] !== undefined ? { is: props["is"] } : undefined);
+        : props?.["is"] === undefined
+            ? document.createElement(name)
+            : document.createElement(name, { is: props["is"] });
     let viewPrewired = viewElements;
     let needsScan = false;
     for (const i in props) {

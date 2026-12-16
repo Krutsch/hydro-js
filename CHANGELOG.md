@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.5 2026-12-16
+
+- perf: use the single-argument `createElement()` path in `h()` unless an `is` option is supplied
+- fix: release eagerly constructed renderer children before their parents, including during failed builds, and prevent duplicate disposal when host callbacks unmount
+
 ## 2.3.4 2026-12-09
 
 - perf: omit unused `render()` and DOM diffing from bundles; improve tree shaking for lifecycle hooks and dependency tracking
