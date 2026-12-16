@@ -233,6 +233,22 @@ export function createRenderer(host) {
         }
     }
     function release(scope, errors) {
+        const { queue } = scope;
+        // A host callback can request unmount during branch or mount cleanup.
+        if (queue.releasing) {
+            queue.releasing.add(scope);
+            return;
+        }
+        queue.releasing = new Set([scope]);
+        try {
+            for (const current of queue.releasing)
+                releaseScope(current, errors);
+        }
+        finally {
+            queue.releasing = undefined;
+        }
+    }
+    function releaseScope(scope, errors) {
         const retired = [scope];
         for (let index = 0; index < retired.length; index++) {
             const current = retired[index];
@@ -250,29 +266,48 @@ export function createRenderer(host) {
             for (const prop of current.props)
                 attempt(errors, prop);
             current.props.length = 0;
-            for (let nodeIndex = current.nodes.length - 1; nodeIndex >= 0; nodeIndex--) {
-                const entry = current.nodes[nodeIndex];
-                const { node, parent } = entry;
-                if (retired.some((candidate) => candidate.nodes.some((child) => child.parent === node))) {
+        }
+        const entries = new Map();
+        const childCounts = new Map();
+        for (let index = retired.length - 1; index >= 0; index--) {
+            const { nodes } = retired[index];
+            for (let nodeIndex = nodes.length - 1; nodeIndex >= 0; nodeIndex--) {
+                const entry = nodes[nodeIndex];
+                entries.set(entry.node, entry);
+                if (entry.parent !== null)
+                    childCounts.set(entry.parent, (childCounts.get(entry.parent) ?? 0) + 1);
+            }
+        }
+        const ready = [...entries.values()].filter((entry) => !childCounts.has(entry.node));
+        for (let index = 0; index < ready.length; index++) {
+            const entry = ready[index];
+            const { node, parent } = entry;
+            if (parent !== null) {
+                try {
+                    host.remove(parent, node);
+                }
+                catch (error) {
+                    errors.push(error);
                     continue;
                 }
-                if (parent !== null) {
-                    try {
-                        host.remove(parent, node);
-                    }
-                    catch (error) {
-                        errors.push(error);
-                        continue;
-                    }
-                    entry.parent = null;
-                }
-                ownership.delete(node);
-                if (host.disposeNode)
-                    attempt(errors, () => host.disposeNode(node));
-                current.nodes.splice(nodeIndex, 1);
+                entry.parent = null;
             }
-            if (current.nodes.length === 0 &&
-                (current.branches?.size ?? 0) === 0) {
+            ownership.delete(node);
+            if (host.disposeNode)
+                attempt(errors, () => host.disposeNode(node));
+            if (parent !== null) {
+                const remaining = childCounts.get(parent) - 1;
+                childCounts.set(parent, remaining);
+                const parentEntry = entries.get(parent);
+                if (remaining === 0 && parentEntry)
+                    ready.push(parentEntry);
+            }
+        }
+        for (let index = retired.length - 1; index >= 0; index--) {
+            const current = retired[index];
+            // Keep failed removals and their still-attached ancestors for a retry.
+            current.nodes = current.nodes.filter((entry) => ownership.get(entry.node) === entry);
+            if (current.nodes.length === 0 && (current.branches?.size ?? 0) === 0) {
                 current.parent?.branches?.delete(current);
             }
         }

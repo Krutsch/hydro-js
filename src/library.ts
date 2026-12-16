@@ -288,7 +288,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.3.4";
+const VERSION = "2.3.5";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -1367,13 +1367,12 @@ function h(
 ): ReturnType<typeof html> {
   if (isFunction(name)) return name({ ...props, children });
 
-  const isFragment = typeof name !== Placeholder.string;
+  const isFragment = typeof name !== "string";
   const elem = isFragment
     ? document.createDocumentFragment()
-    : document.createElement(
-        name as string,
-        props?.["is"] !== undefined ? { is: props["is"] } : undefined,
-      );
+    : props?.["is"] === undefined
+      ? document.createElement(name)
+      : document.createElement(name, { is: props["is"] });
   let viewPrewired = viewElements;
   let needsScan = false;
   for (const i in props) {
@@ -1403,7 +1402,7 @@ function h(
   }
 
   if (isFragment) {
-    children = (name as FragmentCase).children;
+    children = name.children;
   }
   // Manual scan: `children.some((i) => Array.isArray(i))` allocates a closure
   // per element, which is per row * per tag in a list render.
