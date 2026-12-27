@@ -41,6 +41,8 @@ export const hydroToReactive = new WeakMap();
 export let reactiveAliases;
 const stoppedTernary = () => { };
 let rendererSubscribers;
+// A new write cancels the continuation and recovers any displaced bindings.
+let pendingWrites;
 // Declared before its first use so bundlers can fold it away in apps that never track dependencies.
 let currentTracker;
 export function isObject(value) {
@@ -97,23 +99,23 @@ function storeSignal(initial) {
 }
 function signalAt(key, initial) {
     const chainKeysProxy = chainKeys([key]);
-    if (isObject(initial)) {
-        const owner = hydro[key];
-        const previous = hydroToReactive.get(owner);
-        if (previous) {
-            const byOwner = (reactiveAliases ??= new WeakMap());
-            let aliases = byOwner.get(owner);
-            if (!aliases) {
-                aliases = new Map([[keysOf(previous)[0], previous]]);
-                byOwner.set(owner, aliases);
-            }
-            aliases.set(key, chainKeysProxy);
-        }
-        else {
-            hydroToReactive.set(owner, chainKeysProxy);
-        }
-    }
+    if (isObject(initial))
+        linkSource(hydro[key], key, chainKeysProxy);
     return chainKeysProxy;
+}
+function linkSource(owner, key, source, primary) {
+    const previous = hydroToReactive.get(owner);
+    if (previous) {
+        const byOwner = (reactiveAliases ??= new WeakMap());
+        let aliases = byOwner.get(owner);
+        if (!aliases) {
+            aliases = new Map([[keysOf(previous)[0], previous]]);
+            byOwner.set(owner, aliases);
+        }
+        aliases.set(key, source);
+    }
+    if (!previous || primary)
+        hydroToReactive.set(owner, source);
 }
 function writeSignal(keys, val) {
     if (readonlyKeys?.has(keys[0])) {
@@ -269,6 +271,8 @@ export function unset(signal) {
         handler.stopTernary = stoppedTernary;
     }
     const [lastProp, parent] = reactiveParent(signal);
+    if (rendererSubscribers && parent === hydro)
+        notifyRendererSubscribers(hydroTarget, lastProp, true);
     Reflect.set(parent, lastProp, null);
 }
 export function setAsyncUpdate(signal, asyncUpdate) {
@@ -504,19 +508,40 @@ function takeReactiveSource(owner, key) {
     }
     return source;
 }
-function notifyRendererSubscribers(target, key) {
+function notifyRendererSubscribers(target, key, released) {
     if (target !== hydroTarget)
         return;
     const handlers = rendererSubscribers?.get(key);
     if (handlers) {
         for (const notify of handlers)
-            notify();
+            notify(released);
     }
 }
+function followPromise(receiver, key, promise) {
+    const current = () => receiver && receiver[key] === promise;
+    Promise.resolve(promise)
+        .then((value) => {
+        if (current())
+            receiver[key] = value;
+    }, (error) => {
+        if (!current())
+            return;
+        console.error(error);
+        receiver[key] = null;
+    })
+        .catch((error) => console.error(error));
+    // An externally held Promise keeps its callbacks even after cancellation.
+    return () => {
+        receiver = undefined;
+    };
+}
 function releaseProxy(proxy, target, key) {
-    const primary = target === hydroTarget ? hydroToReactive.get(proxy) : undefined;
+    const primary = hydroToReactive.get(proxy);
     // Another signal still holds the object, so keep its observers and views.
-    const held = primary && (reactiveAliases?.has(proxy) || keysOf(primary)[0] !== key);
+    const held = primary &&
+        (target !== hydroTarget ||
+            reactiveAliases?.has(proxy) ||
+            keysOf(primary)[0] !== key);
     if (!held)
         unobserveMethod.call(proxy);
     for (const bindings of nodeBindings) {
@@ -532,9 +557,11 @@ const proxyHandler = {
         }
         if (currentTracker)
             trackDependency(receiver, key);
-        const oldVal = proxyValue(target, Reflect.get(target, key, receiver));
+        let oldVal = proxyValue(target, Reflect.get(target, key, receiver));
         if (oldVal === val && (val !== null || target !== hydroTarget))
             return true;
+        if (pendingWrites && isObject(oldVal))
+            oldVal = pendingWrites.get(target)?.get(key)?.(oldVal) ?? oldVal;
         if (val === null) {
             for (const bindings of nodeBindings)
                 bindings.clearTrace(receiver, key);
@@ -570,23 +597,32 @@ const proxyHandler = {
             : receiver;
         if (isPromise(val)) {
             const didSet = Reflect.set(target, key, val, writeTo);
-            const isCurrent = () => didSet && Reflect.get(target, key, receiver) === val;
-            if (target === hydroTarget && isObject(oldVal) && isCurrent()) {
-                takeReactiveSource(oldVal, key);
+            if (didSet && Reflect.get(target, key, receiver) === val) {
+                const stop = followPromise(receiver, key, val);
+                const object = isObject(oldVal) && isProxy(oldVal) ? oldVal : undefined;
+                const primary = object && hydroToReactive.get(object);
+                const source = target === hydroTarget && isObject(oldVal)
+                    ? takeReactiveSource(oldVal, key)
+                    : undefined;
+                const registry = (pendingWrites ??= new WeakMap());
+                let writes = registry.get(target);
+                if (!writes)
+                    registry.set(target, (writes = new Map()));
+                writes.set(key, (stored) => {
+                    writes.delete(key);
+                    stop();
+                    // Array methods can move the Promise to another index.
+                    if (stored !== val)
+                        return;
+                    if (object && source)
+                        linkSource(object, key, source, source === primary);
+                    return object;
+                });
             }
+            else
+                Promise.resolve(val).catch(() => { });
             if (didSet && rendererSubscribers)
                 notifyRendererSubscribers(target, key);
-            Promise.resolve(val)
-                .then((value) => {
-                if (isCurrent())
-                    receiver[key] = value;
-            }, (error) => {
-                if (!isCurrent())
-                    return;
-                console.error(error);
-                receiver[key] = null;
-            })
-                .catch((error) => console.error(error));
             return didSet;
         }
         let didSet;
@@ -646,7 +682,10 @@ const proxyHandler = {
             if (changedObservers?.length)
                 notifyChanged(changedObservers, handlers);
         }
-        if (!reuseElements && isObject(oldVal) && isProxy(oldVal))
+        if (!reuseElements &&
+            newVal !== oldVal &&
+            isObject(oldVal) &&
+            isProxy(oldVal))
             releaseProxy(oldVal, target, key);
         return didSet;
     },

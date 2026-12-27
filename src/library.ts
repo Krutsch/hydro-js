@@ -91,6 +91,7 @@ const tracePosition = Symbol();
 const traceCount = Symbol();
 const nextGroup = Symbol();
 const traceParent = Symbol();
+const traceList = Symbol();
 const emptyTraces = Object.create(null);
 type TraceGroup = Record<string, nodeChangeEntry | undefined> & {
   [tracePosition]: PropertyKey | undefined;
@@ -98,6 +99,8 @@ type TraceGroup = Record<string, nodeChangeEntry | undefined> & {
   [nextGroup]?: TraceGroup;
   // Set only if the object already had a group at this position when it came.
   [traceParent]?: hydroObject;
+  // Path of the array that a numeric position belongs to.
+  [traceList]?: PropertyKey | PropertyKey[];
 };
 
 interface EventObject {
@@ -185,17 +188,22 @@ function addToOneOrMany<T>(current: T | T[] | undefined, value: T): T | T[] {
   }
   return [current, value];
 }
+function attempt(
+  errors: unknown[],
+  action: Function,
+  ...args: unknown[]
+): unknown {
+  try {
+    return action(...args);
+  } catch (error) {
+    errors.push(error);
+  }
+}
 function runOneOrMany(value: Function | Function[]) {
   if (Array.isArray(value)) {
     const errors: unknown[] = [];
-    for (const fn of value) {
-      try {
-        fn();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    reportCleanup(errors);
+    for (const fn of value) attempt(errors, fn);
+    reportErrors(errors);
   } else {
     value();
   }
@@ -330,6 +338,9 @@ function isEventObject(obj: object | unknown): obj is EventObject {
     isObject(obj) && Placeholder.event in obj && Placeholder.options in obj
   );
 }
+function rawOf(value: any): any {
+  return value?.[rawTarget] ?? value;
+}
 function proxyOr(value: unknown, fallback: hydroObject): hydroObject {
   return isObject(value) && isProxy(value) ? value : fallback;
 }
@@ -389,12 +400,18 @@ function keyedClass(
         setAttribute(target, "class", value || null);
     } else if (targets) setAttribute(targets, "class", value || null);
   }
-  function update() {
+  function update(released?: true) {
     const previous = current;
-    current = readRendererSignal(signal);
-    if (previous === current) return;
-    write(previous, inactive);
-    write(current, active);
+    current = released ? undefined : readRendererSignal(signal);
+    if (previous !== current) {
+      write(previous, inactive);
+      write(current, active);
+    }
+    if (released) {
+      nodes.clear();
+      stop!();
+      stop = undefined;
+    }
   }
   function attach(key: PropertyKey, node: Element) {
     if (!stop) {
@@ -407,9 +424,10 @@ function keyedClass(
   function detach(key: PropertyKey, node: Element) {
     const targets = nodes.get(key);
     if (Array.isArray(targets)) {
-      targets.splice(targets.indexOf(node), 1);
+      const index = targets.indexOf(node);
+      if (index !== -1) targets.splice(index, 1);
       if (targets.length === 1) nodes.set(key, targets[0]);
-    } else nodes.delete(key);
+    } else if (targets === node) nodes.delete(key);
     if (!nodes.size) {
       stop?.();
       stop = undefined;
@@ -775,10 +793,7 @@ function templateCacheMode(htmlArray: TemplateStringsArray) {
   // <html|head|body> need the placeholder elements of the generic path. The
   // joined strings can only over-report a tag split by a variable, which
   // merely skips the cache.
-  if (
-    before.search(HTML_FIND_INVALID) !== -1 ||
-    (requiresPlainValues && before.includes("__hydro"))
-  )
+  if (before.search(HTML_FIND_INVALID) !== -1 || before.includes("__hydro"))
     return false;
   return requiresPlainValues ? true : null;
 }
@@ -900,8 +915,9 @@ function createCompiledTemplate<T>(
       markCachedHTMLWired(root);
       return root;
     } catch (error) {
-      purgeSubtree(root, true, undefined, undefined, true);
-      throw error;
+      const errors = [error];
+      purgeSubtree(root, errors, undefined, true);
+      throw lifecycleError(errors);
     }
   };
 }
@@ -1533,18 +1549,27 @@ function setReactivitySingle(
           const event = isFunction(subVal) || isEventObject(subVal);
           if (event) {
             bindEvent(node, subKey, subVal, undefined, false);
+            // Whole-object replacements may add keys not present at setup.
+            setTraces(
+              start,
+              start,
+              node,
+              [...properties, properties[properties.length - 1]],
+              resolvedValue as hydroObject,
+              subKey,
+            );
+            end = start;
           } else if (
             setAttribute(node, subKey, subVal) &&
             !isBoolAttr(subKey, subVal)
           ) {
             end = start + String(subVal).length;
           } else end = start;
-
           setTraces(
             start,
             end,
             node,
-            [...properties, event ? properties[properties.length - 1] : subKey],
+            [...properties, subKey],
             resolvedValue as hydroObject,
             subKey,
           );
@@ -1727,12 +1752,14 @@ function setTraces(
 
   const index = traceIndex(path[path.length - 2]);
   const first = reactivityMap.get(resolvedObj);
-  addTrace(
-    groupAt(first, index) ?? createGroup(resolvedObj, index, first),
-    hydroKey,
-    node,
-    change,
-  );
+  let traces = groupAt(first, index);
+  if (!traces) {
+    traces = createGroup(resolvedObj, index, first);
+    // The common data[index].field path needs only the signal key.
+    if (typeof index === "number" && path.length > 2)
+      traces[traceList] = path.length === 3 ? path[0] : path.slice(0, -2);
+  }
+  addTrace(traces, hydroKey, node, change);
   return change;
 }
 function createGroup(
@@ -1782,11 +1809,43 @@ function tracesAt(
   parent?: hydroObject,
 ) {
   const index = traceIndex(position);
-  let match = groupAt(reactivityMap.get(owner), index);
+  const head = reactivityMap.get(owner);
+  let match = groupAt(head, index);
   // Two parents can hold the object at the same position.
   for (let group = match; group; group = groupAt(group[nextGroup], index)) {
-    if (parent && group[traceParent] === parent) return group;
+    if (parent && group[traceParent] === parent) {
+      match = group;
+      break;
+    }
     if (match![traceParent] && !group[traceParent]) match = group;
+  }
+  if (!parent || !head || (match && !head[nextGroup])) return match;
+
+  // Array methods and new arrays move an object without telling its groups.
+  for (let group: TraceGroup | undefined = head, next; group; group = next) {
+    next = group[nextGroup];
+    const path = group === match ? undefined : group[traceList];
+    if (path === undefined) continue;
+    let list = rawOf(hydro);
+    if (Array.isArray(path)) {
+      for (const key of path) list = rawOf(list)?.[key];
+    } else list = list[path];
+    const values = rawOf(list);
+    if (!Array.isArray(values)) continue;
+    if (
+      values[Number(group[tracePosition])] === owner ||
+      ((match || list !== parent) && values.includes(owner))
+    )
+      continue;
+    if (match) takeTraces(owner, group, match);
+    else {
+      match = group;
+      group[tracePosition] = index;
+      if (list !== parent) {
+        const source = hydroToReactive.get(parent);
+        group[traceList] = source && keysOf(source)[0];
+      }
+    }
   }
   return match;
 }
@@ -1794,8 +1853,9 @@ function groupAt(group: TraceGroup | undefined, index?: PropertyKey) {
   while (group && group[tracePosition] !== index) group = group[nextGroup];
   return group;
 }
-function deleteTrace(group: TraceGroup, key: string) {
-  if (group[key]) {
+// With an entry, only if the key still holds it.
+function deleteTrace(group: TraceGroup, key: string, entry = group[key]) {
+  if (entry && group[key] === entry) {
     delete group[key];
     group[traceCount]--;
   }
@@ -2048,9 +2108,11 @@ function render(
         if (!(reactiveSymbol in candidate)) discardRenderCandidate(candidate);
         return;
       }
-      const committed = render(candidate, target, false);
+      const errors: unknown[] = [];
+      const committed = commitRender(candidate, target, errors);
       if (remove) remove = committed;
-      else committed();
+      else attempt(errors, committed);
+      reportErrors(errors);
     });
     return () => {
       const committed = remove;
@@ -2059,6 +2121,16 @@ function render(
     };
   }
 
+  const errors: unknown[] = [];
+  const remove = commitRender(elem, where, errors);
+  reportErrors(errors);
+  return remove;
+}
+function commitRender(
+  elem: ReturnType<typeof html> | reactiveObject<any>,
+  where: ReturnType<typeof html> | string,
+  errors: unknown[],
+): ChildNode["remove"] {
   // Get elem value if elem is reactiveObject
   if (reactiveSymbol in elem) {
     elem = getValue(elem);
@@ -2083,27 +2155,26 @@ function render(
 
   if (!where) {
     document.body.append(elem);
-    notifyTreeChange(document.body);
+    notifyTreeChange(document.body, errors);
   } else if (!reuseElements || isTextNode(elem)) {
     const previous = where as ReturnType<typeof html>;
-    replaceElement(elem, previous);
+    replaceElement(elem, previous, errors);
     purgeDetached(previous);
   } else if (
     !compare(elem, where as Element | DocumentFragment | Text, false, true)
   ) {
-    treeDiff(elem, where as Element | DocumentFragment | Text);
+    treeDiff(elem, where as Element | DocumentFragment | Text, errors);
   } else if (elem !== where) {
-    discardRenderCandidate(elem);
+    attempt(errors, discardRenderCandidate, elem);
     return noop;
   }
 
   const remove = unmount(isDocumentFragment(elem) ? elemChildren : elem);
-  runLifecyle(elem, onRenderMap);
-  for (const subElem of elemChildren) {
-    runLifecyle(subElem as Element | Text, onRenderMap);
-  }
-
   if (isServerSideCached) serverRenderUnmounts.add(remove);
+  runLifecyle(elem, onRenderMap, errors);
+  for (const subElem of elemChildren) {
+    runLifecyle(subElem as Element | Text, onRenderMap, errors);
+  }
   return remove;
 }
 function canDiscard(elem: ReturnType<typeof html>) {
@@ -2117,36 +2188,45 @@ function canDiscard(elem: ReturnType<typeof html>) {
 function discardRenderCandidate(elem: ReturnType<typeof html>) {
   if (!canDiscard(elem)) return;
 
-  runLifecyle(elem, onCleanupMap);
+  const errors: unknown[] = [];
+  runLifecyle(elem, onCleanupMap, errors);
   if (isDocumentFragment(elem)) {
     for (const child of Array.from(elem.childNodes)) {
-      if (isTextNode(child)) executeLifecycle(child, onCleanupMap);
+      if (isTextNode(child)) executeLifecycle(child, onCleanupMap, errors);
     }
   }
   if (!ignoreIsConnected && canDiscard(elem)) purgeSubtree(elem);
+  reportErrors(errors);
 }
 function noop() {}
 
 function executeLifecycle(
   node: ReturnType<typeof html>,
   lifecyleMap: typeof onRenderMap | typeof onCleanupMap,
+  errors: unknown[],
 ) {
   const mount = elementMounts?.get(node as Element);
   if (mount)
-    runElementMount(node as Element, mount, lifecyleMap === onRenderMap);
+    runElementMount(
+      node as Element,
+      mount,
+      lifecyleMap === onRenderMap,
+      errors,
+    );
   const handlers = lifecyleMap.get(node);
   if (handlers) {
     lifecyleMap.delete(node as Element);
     if (globalSchedule) {
       schedule(runOneOrMany, handlers);
     } else {
-      runOneOrMany(handlers);
+      attempt(errors, runOneOrMany, handlers);
     }
   }
 }
 function runLifecyle(
   node: ReturnType<typeof html>,
   lifecyleMap: typeof onRenderMap | typeof onCleanupMap,
+  errors: unknown[],
 ) {
   // Skip the walk until a handler of that kind has ever been registered.
   if (
@@ -2155,7 +2235,7 @@ function runLifecyle(
   )
     return;
 
-  executeLifecycle(node, lifecyleMap);
+  executeLifecycle(node, lifecyleMap, errors);
   if (isTextNode(node)) return;
 
   // A static element list, not a NodeIterator: the document keeps every live
@@ -2163,19 +2243,20 @@ function runLifecyle(
   // one iterator per rendered row made later removals quadratic. The list is
   // fixed up front, so synchronous handlers that move nodes cannot redirect it.
   if (node.nodeType === NodeType.element) {
-    runTextLifecycles(node, lifecyleMap);
+    runTextLifecycles(node, lifecyleMap, errors);
   }
   for (const subElem of node.querySelectorAll("*")) {
-    executeLifecycle(subElem, lifecyleMap);
-    runTextLifecycles(subElem, lifecyleMap);
+    executeLifecycle(subElem, lifecyleMap, errors);
+    runTextLifecycles(subElem, lifecyleMap, errors);
   }
 }
 function runTextLifecycles(
   parent: Node,
   lifecyleMap: typeof onRenderMap | typeof onCleanupMap,
+  errors: unknown[],
 ) {
   for (let child = parent.firstChild; child; child = child.nextSibling) {
-    if (isTextNode(child)) executeLifecycle(child, lifecyleMap);
+    if (isTextNode(child)) executeLifecycle(child, lifecyleMap, errors);
   }
 }
 
@@ -2296,6 +2377,7 @@ function moveConnected(node: ChildNode, before: ChildNode) {
 function treeDiff(
   elem: Element | DocumentFragment,
   where: Element | DocumentFragment | Text,
+  errors: unknown[],
 ) {
   const elemElements = [...elem.querySelectorAll("*")];
   if (!isDocumentFragment(elem)) elemElements.unshift(elem);
@@ -2417,7 +2499,7 @@ function treeDiff(
         } else {
           subElem.replaceWith(whereElem);
         }
-        runLifecyle(subElem, onCleanupMap);
+        runLifecyle(subElem, onCleanupMap, errors);
         taken.add(whereElem);
         for (const inner of whereElem.querySelectorAll("*")) taken.add(inner);
         reused = subElem;
@@ -2435,10 +2517,10 @@ function treeDiff(
       const parent = oldElems[0]?.parentNode;
       for (const e of newElems) oldElems[0].before(e);
       for (const e of oldElems) e.remove();
-      if (parent) notifyTreeChange(parent);
+      if (parent) notifyTreeChange(parent, errors);
     } else {
       if (where instanceof window.HTMLHtmlElement) {
-        replaceElement(elem, where);
+        replaceElement(elem, where, errors);
       } else {
         const parent = where.parentNode;
         if (moved) {
@@ -2449,13 +2531,13 @@ function treeDiff(
         } else {
           where.replaceWith(...newElems);
         }
-        if (parent) notifyTreeChange(parent);
+        if (parent) notifyTreeChange(parent, errors);
       }
     }
     template!.remove();
-    runLifecyle(where, onCleanupMap);
+    runLifecyle(where, onCleanupMap, errors);
   } else {
-    replaceElement(elem, where);
+    replaceElement(elem, where, errors);
   }
   if (!ignoreIsConnected) {
     if (isTextNode(where) || isDocumentFragment(where)) purgeDetached(where);
@@ -2473,6 +2555,7 @@ function treeDiff(
 function replaceElement(
   elem: ReturnType<typeof html>,
   where: ReturnType<typeof html>,
+  errors: unknown[],
 ) {
   if (isDocumentFragment(where)) {
     const changedParents = new Set<Node>();
@@ -2484,10 +2567,10 @@ function replaceElement(
       const child = fragmentChildren[index];
       if (child.parentNode) changedParents.add(child.parentNode);
       if (replacements[index])
-        renderFragmentChild!(replacements[index], child as Element);
+        attempt(errors, renderFragmentChild!, replacements[index], child);
       else child.remove();
     }
-    for (const parent of changedParents) notifyTreeChange(parent);
+    for (const parent of changedParents) notifyTreeChange(parent, errors);
     /* c8 ignore start */
   } else if (
     isServerSideCached &&
@@ -2498,14 +2581,14 @@ function replaceElement(
       setAttribute(where, key, elem.getAttribute(key));
     }
     where.replaceChildren(...elem.childNodes);
-    notifyTreeChange(where);
+    notifyTreeChange(where, errors);
     /* c8 ignore end */
   } else {
     const parent = where.parentNode;
     where.replaceWith(elem);
-    if (parent) notifyTreeChange(parent);
+    if (parent) notifyTreeChange(parent, errors);
   }
-  runLifecyle(where, onCleanupMap);
+  runLifecyle(where, onCleanupMap, errors);
 }
 
 function unmount(elem: ReturnType<typeof html> | ChildNode[]) {
@@ -2532,19 +2615,21 @@ function unmount(elem: ReturnType<typeof html> | ChildNode[]) {
     } else {
       removeRenderTarget(nodes as Text | Element, connected as boolean, errors);
     }
-    reportCleanup(errors);
+    reportErrors(errors);
   };
   return remove;
 }
 
 function disposeServerRenders() {
-  for (const remove of [...serverRenderUnmounts]) remove();
+  const errors: unknown[] = [];
+  for (const remove of [...serverRenderUnmounts]) attempt(errors, remove);
+  reportErrors(errors);
 }
 
 function removeElement(elem: Text | Element) {
   const errors: unknown[] = [];
   removeRenderTarget(elem, false, errors);
-  reportCleanup(errors);
+  reportErrors(errors);
 }
 
 function removeRenderTarget(
@@ -2612,27 +2697,18 @@ function purgeReactivity(target: Node, nativeEvents?: boolean) {
   allNodeChanges.delete(node);
 }
 
-// Pre-order walk over every Node of a subtree, optionally running onCleanup
+// Pre-order walk over every Node of a subtree. With `errors`, it runs onCleanup
 // handlers first. The next sibling is read before a child is visited, so a
 // synchronous handler that moves that child cannot pull the walk along.
 function purgeSubtree(
   node: Node,
-  runCleanup?: boolean,
-  pending?: Node[],
   errors?: unknown[],
+  pending?: Node[],
   nativeEvents?: boolean,
 ) {
   let next: Node | null = null;
   while (true) {
-    if (runCleanup) {
-      if (errors) {
-        try {
-          executeLifecycle(node as Element, onCleanupMap);
-        } catch (error) {
-          errors.push(error);
-        }
-      } else executeLifecycle(node as Element, onCleanupMap);
-    }
+    if (errors) executeLifecycle(node as Element, onCleanupMap, errors);
     purgeReactivity(node, nativeEvents);
     const child = node.firstChild;
     if (child && next) (pending ??= []).push(next);
@@ -2750,23 +2826,24 @@ function runElementMount(
   node: Element,
   mount: elementMount,
   rendering: boolean,
+  errors: unknown[],
 ) {
   const mounts = elementMounts!;
   if (!rendering) {
     mounts.delete(node);
-    if (mount.cleanup) runOneOrMany(mount.cleanup);
+    if (mount.cleanup) attempt(errors, runOneOrMany, mount.cleanup);
     return;
   }
   if (isServerSideCached || mount.started || !node.isConnected) return;
   mount.started = true;
   for (const setup of mount.setups) {
     if (mounts.get(node) !== mount) break;
-    const cleanup = setup(node);
+    const cleanup = attempt(errors, setup, node);
     if (typeof cleanup !== "function") continue;
     if (mounts.get(node) === mount) {
       mount.cleanup = addToOneOrMany(mount.cleanup, cleanup);
     } else {
-      cleanup();
+      attempt(errors, cleanup);
     }
   }
 }
@@ -2786,12 +2863,15 @@ function notifyAttributeChange(element: Element, name: string) {
   }
 }
 
-function notifyTreeChange(parent: Node) {
+function notifyTreeChange(parent: Node, errors?: unknown[]) {
   let current: Node | null = parent;
   while (current) {
     const handlers = treeChangeHandlers.get(current);
     if (handlers) {
-      for (const handler of handlers) handler(parent);
+      for (const handler of handlers) {
+        if (errors) attempt(errors, handler, parent);
+        else handler(parent);
+      }
     }
     current = current.parentNode;
   }
@@ -2852,28 +2932,18 @@ function updateBoundNodes(
   followers?: Map<PropertyKey, unknown>,
 ) {
   if (followers) followPrimary(previous, key, followers);
+  const name = String(key);
+  const next = proxyValue(target, value);
   const group =
     previous && typeof previous === "object" && tracesAt(previous, key, owner);
   if (group) {
-    checkReactivityMap(
-      previous,
-      group,
-      String(key),
-      proxyValue(target, value),
-      previous,
-    );
+    checkReactivityMap(previous, group, name, next, previous);
     if (value === input && isObject(input) && isProxy(input))
       moveTraces(previous, input, group, owner);
-  } else {
-    for (let own = reactivityMap.get(owner); own; own = own[nextGroup])
-      checkReactivityMap(
-        target,
-        own,
-        String(key),
-        proxyValue(target, value),
-        previous,
-      );
   }
+  for (let own = reactivityMap.get(owner); own; own = own[nextGroup])
+    if (own !== group)
+      queueDOMUpdate(target.asyncUpdate, own, name, next, previous);
 }
 
 function transferBoundNodes(
@@ -2944,10 +3014,18 @@ function queueDOMUpdate(
   if (!entry) return;
   if (deferPublication) {
     deferPublication(keyToNodeMap, key, oldVal, (previous) => {
-      if (keyToNodeMap[key] !== entry) return;
+      const current = keyToNodeMap[key];
+      // Another Node bound during the batch turns the entry into a Map.
+      if (
+        current !== entry &&
+        (!(current instanceof Map) ||
+          entry instanceof Map ||
+          !current.has(entry.node))
+      )
+        return;
       if (deferred)
-        schedule(updateDOM, keyToNodeMap, key, entry, val, previous);
-      else updateDOM(keyToNodeMap, key, entry, val, previous);
+        schedule(updateDOM, keyToNodeMap, key, current, val, previous);
+      else updateDOM(keyToNodeMap, key, current, val, previous);
     });
     return;
   }
@@ -2970,6 +3048,7 @@ function updateDOM(
   const replaced: Array<Element | Text> | undefined = isNode(val)
     ? []
     : undefined;
+  const errors: unknown[] | undefined = replaced && [];
 
   if (entry instanceof Map) {
     // Collect first: re-keying inside forEach would make the iteration visit
@@ -2977,7 +3056,14 @@ function updateDOM(
     const rekeyed: Array<[Element | Text, Element | Text | null, nodeChanges]> =
       [];
     entry.forEach((changes, node) => {
-      const mapped = applyNodeChanges(node, changes, val, oldVal, replaced);
+      const mapped = applyNodeChanges(
+        node,
+        changes,
+        val,
+        oldVal,
+        errors,
+        replaced,
+      );
       if (mapped !== node) rekeyed.push([node, mapped, changes]);
     });
 
@@ -2985,22 +3071,24 @@ function updateDOM(
       entry.delete(node);
       if (mapped) entry.set(mapped, changes);
     }
-    if (entry.size === 0) deleteTrace(keyToNodeMap, hydroKey);
+    if (entry.size === 0) deleteTrace(keyToNodeMap, hydroKey, entry);
   } else {
     const mapped = applyNodeChanges(
       entry.node,
       entry.changes,
       val,
       oldVal,
+      errors,
       replaced,
     );
     if (mapped !== entry.node) {
       if (mapped) entry.node = mapped;
-      else deleteTrace(keyToNodeMap, hydroKey);
+      else deleteTrace(keyToNodeMap, hydroKey, entry);
     }
   }
 
   if (replaced) for (const node of replaced) purgeDetached(node);
+  if (errors) reportErrors(errors);
 }
 
 // Applies every tracked change of one Node. Returns the Node the changes belong
@@ -3012,6 +3100,7 @@ function applyNodeChanges(
   changes: nodeChanges,
   val: any,
   oldVal: any,
+  errors?: unknown[],
   replaced?: Array<Element | Text>,
 ): Element | Text | null {
   /* c8 ignore next 10 */
@@ -3044,7 +3133,7 @@ function applyNodeChanges(
       setAttribute(node as Element, key!, null);
       length = 0;
     } else if (replaced && (!isServerSideCached || val !== node)) {
-      replaceElement(val as Element, node);
+      replaceElement(val as Element, node, errors!);
       // Given the guard above, this is the original "server || val !== node".
       if (val !== node) {
         replaced.push(node);
@@ -3121,37 +3210,41 @@ let pendingCleanupCount = 0;
 let cleanupFlushScheduled = false;
 const PENDING_CLEANUP_LIMIT = 2000;
 
-function resetViewRows(rootElem: Element) {
+function resetViewRows(rootElem: Element, errors: unknown[]) {
   const rows = Array.from(rootElem.childNodes);
   rootElem.textContent = "";
   if (rows.length === 0) return;
-  notifyTreeChange(rootElem);
+  notifyTreeChange(rootElem, errors);
 
   pendingCleanupRows.push(rows);
   pendingCleanupCount += rows.length;
   if (pendingCleanupCount >= PENDING_CLEANUP_LIMIT) {
-    flushCleanupQueue();
+    flushCleanupQueue(errors);
   } else if (!cleanupFlushScheduled) {
     cleanupFlushScheduled = true;
-    queueTask(flushCleanupQueue, backgroundTask);
+    queueTask(() => {
+      const errors: unknown[] = [];
+      flushCleanupQueue(errors);
+      reportErrors(errors);
+    }, backgroundTask);
   }
 }
 
-function flushCleanupQueue() {
+function flushCleanupQueue(errors: unknown[]) {
   cleanupFlushScheduled = false;
   const batches = pendingCleanupRows.splice(0, pendingCleanupRows.length);
   pendingCleanupCount = 0;
-  for (const rows of batches) cleanupDetachedRows(rows);
+  for (const rows of batches) cleanupDetachedRows(rows, errors);
 }
 
-function cleanupDetachedRows(rows: Array<ChildNode>) {
+function cleanupDetachedRows(rows: Array<ChildNode>, errors: unknown[]) {
   const pending: Node[] = [];
-  const runCleanup = calledOnCleanup || elementMounts !== undefined;
-  for (const row of rows) purgeSubtree(row, runCleanup, pending);
+  const cleanup = calledOnCleanup || elementMounts ? errors : undefined;
+  for (const row of rows) purgeSubtree(row, cleanup, pending);
 }
 
 // One DOM insert without spreading 10k arguments onto the stack.
-function appendAll(root: Element, nodes: Array<Node>) {
+function appendAll(root: Element, nodes: Array<Node>, errors: unknown[]) {
   if (nodes.length === 0) return;
   const parent = canDetach(root) ? root.parentNode! : null;
   if (parent) {
@@ -3166,7 +3259,7 @@ function appendAll(root: Element, nodes: Array<Node>) {
     for (const node of nodes) fragment.appendChild(node);
     root.appendChild(fragment);
   }
-  notifyTreeChange(root);
+  notifyTreeChange(root, errors);
 }
 // Plain containers lose no state when briefly detached, unless they are
 // focused, an open popover, or customized built-ins with connection callbacks.
@@ -3188,10 +3281,24 @@ function canDetach(root: Element) {
     !root.hasAttribute("popover")
   );
 }
-function mountViewRows(root: Element, elements: Array<Node>) {
+function mountViewRows(
+  root: Element,
+  items: any[],
+  render: (value: any, index: number) => Node,
+  errors: unknown[],
+  offset = 0,
+) {
+  const elements: Node[] = [];
+  try {
+    const rows = rawOf(items);
+    for (let index = offset, length = rows.length; index < length; index++)
+      elements.push(render(rows[index], index));
+  } catch (error) {
+    discardRows(elements, error);
+  }
   const wired = !viewEvents!.size && elements.every(isViewPrewired);
   if (wired && !elementMounts && !calledOnRender)
-    return appendAll(root, elements);
+    return appendAll(root, elements, errors);
 
   // Inserting empties a fragment row, so list its children up front.
   const rows = elements.some(isDocumentFragment)
@@ -3199,9 +3306,14 @@ function mountViewRows(root: Element, elements: Array<Node>) {
         isDocumentFragment(elem) ? [elem, ...elem.childNodes] : elem,
       )
     : elements;
-  appendAll(root, elements);
-  for (const row of rows) runLifecyle(row as Element, onRenderMap);
+  appendAll(root, elements, errors);
+  for (const row of rows) runLifecyle(row as Element, onRenderMap, errors);
   if (!wired) wireNewRows(rows, viewEvents);
+}
+function discardRows(rows: Iterable<Node>, error: unknown): never {
+  const errors = [error];
+  for (const row of rows) attempt(errors, discardRenderCandidate, row);
+  throw lifecycleError(errors);
 }
 function rowsToKeep(oldIndices: number[]) {
   const tails: number[] = [];
@@ -3283,10 +3395,10 @@ function keyedView(
         }
       }
     } catch (error) {
-      for (const node of created) discardRenderCandidate(node);
-      throw error;
+      discardRows(created, error);
     }
 
+    const errors: unknown[] = [];
     const removed: Element[] = [];
     let changed = false;
     for (const [key, previous] of rows) {
@@ -3317,12 +3429,13 @@ function keyedView(
         }
         anchor = node;
       }
-      if (changed) notifyTreeChange(root);
+      if (changed) notifyTreeChange(root, errors);
     } else {
-      appendAll(root, [...created]);
+      appendAll(root, [...created], errors);
     }
-    if (removed.length) cleanupDetachedRows(removed);
-    for (const node of created) runLifecyle(node, onRenderMap);
+    if (removed.length) cleanupDetachedRows(removed, errors);
+    for (const node of created) runLifecyle(node, onRenderMap, errors);
+    reportErrors(errors);
   }
 
   function update(items: unknown[] | null) {
@@ -3345,10 +3458,12 @@ function keyedView(
   const stop = observe(data, update)!;
   function dispose() {
     stop();
+    const errors: unknown[] = [];
     for (const { node } of rows.values()) {
-      if (!node.parentNode) purgeSubtree(node, true);
+      if (!node.parentNode) purgeSubtree(node, errors);
     }
     rows.clear();
+    reportErrors(errors);
   }
   try {
     update(getValue(data));
@@ -3359,17 +3474,30 @@ function keyedView(
   if (root.isConnected) onCleanup(dispose, root);
   else dispose();
 }
+// Merging into rows that also moved would overwrite data that is still to be read.
+function hasMovedRows(previous: unknown[], items: unknown[]) {
+  if (previous.every((row, index) => row === items[index])) return false;
+  const rows = new Set(previous);
+  return items.some(
+    (item, index) => item !== previous[index] && rows.has(item),
+  );
+}
 // Object.assign can neither change a primitive nor shorten an array.
 function canReuseRow(row: unknown, replacement: unknown) {
   if (!isObject(row) || !isObject(replacement)) return false;
   return Array.isArray(row)
     ? Array.isArray(replacement) && row.length === replacement.length
-    : !Array.isArray(replacement);
+    : isPlainObject(row) && isPlainObject(replacement);
+}
+// Object.assign cannot reach private fields or the data of Dates, Maps and Nodes.
+function isPlainObject(value: object) {
+  const prototype = Object.getPrototypeOf(value);
+  return !prototype || !Object.getPrototypeOf(prototype);
 }
 // Writes undefined first, so that observers and bindings see the removal.
 function dropFields(row: Record<PropertyKey, any>, replacement: object) {
   let dropped = false;
-  const target = row[rawTarget] ?? row;
+  const target = rawOf(row);
   for (const key in target) {
     if (Object.hasOwn(replacement, key) || !Object.hasOwn(target, key))
       continue;
@@ -3404,19 +3532,25 @@ function view(
   }
   const update = (items: any[] | null, previous?: any[]) => {
     const outer = viewEvents;
+    const errors: unknown[] = [];
     viewEvents = new Map();
     try {
       const length = previous?.length ?? 0;
       if (!items?.length) {
-        if (previous) resetViewRows(rootElem);
+        if (previous) resetViewRows(rootElem, errors);
         return;
       }
       if (previous && length) {
-        let reused = reuseElements && items.length >= length;
+        const before: any[] = rawOf(previous);
+        const after: any[] = rawOf(items);
+        let reused =
+          reuseElements &&
+          items.length >= length &&
+          !hasMovedRows(before, after);
         let dropped = false;
         for (let index = 0; reused && index < length; index++) {
-          const row = previous[index];
-          const replacement = items[index];
+          const row = before[index];
+          const replacement = after[index];
           if (row === replacement) continue;
           reused = canReuseRow(row, replacement);
           if (reused) {
@@ -3431,21 +3565,19 @@ function view(
         if (
           !dropped &&
           items.length > length &&
-          (reused || previous.every((item, index) => item === items[index]))
+          (reused || before.every((item, index) => item === after[index]))
         ) {
-          mountViewRows(
-            rootElem,
-            items
-              .slice(length)
-              .map((item, index) => renderFunction(item, index + length)),
-          );
+          mountViewRows(rootElem, items, renderFunction, errors, length);
           return;
         }
-        resetViewRows(rootElem);
+        resetViewRows(rootElem, errors);
       }
-      mountViewRows(rootElem, items.map(renderFunction));
+      mountViewRows(rootElem, items, renderFunction, errors);
+    } catch (error) {
+      errors.push(error);
     } finally {
       viewEvents = outer;
+      reportErrors(errors);
     }
   };
   update(getValue(data));
@@ -3619,28 +3751,25 @@ function adoptNode(from: Element | Text, to: Element | Text) {
   }
 }
 
-function reportCleanup(errors: unknown[]) {
-  if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, "Cleanup failed");
+function lifecycleError(errors: unknown[]) {
+  return errors.length === 1
+    ? errors[0]
+    : new AggregateError(errors, "Lifecycle callbacks failed");
+}
+function reportErrors(errors: unknown[]) {
+  if (errors.length) throw lifecycleError(errors);
 }
 
 function releaseRoot(root: Element | Text, remove: boolean, errors: unknown[]) {
   if (remove) {
     const parent = root.parentNode;
     root.remove();
-    if (parent) {
-      try {
-        notifyTreeChange(parent);
-      } catch (error) {
-        errors.push(error);
-      }
-    }
+    if (parent) notifyTreeChange(parent, errors);
   }
   purgeSubtree(
     root,
-    calledOnCleanup || !!elementMounts,
+    calledOnCleanup || elementMounts ? errors : undefined,
     undefined,
-    errors,
     true,
   );
 }
@@ -3653,22 +3782,12 @@ function releaseAdopted(
 ) {
   const errors: unknown[] = [];
   for (const root of roots) releaseRoot(root, remove, errors);
-  if (fragment) {
-    try {
-      executeLifecycle(fragment, onCleanupMap);
-    } catch (error) {
-      errors.push(error);
-    }
-  }
+  if (fragment) executeLifecycle(fragment, onCleanupMap, errors);
   if (fragmentCleanup) {
-    try {
-      if (globalSchedule) schedule(runOneOrMany, fragmentCleanup);
-      else runOneOrMany(fragmentCleanup);
-    } catch (error) {
-      errors.push(error);
-    }
+    if (globalSchedule) schedule(runOneOrMany, fragmentCleanup);
+    else attempt(errors, runOneOrMany, fragmentCleanup);
   }
-  reportCleanup(errors);
+  reportErrors(errors);
 }
 
 function activateAdopted(
@@ -3688,8 +3807,10 @@ function activateAdopted(
       fragmentCleanup = undefined;
     }
   };
-  if (fragment) executeLifecycle(fragment, onRenderMap);
-  for (const root of roots) runLifecyle(root, onRenderMap);
+  const errors: unknown[] = [];
+  if (fragment) executeLifecycle(fragment, onRenderMap, errors);
+  for (const root of roots) runLifecyle(root, onRenderMap, errors);
+  reportErrors(errors);
   if (fragment) {
     fragmentCleanup = onCleanupMap.get(fragment);
     onCleanupMap.delete(fragment);

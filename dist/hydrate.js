@@ -27,12 +27,14 @@ function retainIsland(container, unmount) {
     return dispose;
 }
 function controlValue(node) {
-    if (node.localName === "input" && node.type === "checkbox") {
+    if (node.localName === "input" &&
+        node.type === "checkbox") {
         return node.checked;
     }
     if (node.localName === "select" && node.multiple) {
         return Array.from(node.options)
-            .filter((option) => option.selected).map((option) => option.value);
+            .filter((option) => option.selected)
+            .map((option) => option.value);
     }
     return node.value;
 }
@@ -48,7 +50,7 @@ function edited(node) {
         const options = Array.from(select.options);
         const defaults = options.filter((option) => option.defaultSelected);
         const values = defaults.map((option) => option.value);
-        return !sameValue(controlValue(select), select.multiple ? values : values.at(-1) ?? options[0]?.value ?? "");
+        return !sameValue(controlValue(select), select.multiple ? values : (values.at(-1) ?? options[0]?.value ?? ""));
     }
     if (node.localName === "input") {
         const input = node;
@@ -56,14 +58,12 @@ function edited(node) {
             return input.checked !== input.defaultChecked;
         }
     }
-    return node.value !==
-        node.defaultValue;
+    return (node.value !== node.defaultValue);
 }
 function liveAttribute(node, name) {
-    return (node.localName === "input" &&
-        (name === "value" || name === "checked")) ||
+    return ((node.localName === "input" && (name === "value" || name === "checked")) ||
         (node.localName === "option" && name === "selected") ||
-        (node.localName === "details" && name === "open");
+        (node.localName === "details" && name === "open"));
 }
 export function hydrate(candidate, container) {
     const view = container.ownerDocument.defaultView;
@@ -71,7 +71,8 @@ export function hydrate(candidate, container) {
     if (candidate.isConnected ||
         (candidate.parentNode && candidate.parentNode.nodeType !== 11) ||
         (root.nodeType === 11 && "host" in root) ||
-        !view || !(candidate instanceof view.Node)) {
+        !view ||
+        !(candidate instanceof view.Node)) {
         throw new TypeError("Hydration requires an owned detached candidate in the same DOM realm, outside shadow roots");
     }
     if (activeIslands.has(container) || adoptedCandidates.has(candidate)) {
@@ -96,11 +97,13 @@ export function hydrate(candidate, container) {
         (focused.localName === "input" || focused.localName === "textarea")
         ? focused
         : undefined;
-    const range = selection?.selectionStart == null ? undefined : [
-        selection.selectionStart,
-        selection.selectionEnd,
-        selection.selectionDirection ?? undefined,
-    ];
+    const range = selection?.selectionStart == null
+        ? undefined
+        : [
+            selection.selectionStart,
+            selection.selectionEnd,
+            selection.selectionDirection ?? undefined,
+        ];
     function pair(from, to, path) {
         if (!ownership.canAdopt(from) || !ownership.canAdopt(to)) {
             fail(path, "initialized views and mounted candidates require an adapter");
@@ -126,7 +129,9 @@ export function hydrate(candidate, container) {
             fail(path, "element name or namespace differs");
         }
         const is = next.getAttribute("is");
-        if (next.localName === "template" || next.shadowRoot || previous.shadowRoot ||
+        if (next.localName === "template" ||
+            next.shadowRoot ||
+            previous.shadowRoot ||
             // Only hyphenated names can be registered.
             (next.localName.includes("-") && customElements?.get(next.localName)) ||
             (is && customElements?.get(is))) {
@@ -140,12 +145,14 @@ export function hydrate(candidate, container) {
             }
         }
         for (const name of getAttributeNames.call(previous)) {
-            if (!next.hasAttribute(name) && previous.getAttribute(name) !== null &&
+            if (!next.hasAttribute(name) &&
+                previous.getAttribute(name) !== null &&
                 !liveAttribute(next, name)) {
                 fail(`${path}@${name}`, "attribute differs");
             }
         }
-        if (next.localName === "input" || next.localName === "textarea" ||
+        if (next.localName === "input" ||
+            next.localName === "textarea" ||
             next.localName === "select") {
             const control = previous;
             const wasEdited = edited(control);
@@ -161,7 +168,8 @@ export function hydrate(candidate, container) {
                     fail(path, "two-way bindings require a writable source");
                 }
                 const input = previous;
-                if (previous.localName === "input" && input.type === "radio" &&
+                if (previous.localName === "input" &&
+                    input.type === "radio" &&
                     !input.checked)
                     continue;
                 if (wasEdited) {
@@ -230,9 +238,7 @@ export function hydrate(candidate, container) {
         if (previous)
             fail(path, "unexpected server children");
     }
-    const fragment = candidate.nodeType === 11
-        ? candidate
-        : undefined;
+    const fragment = candidate.nodeType === 11 ? candidate : undefined;
     const first = fragment ? fragment.firstChild : candidate;
     for (let node = first; node; node = fragment ? node.nextSibling : null) {
         if (node.nodeType !== 1 && node.nodeType !== 3) {

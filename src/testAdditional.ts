@@ -2,8 +2,12 @@ import { traceUpdates } from "./debug.js";
 import {
   createHTMLTag,
   discardRenderCandidate,
+  disposeServerRenders,
   getAttributeBindings,
+  isServerSide,
+  keyedClass,
   observe,
+  onMount,
   setGlobalSchedule,
   setReactivity,
   setShouldSetReactivity,
@@ -592,7 +596,11 @@ export function registerAdditionalTests(
       ["null by an object", [null, { t: 1 }], [{ t: 2 }, { t: 1 }]],
       ["an object by null", [{ t: 1 }, { t: 2 }], [null, { t: 2 }]],
       ["an object by a string", [{ t: 1 }, { t: 2 }], [{ t: 3 }, "s"]],
-      ["a row with its own constructor", [{ t: 1, constructor: "old" }], [{ t: 2 }]],
+      [
+        "a row with its own constructor",
+        [{ t: 1, constructor: "old" }],
+        [{ t: 2 }],
+      ],
       ["an array by a shorter one", [[1, 2]], [[5]]],
       ["an array by an object", [[1, 2]], [{ t: 1 }]],
     ] as [string, any[], any[]][]) {
@@ -1196,8 +1204,7 @@ export function registerAdditionalTests(
       try {
         middle("after");
         return (
-          first.getAttribute("data-text") ===
-            "__hydro1__|after|$&|four|five" &&
+          first.getAttribute("data-text") === "__hydro1__|after|$&|four|five" &&
           first.textContent.trim() === "__hydro6__|after|$&|four|five" &&
           second.getAttribute("data-text") === "different|after|$&|four|five" &&
           second.textContent.trim() === "second|after|$&|four|five" &&
@@ -2172,12 +2179,19 @@ export function registerAdditionalTests(
     it("reuses an element whose events are declared in another order", () => {
       const calls: string[] = [];
       const log = (entry: string) => () => calls.push(entry);
-      const target = html`<button onclick=${log("old click")} onfoo=${log("old foo")}>x</button>`;
+      const target = html`<button
+        onclick=${log("old click")}
+        onfoo=${log("old foo")}
+      ></button>`;
       const unmount = render(target, "", false);
-      const fire = (name: string) => target.dispatchEvent(new window.Event(name));
+      const fire = (name: string) =>
+        target.dispatchEvent(new window.Event(name));
       try {
         render(
-          html`<button onfoo=${log("new foo")} onclick=${log("new click")}>x</button>`,
+          html`<button
+            onfoo=${log("new foo")}
+            onclick=${log("new click")}
+          ></button>`,
           target,
           false,
         );
@@ -2185,7 +2199,7 @@ export function registerAdditionalTests(
         fire("click");
         fire("foo");
 
-        const fewer = html`<button onclick=${log("last")}>x</button>`;
+        const fewer = html`<button onclick=${log("last")}></button>`;
         const remove = render(fewer, target, false);
         const replaced = fewer.isConnected && !target.isConnected;
         remove();
@@ -2198,7 +2212,10 @@ export function registerAdditionalTests(
     it("replaces one reactive handler and keeps the other events", async () => {
       const calls: string[] = [];
       const handler = reactive(() => calls.push("first"));
-      const button = html`<button onclick=${handler} onfoo=${() => calls.push("foo")}></button>`;
+      const button = html`<button
+        onclick=${handler}
+        onfoo=${() => calls.push("foo")}
+      ></button>`;
       const unmount = render(button, "", false);
       const fire = () => {
         button.dispatchEvent(new window.Event("click"));
@@ -2257,6 +2274,426 @@ export function registerAdditionalTests(
         unset(data);
         setReuseElements(true);
       }
+    });
+  });
+
+  describe("bindings and cleanup regressions", () => {
+    const isBound = (node: unknown) => internals.allNodeChanges.has(node);
+    const fail = () => {
+      throw new Error("boom");
+    };
+    const throws = (action: () => void) => {
+      try {
+        action();
+      } catch (error) {
+        return (error as Error).message === "boom";
+      }
+      return false;
+    };
+
+    for (const [kind, move, order] of [
+      ["a null item", (data) => data[0](null), "bc"],
+      ["shift()", (data) => getValue(data).shift(), "bc"],
+      ["splice()", (data) => getValue(data).splice(1, 1), "ac"],
+      ["unshift()", (data) => getValue(data).unshift({ id: "n" }), "nabc"],
+      ["reverse()", (data) => getValue(data).reverse(), "cba"],
+      [
+        "a filtered copy",
+        (data) => data(getValue(data).filter((row: any) => row.id !== "a")),
+        "bc",
+      ],
+    ] as [string, (data: any) => void, string][]) {
+      it(`keeps rows bound when they are replaced after ${kind}`, () => {
+        const data = reactive(["a", "b", "c"].map((id) => ({ id })));
+        const nodes = new Map<string, Element>();
+        for (const index of [0, 1, 2])
+          nodes.set("abc"[index], html`<p>${data[index].id}</p>`);
+        const stops = [...nodes.values()].map((node) =>
+          render(node, "", false),
+        );
+        try {
+          move(data);
+          let correct = true;
+          for (const round of [1, 2]) {
+            [...order].forEach((id, index) => {
+              data[index]({ id: id + round });
+              const node = nodes.get(id);
+              if (node && node.textContent !== id + round) correct = false;
+            });
+          }
+          return correct;
+        } finally {
+          stops.forEach((stop) => stop());
+          unset(data);
+        }
+      });
+    }
+
+    it("follows a row that moved to another list", () => {
+      const from = reactive([{ id: "a" }, { id: "b" }]);
+      const to = reactive([{ id: "c" }]);
+      const row = html`<p>${from[0].id}</p>`;
+      const stop = render(row, "", false);
+      getValue(to).push(getValue(from).shift());
+      from[0]({ id: "other" });
+      const kept = row.textContent === "a";
+      to[1]({ id: "moved" });
+      const moved = row.textContent === "moved";
+      getValue(to).shift();
+      to[0]({ id: "again" });
+      const condition = kept && moved && row.textContent === "again";
+      stop();
+      unset(from);
+      unset(to);
+      return condition;
+    });
+
+    it("keeps a binding made before a scheduled update of a removed node", async () => {
+      const count = reactive(1);
+      const other = reactive("other");
+      const stopOther = render(html`<i>${other}</i>`, "", false);
+      const stopFirst = render(html`<p>${count}</p>`, "", false);
+      setAsyncUpdate(count, true);
+      count(2);
+      stopFirst();
+      const second = html`<p>${count}</p>`;
+      const stopSecond = render(second, "", false);
+      await sleep(5);
+      count(3);
+      await sleep(5);
+      const condition = second.textContent === "3";
+      setAsyncUpdate(count, false);
+      stopSecond();
+      stopOther();
+      unset(count);
+      unset(other);
+      return condition;
+    });
+
+    it("updates every node when another one is bound during a batch", () => {
+      const count = reactive(1);
+      const first = html`<p>${count}</p>`;
+      const second = html`<b></b>`;
+      const stops = [render(first, "", false), render(second, "", false)];
+      batch(() => {
+        count(2);
+        second.append(html`<i>${count}</i>`);
+      });
+      const condition = first.textContent + second.textContent === "22";
+      stops.forEach((stop) => stop());
+      unset(count);
+      return condition;
+    });
+
+    for (const [kind, change, expected] of [
+      ["reversing", (rows) => rows.toReversed(), "cba"],
+      ["inserting", (rows) => [{ id: "n" }, ...rows], "nabc"],
+    ] as [string, (rows: any[]) => any[], string][]) {
+      it(`keeps the data when ${kind} rows of a positional view`, () => {
+        const root = html`<div></div>`;
+        const stop = render(root, "", false);
+        const data = reactive(["a", "b", "c"].map((id) => ({ id })));
+        view(root, data, (_: any, index: number) =>
+          h("p", null, data[index].id),
+        );
+        const kept = getValue(data)[0];
+        data(change([...getValue(data)]));
+        const condition =
+          root.textContent === expected &&
+          kept.id === "a" &&
+          getValue(data)
+            .map((row: any) => row.id)
+            .join("") === expected;
+        stop();
+        return condition;
+      });
+    }
+
+    for (const [kind, rows, show] of [
+      ["Date", [1, 2, 3].map((time) => new Date(time)), (row) => row.getTime()],
+      [
+        "Map",
+        [1, 2, 3].map((value) => new Map([["v", value]])),
+        (row) => row.get("v"),
+      ],
+      [
+        "mixed",
+        [{ v: 1 }, new Date(2), { v: 3 }],
+        (row) => row.v ?? row.getTime(),
+      ],
+    ] as [string, any[], (row: any) => number][]) {
+      it(`shows replaced ${kind} rows in a positional view`, () => {
+        const root = html`<div></div>`;
+        const stop = render(root, "", false);
+        const data = reactive([rows[0]]);
+        view(root, data, (row: any) => h("p", null, show(row)));
+        let correct = root.textContent === "1";
+        for (const [next, expected] of [
+          [[rows[1]], "2"],
+          [[rows[2], rows[1]], "32"],
+        ] as [any[], string][]) {
+          data(next);
+          correct &&=
+            root.textContent === expected &&
+            getValue(data).map(show).join("") === expected;
+        }
+        stop();
+        return correct;
+      });
+    }
+
+    it("renders replaced class rows again and keeps plain rows in place", () => {
+      class Secret {
+        #value: number;
+        constructor(value: number) {
+          this.#value = value;
+        }
+        read() {
+          return this.#value;
+        }
+      }
+      class Doubled extends Secret {
+        read() {
+          return super.read() * 2;
+        }
+      }
+      const bare = (n: number) => Object.assign(Object.create(null), { n });
+      const root = html`<div></div>`;
+      const stop = render(root, "", false);
+      const data = reactive([new Secret(1)]);
+      view(root, data, (row: any, index: number) =>
+        h("p", null, row.read ? row.read() : data[index].n),
+      );
+      let shown = root.textContent;
+      for (const row of [new Secret(2), new Doubled(3), { n: 4 }]) {
+        data([row]);
+        shown += root.textContent;
+      }
+      const node = root.firstChild;
+      for (const row of [{ n: 5 }, bare(6), bare(7)]) {
+        data([row]);
+        shown += root.textContent;
+      }
+      const kept = root.firstChild === node;
+      stop();
+      return shown === "1264567" && kept;
+    });
+
+    it("keeps the right row bound after a pending promise moved", () => {
+      const data = reactive(["a", "b", "c"].map((id) => ({ id })));
+      const nodes = [0, 1, 2].map((index) => html`<p>${data[index].id}</p>`);
+      const stops = nodes.map((node) => render(node, "", false));
+      data[1](new Promise(() => {}));
+      data[0](null);
+      data[1]({ id: "new" });
+      const condition =
+        nodes.map((node) => node.textContent).join() === "a,b,new";
+      stops.forEach((stop) => stop());
+      unset(data);
+      return condition;
+    });
+
+    it("moves bindings to an object that arrives through a promise", async () => {
+      const state = reactive({ n: 1 });
+      const alias = reactive(getValue(state));
+      const text = html`<p>${state.n}</p>`;
+      const aliased = html`<p>${alias.n}</p>`;
+      const stops = [render(text, "", false), render(aliased, "", false)];
+      state(new Promise(() => {}));
+      state(Promise.resolve({ n: 2 }));
+      await sleep(5);
+      const settled = text.textContent === "2";
+      state.n(3);
+      const updated = text.textContent === "3";
+      state(new Promise(() => {}));
+      state({ n: 4 });
+      const superseded = text.textContent === "4";
+      stops.forEach((stop) => stop());
+      unset(alias);
+      unset(state);
+      return settled && updated && superseded;
+    });
+
+    it("cancels only the superseded assignment of a shared promise", async () => {
+      const state = reactive({ left: { n: 0 }, right: { n: 1 } });
+      const node = html`<p>${state.left.n}:${state.right.n}</p>`;
+      const stop = render(node, "", false);
+      try {
+        const pending = Promise.resolve({ n: 2 });
+        state.left(pending);
+        state.right(pending);
+        state.left({ n: 3 });
+        await pending;
+        return node.textContent === "3:2";
+      } finally {
+        stop();
+        unset(state);
+      }
+    });
+
+    it("keeps an object bound when only a nested reference is unset", () => {
+      const user = reactive({ name: "a" });
+      const app = reactive({ current: getValue(user) });
+      const text = html`<p>${user.name}</p>`;
+      const stop = render(text, "", false);
+      let seen = 0;
+      observe(user.name, () => seen++);
+      unset(app.current);
+      user.name("b");
+      const condition = text.textContent === "b" && seen === 1;
+      stop();
+      unset(app);
+      unset(user);
+      return condition;
+    });
+
+    it("replaces a handler inside a spread object", () => {
+      const calls: string[] = [];
+      const props = reactive({ onclick: () => calls.push("old") });
+      const button = html`<button ${props}>x</button>`;
+      const stop = render(button, "", false);
+      const click = () => button.dispatchEvent(new window.Event("click"));
+      getValue(props).onclick = () => calls.push("new");
+      click();
+      props({ onclick: () => calls.push("object"), title: "added" });
+      click();
+      const condition =
+        calls.join() === "new,object" &&
+        button.getAttribute("title") === "added";
+      stop();
+      unset(props);
+      return condition;
+    });
+
+    it("does not write a field to a binding of the parent with the same name", () => {
+      const state = reactive({ name: "top", user: { name: "a" } });
+      const text = html`<p>${state.name}</p>`;
+      const whole = html`<p>${state.user}</p>`;
+      const nested = html`<p>${state.user.name}</p>`;
+      const nodes = [text, whole, nested];
+      const stops = nodes.map((node) => render(node, "", false));
+      state.user({ name: "b" });
+      const condition =
+        nodes.map((node) => node.textContent).join() === 'top,{"name":"b"},b';
+      stops.forEach((stop) => stop());
+      unset(state);
+      return condition;
+    });
+
+    it("releases cleared and replaced nodes when a cleanup throws", () => {
+      const label = reactive("x");
+      const root = html`<div></div>`;
+      const stop = render(root, "", false);
+      const data = reactive(Array.from({ length: 2000 }, (_, id) => ({ id })));
+      const rows: Element[] = [];
+      view(root, data, (row: any) => {
+        const node = h("p", null, label);
+        if (row.id === 0) onCleanup(fail, node);
+        rows.push(node);
+        return node;
+      });
+      const threw = throws(() => data([1, 2]));
+      const refilled = root.childNodes.length === 2;
+      const cleared = !rows
+        .slice(0, 2000)
+        .some((row) => isBound(row.firstChild));
+
+      const previous = html`<p>${label}</p>`;
+      render(previous, "", false);
+      onCleanup(fail, previous);
+      const next = document.createTextNode("next");
+      const replaced = throws(() => render(next, previous, false));
+      const condition =
+        next.isConnected &&
+        !isBound(previous.firstChild) &&
+        !previous.isConnected;
+      next.remove();
+      stop();
+      unset(label);
+      return threw && refilled && cleared && replaced && condition;
+    });
+
+    it("releases the rows built before a row builder throws", () => {
+      const label = reactive("x");
+      const root = html`<div></div>`;
+      const stop = render(root, "", false);
+      const data = reactive([1]);
+      const rows: Element[] = [];
+      view(root, data, (item: number) => {
+        if (item === 0) fail();
+        const node = h("p", null, label);
+        rows.push(node);
+        return node;
+      });
+      const threw = throws(() => data([1, 2, 3, 0]));
+      const condition =
+        isBound(rows[0].firstChild) &&
+        rows.length === 3 &&
+        !rows.slice(1).some((row) => isBound(row.firstChild));
+      stop();
+      unset(label);
+      return threw && condition;
+    });
+
+    it("runs every cleanup of a node after an onMount disposer throws", () => {
+      let cleaned = 0;
+      const node = html`<p>x</p>`;
+      onMount(() => fail, node);
+      onCleanup(() => cleaned++, node);
+      const stop = render(node, "", false);
+      const threw = throws(stop);
+      // onMount does not run on the server.
+      return threw !== isServerSide() && cleaned === 1;
+    });
+
+    it("keeps later mount setups and their disposers after one throws", () => {
+      if (isServerSide()) return true;
+      const node = html`<p></p>`;
+      let cleaned = 0;
+      onMount(fail, node);
+      onMount(() => () => cleaned++, node);
+      const failed = throws(() => render(node, "", false));
+      render(document.createTextNode("next"), node, false)();
+      return failed && cleaned === 1;
+    });
+
+    it("disposes the other server renders after one cleanup throws", () => {
+      if (!isServerSide()) return true;
+      const nodes = [html`<p>a</p>`, html`<p>b</p>`];
+      onCleanup(fail, nodes[0]);
+      for (const node of nodes) render(node, "", false);
+      const threw = throws(disposeServerRenders);
+      return threw && !nodes.some((node) => node.isConnected);
+    });
+
+    it("releases keyedClass nodes when the selection is unset", () => {
+      const selected = reactive(1);
+      const rowClass = keyedClass(selected, "on");
+      const first = h("p", { class: rowClass(1) });
+      const second = h("p", { class: rowClass(1) });
+      unset(selected);
+      const cleared = !first.hasAttribute("class");
+      Reflect.set(hydro, (selected as any).keys[0], 2);
+      const next = h("p", { class: rowClass(1) });
+      selected(1);
+      const released = ![first, second].some((node) => node.className);
+      discardRenderCandidate(first);
+      discardRenderCandidate(second);
+      selected(2);
+      selected(1);
+      const condition = cleared && released && next.className === "on";
+      discardRenderCandidate(next);
+      unset(selected);
+      return condition;
+    });
+
+    it("keeps authored marker text in a cached template", () => {
+      const row = (value: string) =>
+        html`<p>__hydro0__ ${value} __hydro6__</p>`;
+      return (
+        row("x").textContent === "__hydro0__ x __hydro6__" &&
+        row("y").textContent === "__hydro0__ y __hydro6__"
+      );
     });
   });
 }

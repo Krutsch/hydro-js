@@ -19,6 +19,7 @@ export interface BenchDeps {
 export interface ScenarioResult {
   name: string;
   n: number;
+  samples: number;
   alive: number; // surviving WeakRefs after GC
   limit: number; // allowed survivors (noise budget)
   leaked: boolean; // alive > limit
@@ -92,6 +93,7 @@ export async function runScenarios(deps: BenchDeps): Promise<BenchReport> {
     results.push({
       name,
       n: N,
+      samples: refs.length,
       alive,
       limit,
       leaked: alive > limit,
@@ -337,6 +339,32 @@ export async function runScenarios(deps: BenchDeps): Promise<BenchReport> {
       }
     },
   );
+  retained.length = 0;
+  await scenario("superseded promises release receivers", false, (refs) => {
+    const pending = new Promise<never>(() => {});
+    retained.push(pending);
+    for (let index = 0; index < N; index++) {
+      const state = reactive<{ child: { index: number } | Promise<never> }>({
+        child: { index },
+      });
+      const receiver = getValue(state);
+      refs.push(new WeakRef(receiver));
+      receiver.child = pending;
+      receiver.child = { index: -1 };
+      unset(state);
+    }
+  });
+  retained.length = 0;
+  await scenario("unset releases keyedClass nodes", false, (refs) => {
+    const selection = reactive(0);
+    const rowClass = lib.keyedClass(selection, "selected");
+    retained.push(rowClass);
+    for (let index = 0; index < N; index++) {
+      const row = lib.h("li", { class: rowClass(index) });
+      refs.push(new WeakRef(row));
+    }
+    unset(selection);
+  });
   retained.length = 0;
   await scenario("retained watch stops release callbacks", false, (refs) => {
     for (let index = 0; index < N; index++) {

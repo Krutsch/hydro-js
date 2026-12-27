@@ -47,6 +47,7 @@ export declare let globalSchedule: boolean;
 export declare let reuseElements: boolean;
 export declare const hydroToReactive: WeakMap<hydroObject, any>;
 export declare let reactiveAliases: WeakMap<hydroObject, Map<PropertyKey, reactiveObject<any>>> | undefined;
+type rendererSubscriber = (released?: true) => void;
 export declare function isObject(value: unknown): value is Record<string, any>;
 export declare function isFunction(value: unknown): value is Function;
 export declare function isPromise(value: unknown): value is Promise<any>;
@@ -70,7 +71,7 @@ export declare function getValue<Value>(signal: ReadonlySignal<Value>): Value | 
 export declare function getValue<Value extends object>(signal: Value): Value;
 export declare function rendererSignalKey(signal: ReadableSignal<unknown>): PropertyKey;
 export declare function readRendererSignal(key: PropertyKey): unknown;
-export declare function subscribeRendererSignal(key: PropertyKey, notify: () => void): () => void;
+export declare function subscribeRendererSignal(key: PropertyKey, notify: rendererSubscriber): () => void;
 export declare function watchEffect(fn: Function): () => void;
 type SetRegistry<Key, Value> = {
     get(key: Key): Set<Value> | undefined;

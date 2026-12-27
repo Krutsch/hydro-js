@@ -552,7 +552,8 @@ export function registerTestSuite(
         dispose = hydrate(candidate, host);
         discardRenderCandidate(candidate);
         selected("second");
-        const moved = live.className === "" && candidate.className === "current";
+        const moved =
+          live.className === "" && candidate.className === "current";
         dispose();
         selected("first");
         return moved && live.className === "";
@@ -1224,8 +1225,10 @@ export function registerTestSuite(
         it("updates only matching keys across compiled and h rows, including resets", () => {
           const selected = reactive(0);
           const rowClass = keyedClass(selected, "row active", "row");
-          const template = createCompiledTemplate("<li></li>", (node, key: number) =>
-            bindCompiledValue(node, rowClass(key), "class"),
+          const template = createCompiledTemplate(
+            "<li></li>",
+            (node, key: number) =>
+              bindCompiledValue(node, rowClass(key), "class"),
           );
           const first = template(0);
           const second = h("li", { class: rowClass(1) }) as Element;
@@ -1240,14 +1243,21 @@ export function registerTestSuite(
             if (first.className !== "row active" || second.className !== "row")
               return false;
             selected(1);
-            if (writes.length !== 2 || writes[0] !== first || writes[1] !== second)
+            if (
+              writes.length !== 2 ||
+              writes[0] !== first ||
+              writes[1] !== second
+            )
               return false;
             selected(null);
             if (second.className !== "row") return false;
             selected(2);
             unmount();
             selected(0);
-            return first.getAttribute("class") === "row" && other.className === "row active";
+            return (
+              first.getAttribute("class") === "row" &&
+              other.className === "row active"
+            );
           } finally {
             stops.forEach((stop) => stop());
             unmount();
@@ -1294,8 +1304,10 @@ export function registerTestSuite(
         it("leaves no class attribute on keys with an empty inactive class", () => {
           const selected = reactive(0);
           const rowClass = keyedClass(selected, "danger");
-          const template = createCompiledTemplate("<li></li>", (node, key: number) =>
-            bindCompiledValue(node, rowClass(key), "class"),
+          const template = createCompiledTemplate(
+            "<li></li>",
+            (node, key: number) =>
+              bindCompiledValue(node, rowClass(key), "class"),
           );
           const first = template(0);
           const second = template(1);
@@ -1304,7 +1316,9 @@ export function registerTestSuite(
             if (first.className !== "danger" || second.hasAttribute("class"))
               return false;
             selected(1);
-            return !first.hasAttribute("class") && second.className === "danger";
+            return (
+              !first.hasAttribute("class") && second.className === "danger"
+            );
           } finally {
             unmount();
             unset(selected);
@@ -4552,8 +4566,15 @@ export function registerTestSuite(
       describe("view", () => {
         it("fills empty roots in place without blurring a focused root", () => {
           const host = document.createElement("div");
-          const roots = [document.createElement("ul"), document.createElement("ul")];
-          const order = [document.createElement("p"), ...roots, document.createElement("p")];
+          const roots = [
+            document.createElement("ul"),
+            document.createElement("ul"),
+          ];
+          const order = [
+            document.createElement("p"),
+            ...roots,
+            document.createElement("p"),
+          ];
           roots[1].tabIndex = 0;
           host.append(...order);
           const unmount = render(host, "", false);
@@ -4568,7 +4589,9 @@ export function registerTestSuite(
             return (
               roots[0].textContent === "ab" &&
               roots[1].textContent === "cd" &&
-              Array.from(host.children).every((child, index) => child === order[index]) &&
+              Array.from(host.children).every(
+                (child, index) => child === order[index],
+              ) &&
               document.activeElement === roots[1]
             );
           } finally {
@@ -5454,7 +5477,7 @@ export function registerTestSuite(
           first.textContent === "two" &&
           second.textContent === "two" &&
           repeated.textContent === "two-two" &&
-          duplicate.textContent === "xxx";
+          duplicate.textContent === "__hydro0____hydro0__x";
         unmountFirst();
         unmountSecond();
         unmountRepeated();

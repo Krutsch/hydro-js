@@ -79,7 +79,7 @@ function initialize() {
                 else {
                     let pending = observers.get(handlers);
                     if (!pending)
-                        observers.set(handlers, pending = new Map());
+                        observers.set(handlers, (pending = new Map()));
                     const first = pending.get(handler);
                     pending.set(handler, [value, first ? first[1] : previous]);
                 }
@@ -114,7 +114,7 @@ function trackReads() {
             return;
         let keys = current.dependencies.get(owner);
         if (!keys)
-            current.dependencies.set(owner, keys = new Map());
+            current.dependencies.set(owner, (keys = new Map()));
         if (!keys.has(key)) {
             active = undefined;
             try {
@@ -131,7 +131,10 @@ function flush() {
     const executions = new Map();
     let observerExecutions;
     try {
-        while (derivations.size || observers.size || effects.size || publications?.size) {
+        while (derivations.size ||
+            observers.size ||
+            effects.size ||
+            publications?.size) {
             if (!derivations.size && !observers.size && !effects.size) {
                 const pending = publications;
                 publications = undefined;
@@ -156,7 +159,7 @@ function flush() {
                         handlers.delete(handler);
                         let counts = observerExecutions.get(owner);
                         if (!counts)
-                            observerExecutions.set(owner, counts = new Map());
+                            observerExecutions.set(owner, (counts = new Map()));
                         const count = (counts.get(handler) ?? 0) + 1;
                         counts.set(handler, count);
                         if (count > 100) {
@@ -330,7 +333,7 @@ export function batch(action) {
     setPublicationBatch((owner, key, previous, publish) => {
         let updates = publications.get(owner);
         if (!updates)
-            publications.set(owner, updates = new Map());
+            publications.set(owner, (updates = new Map()));
         const first = updates.get(key);
         updates.set(key, {
             previous: first ? first.previous : previous,

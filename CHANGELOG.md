@@ -21,6 +21,15 @@
 - Stopping observers releases their callbacks, disposing computed values releases their last value (including `null`), and effects clean up when their initial flush fails.
 - Disposing resources releases their loaders and request state. Aborted requests no longer apply late results or errors.
 - `html` renders nullish slots as empty, preserves caller-owned child arrays, and handles empty attribute spreads. It also preserves literal text and slot values that look like internal markers, such as `__hydro1__`.
+- Rows stay bound when they are replaced after array methods, a removed (`null`) item, a filtered copy, or a move to another list.
+- Reordering or inserting existing items in a positional `view()` no longer overwrites their data; the rows are rendered again.
+- Replacing class instances, `Date`, `Map`, and other built-in objects in a positional `view()` renders the new rows instead of keeping old values. Only arrays and plain objects are updated in place.
+- A scheduled update for a removed node no longer drops newer bindings to the same signal, and binding another node during a `batch()` no longer skips the first one.
+- An object that arrives through a promise takes over the bindings and observers of the object it replaced. Overwriting a pending assignment releases its receiver even if the promise never settles.
+- Unsetting a nested reference keeps the object bound while another signal holds it. Replacing a nested object no longer writes its fields to parent bindings with the same name.
+- Handlers inside a spread object can be replaced individually.
+- A throwing lifecycle callback no longer stops the remaining ones or leaks cleared rows, replaced roots, partly built `view()` rows, or server renders. Errors are thrown once the work is done, and a scheduled render can still be unmounted after its `onMount` failed.
+- `unset()` on a `keyedClass()` selection releases its elements.
 
 ### Performance
 
