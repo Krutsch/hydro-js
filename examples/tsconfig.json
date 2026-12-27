@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": ".",
+    "moduleResolution": "bundler",
+    "types": ["node"],
+    "jsx": "react",
+    "jsxFactory": "h",
+    "declaration": false
+  },
+  "include": ["*.ts", "*.tsx"],
+  "exclude": []
+}

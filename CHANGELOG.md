@@ -1,5 +1,94 @@
 # Changelog
 
+## 2.4.0 2026-12-27
+
+### Added
+
+- [`keyedClass()`](README.md#keyedclass) lets one selection control classes across a list in `h()`, JSX, or compiled client templates, with automatic cleanup.
+- [`setTrackNativeEvents(false)`](README.md#settracknativeevents) saves memory by skipping bookkeeping for native event props such as `onclick` in `h()` and compiled templates. Only disable tracking if you use `setReuseElements(false)` and do not hydrate.
+
+### Compatibility
+
+- On an object created with `Object.create(state)`, assigning a non-`null` value to a writable data property defined on reactive `state` now updates `state` itself instead of shadowing the property. Setters are unchanged.
+
+### Fixes
+
+- Swapping, sorting, or sharing reactive objects in an array keeps text, attributes, and two-way inputs bound to the correct positions, including in batches.
+- Assigning a new object to an alias updates its text and attributes even if the original signal was reassigned or unset. Signals sharing an object keep independent nested views, and the object's observers stay active until its last signal is unset.
+- Positional `view()` rebuilds its rows when replacements cannot be updated in place (such as strings, numbers, or `null`) or omit fields. Omitted fields are removed from the data and DOM, and their observers receive `undefined`.
+- With `setReuseElements(false)`, all changed rows render even when the same update appends rows.
+- Shrinking a positional `view()` removes every node belonging to each removed row. Unmounting releases fragment children, bindings, and native listeners even if a cleanup callback throws.
+- Stopping observers releases their callbacks, disposing computed values releases their last value (including `null`), and effects clean up when their initial flush fails.
+- Disposing resources releases their loaders and request state. Aborted requests no longer apply late results or errors.
+- `html` renders nullish slots as empty, preserves caller-owned child arrays, and handles empty attribute spreads. It also preserves literal text and slot values that look like internal markers, such as `__hydro1__`.
+
+### Performance
+
+- Reduce work in DOM diffing, cached `html` templates, view appends, and setup for signals, `ternary` values, observers, and compiled event props. Writes to signals and plain reactive fields avoid an extra Proxy trap.
+- Fill empty view roots (`div`, `ol`, `section`, `table`, `tbody`, `ul`) while briefly detached and omit the `class` attribute for empty `keyedClass()` values. Together these cut 10,000-row creation time by 20 ms (4.7%) in js-framework-benchmark.
+- Store event listeners in one flat record per element, saving about 180 B per row with two `html` event handlers.
+- Split each `html` template once instead of rescanning it for every slot. Templates with several slots in the same text or attribute are 12 to 14% faster, and bundles that use `html` are about 220 B smaller (Brotli).
+
+### Build and Tests
+
+- Use `oxc-minify` to shorten names in `library.min.js` and `library.standalone.min.js`, making both files about 5% smaller (Brotli).
+- Target ES2024 so that newer built-ins unavailable in Node 22 and 24 fail type checking.
+- Add binding and retention regression tests, update the reactive sort fixture, and enable Deno lint for authored sources.
+
+## 2.3.5 2026-12-16
+
+- perf: use the single-argument `createElement()` path in `h()` unless an `is` option is supplied
+- fix: release eagerly constructed renderer children before their parents, including during failed builds, and prevent duplicate disposal when host callbacks unmount
+
+## 2.3.4 2026-12-09
+
+- perf: omit unused `render()` and DOM diffing from bundles; improve tree shaking for lifecycle hooks and dependency tracking
+- perf: reduce signal memory and nested-path allocations
+
+## 2.3.3 2026-12-08
+
+- perf: compare attribute names during hydration without asking the DOM to materialize an `Attr` node for each attribute
+
+## 2.3.2 2026-12-08
+
+- feat: add `hydro-js/reactivity`, a DOM-free entry for the public signal API (`reactive`, `observe`, `unobserve`, `unset`, `getValue`, `ternary`, `watchEffect`, `setAsyncUpdate`, `setGlobalSchedule`, `hydro`). It shares one runtime with `hydro-js`; a bundle that only uses signals is 2.48 KB instead of 8.29 KB gzipped
+- test: run the reactivity entry without a DOM, check that shared exports are identical to the core entry, and include it in `bench:size`
+- build: refresh `dist/library.min.js` and `dist/library.standalone.min.js`, which were stale after the 2.3.1 performance changes
+
+## 2.3.1 2026-12-07
+
+- perf: `hydrate()` walks candidate and server children in place, compares attributes without building name sets, and only consults the custom element registry for hyphenated names and `is` values
+- test: cover hydration mismatch paths for attributes, child counts, merged text, registered custom elements, and template candidates with siblings
+
+## 2.3.0 2026-12-07
+
+- feat: add optional `hydro-js/composition` with dynamically tracked effects, per-run cleanup, read-only computed values, and explicit batching; preserve legacy `watchEffect` behavior
+- feat: add optional `hydro-js/async` read resources with observable state, cancellation, stale-result protection, reload, and disposal
+- feat: add optional `hydro-js/hydrate` for strict candidate adoption, preserving matching server nodes and edited controls with explicit mismatch diagnostics
+- test: cover composition and resource lifetime, hydration ownership and browser control state, and collection with retained disposers; measure optional entries and the complete direct-module graph
+- feat: add the experimental `hydro-js/renderer` entry point for mounting reactive interfaces through custom host adapters, without requiring the DOM
+- feat: extract the shared reactivity runtime so signals can be used across the DOM and custom renderer entry points
+- examples: add Canvas and terminal custom-renderer examples, with TypeScript sources and renderer lifecycle tests
+- feat: ship `dist/library.standalone.min.js`, a self-contained core build that loads in one request without a bundler; `dist/library.min.js` still shares the runtime with the other entries
+- perf: optional composition no longer flushes when no work is queued, allocates no closure per reactive write, and instruments reads only after the first `effect()` or `computed()`
+- test: `bench:size` reports and limits native-ESM import round trips for each direct entry
+
+## 2.2.0 2026-12-07
+
+- feat: add experimental `createCompiledTemplate()` and `bindCompiledValue()` APIs for generated client templates in `hydro-js-integrations`. Factories clone trusted static markup, support a caller-owned Trusted Types policy, and wire known DOM positions without a `view()` reactivity scan
+- test: cover compiled updates and bound row identity, native event validation and cleanup after failed setup, and two-way select initialization
+
+## 2.1.1 2026-12-05
+
+- fix: `h()` and `html` write `draggable` and `spellcheck` values as text (`"true"`/`"false"`) instead of treating them as boolean attributes, and keep `hidden="until-found"` distinct from `hidden=""`
+- fix: `h()` and the `hydro-js/jsx-runtime` `Fragment` flatten nested child arrays at any depth. A plain-object child is no longer expanded to its values when an array sibling is present
+- fix: unmounted two-way controls ignore late events while listener cleanup is pending
+
+## 2.1.0 2026-12-04
+
+- feat: support LinkeDOM for server-side rendering
+- fix: swapping bound keyed rows no longer throws when a swapped row has no previous sibling
+
 ## 2.0.0 2026-12-03
 
 ### Breaking Changes

@@ -39,7 +39,7 @@ const firstPaintTimeout = Number(
 const firstPaintRepeats = Number(process.env.PERF_FIRST_PAINT_REPEATS ?? 3);
 const firstPaintWarmups = Number(process.env.PERF_FIRST_PAINT_WARMUPS ?? 1);
 const minAbsoluteRegressionMs = Number(
-  process.env.PERF_MIN_ABSOLUTE_REGRESSION_MS ?? 50,
+  process.env.PERF_MIN_ABSOLUTE_REGRESSION_MS ?? 1.5,
 );
 
 // `benchmark.perf.js` -> `library.js` touches `window`/`document` at module
@@ -52,12 +52,11 @@ const shimWindow = new Window({ url: "https://localhost:8080" });
 shimWindow.document.write(
   `<!doctype html><html lang="en"><head></head><body></body></html>`,
 );
-// @ts-expect-error - install DOM globals before importing the library
-globalThis.window = shimWindow;
-// @ts-expect-error
-globalThis.document = shimWindow.document;
-// @ts-expect-error
-globalThis.MouseEvent = shimWindow.MouseEvent;
+Object.assign(globalThis, {
+  window: shimWindow,
+  document: shimWindow.document,
+  MouseEvent: shimWindow.MouseEvent,
+});
 await shimWindow.happyDOM.waitUntilComplete();
 
 const {
@@ -300,11 +299,11 @@ try {
     // tolerance catches large regressions, while the absolute floor prevents
     // a small best-sample baseline from flagging ordinary scheduler variance.
     const tolerance =
-      maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 100;
+      maxRegressionPercent !== undefined ? Number(maxRegressionPercent) : 5;
     const firstPaintTolerance =
       maxFirstPaintRegressionPercent !== undefined
         ? Number(maxFirstPaintRegressionPercent)
-        : 25;
+        : 10;
     const diff = baseline
       ? diffPerf(
           report,

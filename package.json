@@ -1,6 +1,6 @@
 {
   "name": "hydro-js",
-  "version": "2.0.0",
+  "version": "2.4.0",
   "description": "A lightweight reactive library",
   "type": "module",
   "main": "./dist/library.js",
@@ -11,9 +11,29 @@
       "types": "./dist/library.d.ts",
       "default": "./dist/library.js"
     },
+    "./reactivity": {
+      "types": "./dist/reactivity.d.ts",
+      "default": "./dist/reactivity.js"
+    },
     "./debug": {
       "types": "./dist/debug.d.ts",
       "default": "./dist/debug.js"
+    },
+    "./renderer": {
+      "types": "./dist/renderer.d.ts",
+      "default": "./dist/renderer.js"
+    },
+    "./composition": {
+      "types": "./dist/composition.d.ts",
+      "default": "./dist/composition.js"
+    },
+    "./async": {
+      "types": "./dist/async.d.ts",
+      "default": "./dist/async.js"
+    },
+    "./hydrate": {
+      "types": "./dist/hydrate.d.ts",
+      "default": "./dist/hydrate.js"
     },
     "./jsx-runtime": {
       "types": "./dist/jsx-runtime.d.ts",
@@ -25,11 +45,11 @@
     }
   },
   "scripts": {
-    "build": "tsc && esbuild dist/library.js --minify --format=esm --outfile=dist/library.min.js",
+    "build": "tsc && node minify.mjs",
     "dev": "concurrently \"serve dist\" \"tsc -w\"",
-    "test": "npm run test:dom && npm run test:browser",
-    "test:dom": "tsc && node dist/testHAPPYDOM.js && node dist/testJSDOM.js",
-    "test:browser": "tsc && wtr src/test.html --node-resolve --coverage --playwright --browsers chromium firefox webkit",
+    "test": "npm run test:dom && tsc -p examples && node --test dist/testReactivity.js dist/testRenderer.js examples/terminal-renderer.test.js && npm run test:browser",
+    "test:dom": "tsc && node dist/testHAPPYDOM.js && node dist/testJSDOM.js && node dist/testLinkeDOM.js",
+    "test:browser": "tsc && tsc -p examples && wtr src/test.html examples/canvas-renderer.test.js --node-resolve --coverage --playwright --browsers chromium firefox webkit",
     "bench": "npm run bench:mem && npm run bench:perf:browser:node && npm run bench:size",
     "bench:mem": "tsc && node dist/benchmark.browser.node.js",
     "bench:perf:browser:node": "tsc && node dist/benchmark.perf.browser.node.js",
@@ -56,11 +76,13 @@
     "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
-    "jsdom": "^31.0.1",
-    "playwright": "^1.65.2",
-    "playwright-core": "^1.65.2",
+    "jsdom": "^31.3.0",
+    "linkedom": "^0.18.15",
+    "oxc-minify": "^0.164.0",
+    "playwright": "^1.66.1",
+    "playwright-core": "^1.66.1",
     "serve": "^14.2.8",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "repository": {
     "type": "git",

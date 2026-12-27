@@ -153,9 +153,8 @@ export interface ScaledInteractionReport {
   pass: boolean;
 }
 
-// A saved perf snapshot for objective before/after comparison. We compare on
-// `minMs` (best sample) because it is by far the most reproducible statistic
-// under GC/scheduler noise – the median swings run-to-run, the min barely moves.
+// Compare saved run medians and require an absolute floor to avoid reacting to
+// outlier samples and ordinary run-to-run noise.
 export interface PerfBaselineEntry {
   impl: ImplName;
   operation: OperationName;
@@ -171,8 +170,8 @@ export interface PerfBaseline {
 export interface PerfDelta {
   impl: ImplName;
   operation: OperationName;
-  beforeMinMs: number;
-  afterMinMs: number;
+  beforeMedianMs: number;
+  afterMedianMs: number;
   deltaPct: number;
   regressed: boolean;
 }
@@ -218,8 +217,8 @@ export interface FirstPaintBaseline {
 
 export interface FirstPaintDelta {
   impl: ImplName;
-  beforeMinMs: number;
-  afterMinMs: number;
+  beforeMedianMs: number;
+  afterMedianMs: number;
   deltaPct: number;
   regressed: boolean;
 }
@@ -813,9 +812,9 @@ export function formatPerfReport(
   report: PerfReport,
   baseline?: PerfBaseline,
   failures: string[] = [],
-  tolerancePct = 15,
-  firstPaintTolerancePct = 25,
-  minAbsoluteRegressionMs = 0.5,
+  tolerancePct = 5,
+  firstPaintTolerancePct = 10,
+  minAbsoluteRegressionMs = 1.5,
 ): string {
   const comparison = baseline
     ? diffPerf(
@@ -839,7 +838,7 @@ export function formatPerfReport(
       7,
     )} ${"median".padStart(9)} ${"min".padStart(9)} ${"spread".padStart(
       7,
-    )} ${"Δmin".padStart(9)}  status`,
+    )} ${"Δmedian".padStart(9)}  status`,
   );
   lines.push("-".repeat(100));
   for (const result of report.results) {
@@ -865,7 +864,7 @@ export function formatPerfReport(
     lines.push("navigation first contentful paint (fresh browser context)");
     lines.push("-".repeat(100));
     lines.push(
-      `${"impl".padEnd(9)} ${"import".padStart(10)} ${"mount".padStart(10)} ${"paint wait".padStart(12)} ${"median FCP".padStart(12)} ${"min FCP".padStart(12)} ${"spread".padStart(9)} ${"Δmin".padStart(11)}  status`,
+      `${"impl".padEnd(9)} ${"import".padStart(10)} ${"mount".padStart(10)} ${"paint wait".padStart(12)} ${"median FCP".padStart(12)} ${"min FCP".padStart(12)} ${"spread".padStart(9)} ${"Δmedian".padStart(11)}  status`,
     );
     for (const result of report.firstPaint.results) {
       const delta = firstPaintByImpl.get(result.impl);
@@ -959,14 +958,13 @@ function indexBaselineCases<Entry>(
   return { before, failures };
 }
 
-// Compare on minMs. A regression only counts when the new best sample is slower
-// than the baseline best by more than `tolerancePct` – below that it is noise.
+// Require both a relative and absolute median increase to avoid flagging noise.
 export function diffPerf(
   report: PerfReport,
   baseline: PerfBaseline,
-  tolerancePct = 15,
-  firstPaintTolerancePct = 25,
-  minAbsoluteRegressionMs = 0.5,
+  tolerancePct = 5,
+  firstPaintTolerancePct = 10,
+  minAbsoluteRegressionMs = 1.5,
 ): {
   deltas: PerfDelta[];
   firstPaintDeltas: FirstPaintDelta[];
@@ -1010,9 +1008,9 @@ export function diffPerf(
   for (const r of report.results) {
     const base = before.get(`${r.impl}|${r.operation}`);
     if (!base) continue;
-    const deltaMs = r.minMs - base.minMs;
-    const deltaPct = base.minMs
-      ? (deltaMs / base.minMs) * 100
+    const deltaMs = r.medianMs - base.medianMs;
+    const deltaPct = base.medianMs
+      ? (deltaMs / base.medianMs) * 100
       : deltaMs > 0
         ? Infinity
         : 0;
@@ -1021,14 +1019,14 @@ export function diffPerf(
     deltas.push({
       impl: r.impl,
       operation: r.operation,
-      beforeMinMs: base.minMs,
-      afterMinMs: r.minMs,
+      beforeMedianMs: base.medianMs,
+      afterMedianMs: r.medianMs,
       deltaPct,
       regressed,
     });
     if (regressed) {
       failures.push(
-        `${r.impl} | ${r.operation} min +${deltaPct.toFixed(
+        `${r.impl} | ${r.operation} median +${deltaPct.toFixed(
           1,
         )}% (> ${tolerancePct}%)`,
       );
@@ -1097,9 +1095,9 @@ export function toFirstPaintBaseline(
 export function diffFirstPaint(
   report: FirstPaintReport,
   baseline: FirstPaintBaseline,
-  tolerancePct = 25,
+  tolerancePct = 10,
 ): { deltas: FirstPaintDelta[]; failures: string[] } {
-  const minAbsoluteRegressionMs = 20;
+  const minAbsoluteRegressionMs = 4;
   const { before, failures } = indexBaselineCases(
     baseline.entries,
     report.results,
@@ -1112,9 +1110,9 @@ export function diffFirstPaint(
     const base = before.get(result.impl);
     if (!base) continue;
 
-    const deltaMs = result.minMs - base.minMs;
-    const deltaPct = base.minMs
-      ? (deltaMs / base.minMs) * 100
+    const deltaMs = result.medianMs - base.medianMs;
+    const deltaPct = base.medianMs
+      ? (deltaMs / base.medianMs) * 100
       : deltaMs > 0
         ? Infinity
         : 0;
@@ -1122,14 +1120,14 @@ export function diffFirstPaint(
       deltaMs > minAbsoluteRegressionMs && deltaPct > tolerancePct;
     deltas.push({
       impl: result.impl,
-      beforeMinMs: base.minMs,
-      afterMinMs: result.minMs,
+      beforeMedianMs: base.medianMs,
+      afterMedianMs: result.medianMs,
       deltaPct,
       regressed,
     });
     if (regressed) {
       failures.push(
-        `${result.impl} | navigation FCP min +${deltaPct.toFixed(
+        `${result.impl} | navigation FCP median +${deltaPct.toFixed(
           1,
         )}% (> ${tolerancePct}%)`,
       );

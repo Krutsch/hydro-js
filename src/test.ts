@@ -1,6 +1,8 @@
 import {
   html,
   h,
+  createCompiledTemplate,
+  bindCompiledValue,
   hydro,
   render,
   setGlobalSchedule,
@@ -14,9 +16,12 @@ import {
   onRender,
   onCleanup,
   onMount,
+  disposeServerRenders,
+  discardRenderCandidate,
   onAttributeChange,
   onTreeChange,
   internals,
+  keyedClass,
   ternary,
   setInsertDiffing,
   $,
@@ -24,9 +29,15 @@ import {
   setAsyncUpdate,
   setReactivity,
   setIgnoreIsConnected,
+  setTrackNativeEvents,
   view,
 } from "./library.js";
 import { registerAdditionalTests } from "./testAdditional.js";
+import { jsx, Fragment } from "./jsx-runtime.js";
+import { batch, computed, effect } from "./composition.js";
+import { createResource } from "./async.js";
+import { hydrate, HydrationMismatchError } from "./hydrate.js";
+import { createRenderer, type RendererHost } from "./renderer.js";
 
 export type TestRunner = {
   runtime: string;
@@ -43,6 +54,31 @@ export function registerTestSuite(
     Array.from(document.body.children).filter(
       (element) => element.localName !== "script",
     ).length;
+  if (runtime !== "browser") {
+    it("serializes reactive server markup and disposes it without client setup", () => {
+      const label = reactive("before");
+      const paragraph = html`<p data-label=${label}>${label}</p>` as Element;
+      let mounted = 0;
+      let cleaned = 0;
+      onMount(() => {
+        mounted++;
+      }, paragraph);
+      onCleanup(() => cleaned++, paragraph);
+      const unmount = render(paragraph, "", false);
+      try {
+        label("after");
+        const serialized =
+          paragraph.outerHTML === '<p data-label="after">after</p>';
+        disposeServerRenders();
+        return (
+          serialized && !paragraph.isConnected && mounted === 0 && cleaned === 1
+        );
+      } finally {
+        unmount();
+        unset(label);
+      }
+    });
+  }
   registerAdditionalTests(
     {
       describe,
@@ -61,6 +97,7 @@ export function registerTestSuite(
       onCleanup,
       onAttributeChange,
       onTreeChange,
+      hydro,
       view,
       internals,
     },
@@ -69,28 +106,1523 @@ export function registerTestSuite(
 
   // --------- TESTS START ------------
 
+  describe("reactive composition", () => {
+    it("does not rerun an effect stopped by its own invalidation cleanup", () => {
+      const source = reactive(0);
+      let runs = 0;
+      let stop = () => {};
+      stop = effect((cleanup) => {
+        getValue(source);
+        runs++;
+        cleanup(() => stop());
+      });
+      try {
+        source(1);
+        source(2);
+        return runs === 1;
+      } finally {
+        stop();
+        unset(source);
+      }
+    });
+
+    it("recollects effect branches, runs cleanup, and does not track writes", () => {
+      const chooseLeft = reactive(true),
+        left = reactive(1),
+        right = reactive(10);
+      const written = reactive(0);
+      const values: number[] = [];
+      let cleanups = 0;
+      const stop = effect((cleanup) => {
+        values.push(getValue(chooseLeft) ? getValue(left) : getValue(right));
+        written(1);
+        cleanup(() => cleanups++);
+      });
+      try {
+        chooseLeft(false);
+        right(11);
+        left(2);
+        written(2);
+        const switched = values.join(",") === "1,10,11" && cleanups === 2;
+        stop();
+        stop();
+        right(12);
+        return switched && values.length === 3 && cleanups === 3;
+      } finally {
+        stop();
+        [chooseLeft, left, right, written].forEach(unset);
+      }
+    });
+
+    it("settles computed diamonds, suppresses equal results, and retains nullable bindings", () => {
+      const source = reactive(1);
+      const first = computed(() => getValue(source) * 2);
+      const second = computed(() => getValue(source) + 1);
+      let calculations = 0;
+      const total = computed(() => {
+        calculations++;
+        return getValue(first)! + getValue(second)!;
+      });
+      const nullable = computed(() => (getValue(source) % 2 ? null : "even"));
+      const values: number[] = [],
+        publications: unknown[] = [];
+      const stop = effect(() => {
+        values.push(getValue(total)!);
+      });
+      const stopObserve = observe(nullable, (value: unknown) =>
+        publications.push(value),
+      );
+      const node = html`<p>${nullable}</p>`;
+      const unmount = render(node, "", false);
+      try {
+        batch(() => {
+          source(2);
+          source(4);
+        });
+        const settled =
+          values.join(",") === "4,13" &&
+          calculations === 2 &&
+          node.textContent === "even";
+        source(6);
+        source(7);
+        const empty = node.textContent === "";
+        source(8);
+        return (
+          settled &&
+          empty &&
+          node.textContent === "even" &&
+          JSON.stringify(publications) === '["even",null,"even"]'
+        );
+      } finally {
+        unmount();
+        stop();
+        stopObserve?.();
+        [total, first, second, nullable].forEach((value) => value.dispose());
+        unset(source);
+      }
+    });
+
+    it("batches observers and DOM publication while reads see current values", () => {
+      const a = reactive(0),
+        b = reactive(0);
+      const sum = computed(() => getValue(a) + getValue(b));
+      const pairs: number[][] = [],
+        notifications: number[] = [];
+      const stop = effect(() => {
+        pairs.push([getValue(a), getValue(b), getValue(sum)!]);
+      });
+      const shared = (value: number) => notifications.push(value);
+      const stopA = observe(a, shared),
+        stopB = observe(b, shared);
+      const node = html`<p data-count="${a}">${a}</p>` as Element;
+      const unmount = render(node, "", false);
+      let writes = 0;
+      const stopWrites = onAttributeChange(() => writes++, node);
+      let immediate = false;
+      try {
+        batch(() => {
+          a(1);
+          batch(() => {
+            a(2);
+            b(3);
+          });
+          immediate = getValue(sum) === 5 && node.textContent === "0";
+        });
+        return (
+          immediate &&
+          JSON.stringify(pairs) === "[[0,0,0],[2,3,5]]" &&
+          notifications.join(",") === "2,3" &&
+          node.textContent === "2" &&
+          node.getAttribute("data-count") === "2" &&
+          writes === 1
+        );
+      } finally {
+        stopWrites();
+        unmount();
+        stop();
+        stopA?.();
+        stopB?.();
+        sum.dispose();
+        [a, b].forEach(unset);
+      }
+    });
+
+    it("restores tracking after failures and flushes writes from a throwing batch", () => {
+      const value = reactive(0);
+      const expected = new Error("expected composition failure");
+      let partialCleanup = 0,
+        executions = 0,
+        observed = 0;
+      try {
+        effect((cleanup) => {
+          getValue(value);
+          executions++;
+          cleanup(() => partialCleanup++);
+          throw expected;
+        });
+        return false;
+      } catch (error) {
+        if (error !== expected) throw error;
+      }
+      const stop = effect(() => {
+        observed = getValue(value);
+      });
+      try {
+        try {
+          batch(() => {
+            value(2);
+            throw expected;
+          });
+          return false;
+        } catch (error) {
+          if (error !== expected) throw error;
+        }
+        return partialCleanup === 1 && executions === 1 && observed === 2;
+      } finally {
+        stop();
+        unset(value);
+      }
+    });
+
+    it("drains writes from DOM notifications and cancels stopped batch observers", () => {
+      const a = reactive(0),
+        b = reactive(0);
+      const values: number[] = [];
+      let notifications = 0;
+      const node = html`<p data-value="${a}"></p>` as Element;
+      const unmount = render(node, "", false);
+      const stopObserve = observe(a, () => notifications++);
+      const stopFirst = observe(a, () => stopSecond?.());
+      const stopSecond = observe(a, () => notifications++);
+      const stopEffect = effect(() => {
+        values.push(getValue(b));
+      });
+      const stopWrites = onAttributeChange(() => b(2), node);
+      try {
+        batch(() => {
+          a(1);
+          stopObserve?.();
+        });
+        return notifications === 0 && values.join(",") === "0,2";
+      } finally {
+        stopWrites();
+        stopObserve?.();
+        stopFirst?.();
+        stopSecond?.();
+        stopEffect();
+        unmount();
+        [a, b].forEach(unset);
+      }
+    });
+
+    it("distinguishes batched observer fan-out from cycles", () => {
+      const source = reactive(0);
+      const inputs = Array.from({ length: 150 }, () => reactive(0));
+      let notifications = 0;
+      const handler = () => notifications++;
+      const stops = inputs.map((input) => observe(input, handler));
+      let runs = 0;
+      const stop = observe(source, () => {
+        if (++runs > 150) throw new Error("Test safety limit");
+        batch(() => source(getValue(source) + 1));
+      });
+      try {
+        batch(() => inputs.forEach((input) => input(1)));
+        if (notifications !== inputs.length) return false;
+        try {
+          batch(() => source(1));
+          return false;
+        } catch (error) {
+          return (
+            error instanceof Error &&
+            error.message.includes("cycle") &&
+            runs < 150
+          );
+        }
+      } finally {
+        stop?.();
+        stops.forEach((stop) => stop?.());
+        inputs.forEach(unset);
+        unset(source);
+      }
+    });
+
+    it("rejects computed writes and stops cyclic effects without retaining subscriptions", () => {
+      const value = reactive(0);
+      const derived = computed(() => getValue(value));
+      let rejected = false,
+        cycles = 0;
+      try {
+        try {
+          Reflect.set(hydro, Reflect.get(derived, "keys")[0], 10);
+        } catch (error) {
+          if (!(error instanceof TypeError)) throw error;
+          rejected = true;
+        }
+        try {
+          effect(() => {
+            const previous = getValue(value);
+            cycles++;
+            value(previous + 1);
+          });
+          return false;
+        } catch (error) {
+          const errors =
+            error instanceof AggregateError ? error.errors : [error];
+          if (
+            !errors.every(
+              (error) =>
+                error instanceof Error && error.message.includes("cycle"),
+            )
+          )
+            throw error;
+        }
+        const before = cycles;
+        value(0);
+        derived.dispose();
+        derived.dispose();
+        return (
+          rejected &&
+          cycles === before &&
+          cycles < 150 &&
+          getValue(derived) === undefined
+        );
+      } finally {
+        derived.dispose();
+        unset(value);
+      }
+    });
+  });
+
+  describe("async resources", () => {
+    it("aborts superseded reads and ignores late successes and failures", async () => {
+      const key = reactive("a");
+      const requests: {
+        key: string;
+        signal: AbortSignal;
+        resolve(value: string): void;
+        reject(error: unknown): void;
+      }[] = [];
+      const resource = createResource(
+        () => getValue(key),
+        (key, { signal }) =>
+          new Promise<string>((resolve, reject) =>
+            requests.push({ key, signal, resolve, reject }),
+          ),
+      );
+      try {
+        await sleep(0);
+        key("b");
+        await sleep(0);
+        requests[1].resolve("B");
+        await sleep(0);
+        requests[0].reject(new Error("obsolete"));
+        await sleep(0);
+        const state = getValue(resource.state);
+        const won =
+          state?.status === "ready" &&
+          state.value === "B" &&
+          requests[0].signal.aborted;
+        key("c");
+        await sleep(0);
+        resource.dispose();
+        requests[2].resolve("C");
+        await sleep(0);
+        return (
+          won &&
+          requests[2].signal.aborted &&
+          getValue(resource.state) === undefined
+        );
+      } finally {
+        resource.dispose();
+        unset(key);
+      }
+    });
+
+    it("keeps previous success on refresh, exposes current errors, and retries", async () => {
+      const key = reactive(1),
+        loaderOnly = reactive(0);
+      const expected = new Error("current failure");
+      expected.name = "AbortError";
+      let calls = 0;
+      const resource = createResource(
+        () => getValue(key),
+        () => {
+          getValue(loaderOnly);
+          if (++calls === 2) throw expected;
+          return calls === 1 ? null : undefined;
+        },
+      );
+      try {
+        await sleep(0);
+        const initial = getValue(resource.state);
+        loaderOnly(1);
+        await sleep(0);
+        const initialCalls = calls;
+        if (
+          initialCalls !== 1 ||
+          initial?.status !== "ready" ||
+          initial.value !== null
+        )
+          return false;
+        resource.reload();
+        const pending = getValue(resource.state);
+        await sleep(0);
+        const failed = getValue(resource.state);
+        resource.reload();
+        await sleep(0);
+        const retried = getValue(resource.state);
+        return (
+          pending?.status === "pending" &&
+          pending.previous?.value === null &&
+          failed?.status === "error" &&
+          failed.error === expected &&
+          failed.previous?.value === null &&
+          retried?.status === "ready" &&
+          retried.value === undefined &&
+          calls === 3
+        );
+      } finally {
+        resource.dispose();
+        [key, loaderOnly].forEach(unset);
+      }
+    });
+
+    it("handles idle sources and source failures without losing ownership", async () => {
+      const key = reactive(0);
+      const expected = new Error("source failure");
+      let calls = 0,
+        aborted = 0;
+      const resource = createResource(
+        () => {
+          const current = getValue(key);
+          if (current < 0) throw expected;
+          return current || undefined;
+        },
+        (_key, { signal }) => {
+          calls++;
+          signal.addEventListener("abort", () => aborted++, { once: true });
+          return new Promise<number>(() => {});
+        },
+      );
+      try {
+        if (getValue(resource.state)?.status !== "idle" || resource.reload())
+          return false;
+        key(-1);
+        const failed = getValue(resource.state);
+        key(1);
+        await sleep(0);
+        key(0);
+        const idle = getValue(resource.state)?.status === "idle";
+        resource.dispose();
+        resource.dispose();
+        let rejected = false;
+        try {
+          resource.reload();
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          rejected = true;
+        }
+        return (
+          failed?.status === "error" &&
+          failed.error === expected &&
+          idle &&
+          rejected &&
+          calls === 1 &&
+          aborted === 1
+        );
+      } finally {
+        resource.dispose();
+        unset(key);
+      }
+    });
+  });
+
+  describe("hydration", () => {
+    it("moves keyed classes to the adopted element and releases them", () => {
+      const selected = reactive("first");
+      const rowClass = keyedClass(selected, "current");
+      const host = document.createElement("div");
+      host.innerHTML = '<p class="current"></p>';
+      document.body.append(host);
+      const live = host.firstElementChild!;
+      const candidate = h("p", { class: rowClass("first") }) as Element;
+      let dispose: (() => void) | undefined;
+      try {
+        dispose = hydrate(candidate, host);
+        discardRenderCandidate(candidate);
+        selected("second");
+        const moved = live.className === "" && candidate.className === "current";
+        dispose();
+        selected("first");
+        return moved && live.className === "";
+      } finally {
+        dispose?.();
+        discardRenderCandidate(candidate);
+        host.remove();
+        unset(selected);
+      }
+    });
+
+    it("validates initial one-way control values while preserving edits", () => {
+      const host = document.createElement("div");
+      host.innerHTML = '<input value="server">';
+      document.body.append(host);
+      const input = host.firstElementChild as HTMLInputElement;
+      const source = reactive("client");
+      const wrong = html`<input value=${source} />` as HTMLInputElement;
+      let candidate: Element | undefined;
+      let dispose: (() => void) | undefined;
+      try {
+        try {
+          dispose = hydrate(wrong, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+        }
+        discardRenderCandidate(wrong);
+        source("server");
+        candidate = html`<input value=${source} />` as HTMLInputElement;
+        input.value = "edited";
+        dispose = hydrate(candidate, host);
+        const preserved = host.firstChild === input && input.value === "edited";
+        source("updated");
+        return (
+          preserved &&
+          input.getAttribute("value") === "updated" &&
+          input.value === "edited"
+        );
+      } finally {
+        dispose?.();
+        discardRenderCandidate(wrong);
+        if (candidate) discardRenderCandidate(candidate);
+        unset(source);
+        host.remove();
+      }
+    });
+
+    it("accepts detached template children but rejects parented and shadow candidates", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>server</p>";
+      const original = host.firstChild;
+      const parent = document.createElement("div");
+      parent.innerHTML = "<p>server</p>";
+      const shadow = document
+        .createElement("div")
+        .attachShadow({ mode: "open" });
+      shadow.innerHTML = "<p>server</p>";
+      for (const candidate of [
+        parent.firstElementChild!,
+        shadow,
+        shadow.firstElementChild!,
+      ]) {
+        try {
+          hydrate(candidate, host)();
+          return false;
+        } catch (error) {
+          if (!(error instanceof TypeError)) throw error;
+        }
+      }
+      const template = document.createElement("template");
+      template.innerHTML = "<p>server</p>";
+      const dispose = hydrate(template.content.firstElementChild!, host);
+      try {
+        return host.firstChild === original;
+      } finally {
+        dispose();
+      }
+    });
+
+    it("reports attribute, child, and registered element mismatches by path", () => {
+      const name = "hydro-hydration-registered";
+      if (!window.customElements.get(name)) {
+        window.customElements.define(name, class extends window.HTMLElement {});
+      }
+      const host = document.createElement("div");
+      document.body.append(host);
+      const merged = document.createElement("p");
+      merged.append("a", "0", document.createElement("b"));
+      const cases: [string, string | Element][] = [
+        ['<p class="a" title="server"></p>', '<p class="a"></p>'],
+        ['<p class="a"></p>', '<p title="client" class="a"></p>'],
+        [
+          '<form title="server"><input name="getAttributeNames"></form>',
+          '<form><input name="getAttributeNames"></form>',
+        ],
+        ["<p><b></b></p>", "<p><b></b><i></i></p>"],
+        ["<p><b></b><i></i></p>", "<p><b></b></p>"],
+        ["<p>a0<i></i></p>", merged],
+        [`<${name}></${name}>`, `<${name}></${name}>`],
+        [`<p is="${name}"></p>`, `<p is="${name}"></p>`],
+      ];
+      const reasons: string[] = [];
+      try {
+        for (const [server, client] of cases) {
+          host.innerHTML = server;
+          const template = document.createElement("template");
+          if (typeof client === "string") template.innerHTML = client;
+          try {
+            hydrate(
+              typeof client === "string"
+                ? template.content.firstElementChild!
+                : client,
+              host,
+            )();
+            reasons.push("hydrated");
+          } catch (error) {
+            if (!(error instanceof HydrationMismatchError)) throw error;
+            reasons.push(error.message.replace("Hydration mismatch at ", ""));
+          }
+        }
+        const registered =
+          "templates, shadow roots, and registered custom elements require an adapter";
+        host.innerHTML = "<p>server</p>";
+        const original = host.firstChild;
+        const template = document.createElement("template");
+        template.innerHTML = "<p>server</p><p>sibling</p>";
+        const dispose = hydrate(template.content.firstElementChild!, host);
+        const adopted =
+          host.firstChild === original && host.childNodes.length === 1;
+        dispose();
+        return (
+          reasons.join("\n") ===
+            [
+              "<div>[0]@title: attribute differs",
+              "<div>[0]@title: attribute differs",
+              "<div>[0]@title: attribute differs",
+              "<div>[0][1]: server child is missing",
+              "<div>[0]: unexpected server children",
+              "<div>[0][2]: element name or namespace differs",
+              `<div>[0]: ${registered}`,
+              `<div>[0]: ${registered}`,
+            ].join("\n") && adopted
+        );
+      } finally {
+        host.remove();
+      }
+    });
+
+    it("adopts compiled bindings, native handlers, and two-way ownership onto server nodes", () => {
+      const host = document.createElement("div");
+      host.innerHTML =
+        '<section><button>0</button><input value="Original"></section>';
+      document.body.append(host);
+      const root = host.firstElementChild!,
+        button = host.querySelector("button")!;
+      const text = button.firstChild,
+        input = host.querySelector("input")!;
+      const count = reactive<number>(0),
+        name = reactive<string>("Original");
+      let cleanups = 0,
+        mounted: Element | undefined;
+      const template = createCompiledTemplate(
+        "<section><button> </button><input></section>",
+        (node) => {
+          bindCompiledValue(node.firstChild!.firstChild as Text, count);
+          bindCompiledValue(
+            node.firstChild as Element,
+            () => count(getValue(count) + 1),
+            "onclick",
+          );
+          bindCompiledValue(node.lastChild as Element, name, "two-way");
+          onMount((committed) => {
+            mounted = committed;
+          }, node);
+          onCleanup(() => cleanups++, node);
+        },
+      );
+      const candidate = template(undefined);
+      let dispose: (() => void) | undefined;
+      try {
+        dispose = hydrate(candidate, host);
+        discardRenderCandidate(candidate);
+        button.dispatchEvent(new window.Event("click"));
+        input.value = "Typed";
+        input.dispatchEvent(new window.Event("input"));
+        const adopted =
+          host.firstElementChild === root &&
+          button.firstChild === text &&
+          button.textContent === "1" &&
+          getValue(name) === "Typed" &&
+          (runtime !== "browser" || mounted === root);
+        dispose();
+        dispose();
+        button.dispatchEvent(new window.Event("click"));
+        input.value = "Late";
+        input.dispatchEvent(new window.Event("input"));
+        return (
+          adopted &&
+          getValue(count) === 1 &&
+          getValue(name) === "Typed" &&
+          cleanups === 1 &&
+          host.childNodes.length === 0
+        );
+      } finally {
+        dispose?.();
+        discardRenderCandidate(candidate);
+        host.remove();
+        [count, name].forEach(unset);
+      }
+    });
+
+    it("reconstructs serialized text boundaries and disposes islands independently", () => {
+      const first = document.createElement("div"),
+        second = document.createElement("div");
+      first.innerHTML = "<p>left0right</p>";
+      second.innerHTML = "<p></p>";
+      document.body.append(first, second);
+      const original = first.firstChild!.firstChild;
+      const count = reactive(0),
+        label = reactive("");
+      const candidate = h("p", null, "left", count, "right") as Element;
+      const empty = h("p", null, label) as Element;
+      const stopFirst = hydrate(candidate, first),
+        stopSecond = hydrate(empty, second);
+      try {
+        count(2);
+        label("ready");
+        const updated =
+          first.firstChild!.firstChild === original &&
+          first.textContent === "left2right" &&
+          second.textContent === "ready";
+        stopFirst();
+        label("independent");
+        return (
+          updated &&
+          first.childNodes.length === 0 &&
+          second.textContent === "independent"
+        );
+      } finally {
+        stopFirst();
+        stopSecond();
+        first.remove();
+        second.remove();
+        [count, label].forEach(unset);
+      }
+    });
+
+    it("validates the entire island before splitting text or moving ownership", () => {
+      const host = document.createElement("div");
+      host.innerHTML =
+        "<section><p>left0right</p><aside>server</aside></section>";
+      document.body.append(host);
+      const original = host.firstChild,
+        text = host.querySelector("p")!.firstChild;
+      const before = host.innerHTML;
+      const count = reactive(0);
+      const candidate = h(
+        "section",
+        null,
+        h("p", null, "left", count, "right"),
+        h("aside", null, "client"),
+      ) as Element;
+      let cleanups = 0;
+      onCleanup(() => cleanups++, candidate);
+      try {
+        try {
+          hydrate(candidate, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+        }
+        const unchanged =
+          host.innerHTML === before &&
+          host.firstChild === original &&
+          host.querySelector("p")!.firstChild === text &&
+          cleanups === 0;
+        discardRenderCandidate(candidate);
+        return unchanged && cleanups === 1;
+      } finally {
+        discardRenderCandidate(candidate);
+        host.remove();
+        unset(count);
+      }
+    });
+
+    it("rejects repeated activation and initialized views without duplicate listeners", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<button>press</button>";
+      document.body.append(host);
+      let clicks = 0;
+      const candidate = h(
+        "button",
+        { onclick: () => clicks++ },
+        "press",
+      ) as Element;
+      const second = h(
+        "button",
+        { onclick: () => clicks++ },
+        "press",
+      ) as Element;
+      const dispose = hydrate(candidate, host);
+      const viewHost = document.createElement("div");
+      viewHost.innerHTML = "<section><p>row</p></section>";
+      document.body.append(viewHost);
+      const rows = reactive(["row"]);
+      const viewCandidate = h("section", null) as Element;
+      view(viewCandidate, rows, (value) => h("p", null, value));
+      try {
+        try {
+          hydrate(second, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes("already"))
+            throw error;
+        }
+        host.firstElementChild!.dispatchEvent(new window.Event("click"));
+        try {
+          hydrate(viewCandidate, viewHost);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+        }
+        return (
+          clicks === 1 && viewHost.innerHTML === "<section><p>row</p></section>"
+        );
+      } finally {
+        dispose();
+        discardRenderCandidate(second);
+        discardRenderCandidate(viewCandidate);
+        unset(rows);
+        host.remove();
+        viewHost.remove();
+      }
+    });
+
+    it("cleans a failed activation without removing the server tree", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<button>0</button>";
+      document.body.append(host);
+      const original = host.firstChild;
+      const count = reactive(0);
+      const expected = new Error("failed hydration setup");
+      let cleanups = 0;
+      const candidate = h(
+        "button",
+        { onclick: () => count(1) },
+        count,
+      ) as Element;
+      onRender(() => {
+        throw expected;
+      }, candidate);
+      onCleanup(() => cleanups++, candidate);
+      try {
+        try {
+          hydrate(candidate, host);
+          return false;
+        } catch (error) {
+          if (error !== expected) throw error;
+        }
+        host.firstElementChild!.dispatchEvent(new window.Event("click"));
+        const released = getValue(count) === 0;
+        count(2);
+        return (
+          released &&
+          cleanups === 1 &&
+          host.firstChild === original &&
+          host.textContent === "0"
+        );
+      } finally {
+        discardRenderCandidate(candidate);
+        host.remove();
+        unset(count);
+      }
+    });
+
+    it("transfers fragment lifecycle ownership without retaining the discarded candidate", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>0</p><p>tail</p>";
+      document.body.append(host);
+      const count = reactive(0);
+      const candidate = h(
+        { children: [h("p", null, count), h("p", null, "tail")] },
+        null,
+      ) as DocumentFragment;
+      let cleanups = 0;
+      onCleanup(() => cleanups++, candidate);
+      const dispose = hydrate(candidate, host);
+      try {
+        discardRenderCandidate(candidate);
+        const retained = cleanups === 0;
+        count(2);
+        const updated = host.textContent === "2tail";
+        dispose();
+        dispose();
+        return (
+          retained && updated && cleanups === 1 && host.childNodes.length === 0
+        );
+      } finally {
+        dispose();
+        host.remove();
+        unset(count);
+      }
+    });
+
+    if (runtime === "browser") {
+      it("preserves edited controls, focus, selection, and disclosure state with default scheduling", async () => {
+        setGlobalSchedule(true);
+        const host = document.createElement("div");
+        host.innerHTML = `<section>
+          <input value="Original">
+          <input type="checkbox">
+          <select multiple>
+            <option value="a" selected>A</option>
+            <option value="b">B</option>
+          </select>
+          <textarea>Original</textarea>
+          <details><summary>More</summary></details>
+          <button>0</button>
+        </section>`;
+        document.body.append(host);
+        const input = host.querySelector("input")!,
+          checkbox = host.querySelector<HTMLInputElement>('[type="checkbox"]')!;
+        const select = host.querySelector("select")!,
+          textarea = host.querySelector("textarea")!;
+        const details = host.querySelector("details")!,
+          button = host.querySelector("button")!;
+        const originals = Array.from(host.querySelectorAll("*"));
+        input.value = "Edited";
+        input.focus();
+        input.setSelectionRange(1, 4);
+        checkbox.checked = true;
+        select.options[0].selected = false;
+        select.options[1].selected = true;
+        textarea.value = "Notes";
+        details.open = true;
+        const name = reactive<string>("Original"),
+          checked = reactive<boolean>(false);
+        const selected = reactive(["a"]),
+          notes = reactive<string>("Original"),
+          count = reactive<number>(0);
+        const candidate = html`<section>
+          <input two-way=${name} />
+          <input type="checkbox" two-way=${checked} />
+          <select multiple two-way=${selected}>
+            <option value="a">A</option>
+            <option value="b">B</option>
+          </select>
+          <textarea two-way=${notes}></textarea>
+          <details><summary>More</summary></details>
+          <button onclick=${() => count(getValue(count) + 1)}>${count}</button>
+        </section>` as Element;
+        let dispose: (() => void) | undefined;
+        try {
+          dispose = hydrate(candidate, host);
+          await sleep(30);
+          const retained = originals.every(
+            (node, at) => host.querySelectorAll("*")[at] === node,
+          );
+          const preserved =
+            document.activeElement === input &&
+            input.value === "Edited" &&
+            input.selectionStart === 1 &&
+            input.selectionEnd === 4 &&
+            checkbox.checked &&
+            select.options[1].selected &&
+            !select.options[0].selected &&
+            textarea.value === "Notes" &&
+            details.open &&
+            getValue(name) === "Edited" &&
+            getValue(checked) === true &&
+            getValue(selected).join(",") === "b" &&
+            getValue(notes) === "Notes";
+          button.click();
+          await sleep(30);
+          const updated = getValue(count) === 1 && button.textContent === "1";
+          dispose();
+          input.value = "Late";
+          input.dispatchEvent(new window.Event("input"));
+          button.click();
+          await sleep(30);
+          return (
+            retained &&
+            preserved &&
+            updated &&
+            getValue(name) === "Edited" &&
+            getValue(count) === 1 &&
+            host.childNodes.length === 0
+          );
+        } finally {
+          dispose?.();
+          discardRenderCandidate(candidate);
+          host.remove();
+          [name, checked, selected, notes, count].forEach(unset);
+          setGlobalSchedule(false);
+        }
+      });
+
+      it("composes hydration, computed resources, batching, effects, and a custom renderer", async () => {
+        setGlobalSchedule(true);
+        const host = document.createElement("div");
+        host.innerHTML = `<section>
+          <input value="server">
+          <button>go</button>
+          <output>idle</output>
+        </section>`;
+        document.body.append(host);
+        const section = host.firstElementChild!;
+        const input = host.querySelector("input")!;
+        const button = host.querySelector("button")!;
+        const output = host.querySelector("output")!;
+        input.value = "typed";
+        input.focus();
+        input.setSelectionRange(1, 3);
+
+        const query = reactive<string | undefined>(undefined);
+        const clicks = reactive<number>(0);
+        const key = computed(() => getValue(query)?.toUpperCase());
+        const requests: {
+          key: string;
+          signal: AbortSignal;
+          resolve(value: string): void;
+        }[] = [];
+        const resource = createResource(
+          () => getValue(key),
+          (requestKey, { signal }) =>
+            new Promise<string>((resolve) =>
+              requests.push({ key: requestKey, signal, resolve }),
+            ),
+        );
+        const display = computed(() => {
+          const state = getValue(resource.state);
+          if (!state || state.status === "idle") return "idle";
+          if (state.status === "pending") {
+            return `pending:${getValue(key) ?? ""}`;
+          }
+          return state.status === "ready"
+            ? `ready:${state.value}`
+            : `error:${String(state.error)}`;
+        });
+        const events: string[] = [];
+        let cleanups = 0;
+        const stopEffect = effect((onCleanup) => {
+          events.push(getValue(display) ?? "undefined");
+          onCleanup(() => cleanups++);
+        });
+        const candidate = html`<section>
+          <input value=${query} two-way=${query} />
+          <button onclick=${() => clicks(getValue(clicks) + 1)}>go</button>
+          <output>${display}</output>
+        </section>` as HTMLElement;
+        const rendererRoot = document.createElement("div");
+        document.body.append(rendererRoot);
+        const rendererHost: RendererHost<
+          HTMLElement,
+          HTMLElement,
+          Text,
+          Comment
+        > = {
+          createElement: (tag) => document.createElement(tag),
+          createText: (value) => document.createTextNode(value),
+          createAnchor: () => document.createComment(""),
+          insert: (parent, node, before) => parent.insertBefore(node, before),
+          remove: (parent, node) => parent.removeChild(node),
+          setText: (node, value) => {
+            node.nodeValue = value;
+          },
+          patchProp: (node, name, _previous, next) => {
+            if (next === undefined) node.removeAttribute(name);
+            else node.setAttribute(name, String(next));
+          },
+        };
+        const renderer = createRenderer(rendererHost);
+        let disposeHydration: (() => void) | undefined;
+        let unmountRenderer: (() => void) | undefined;
+        try {
+          disposeHydration = hydrate(candidate, host);
+          unmountRenderer = renderer.mount(rendererRoot, () =>
+            renderer.bind(display, (value) => value ?? "undefined"),
+          );
+          await sleep(30);
+          const adopted =
+            host.firstElementChild === section &&
+            host.querySelector("input") === input &&
+            document.activeElement === input &&
+            input.selectionStart === 1 &&
+            input.selectionEnd === 3 &&
+            getValue(query) === "typed" &&
+            getValue(key) === "TYPED" &&
+            requests.length === 1 &&
+            requests[0].key === "TYPED" &&
+            output.textContent === "pending:TYPED" &&
+            rendererRoot.textContent === "pending:TYPED";
+
+          const beforeBatch = output.textContent;
+          let deferredPublication = false;
+          batch(() => {
+            query("discarded");
+            query("one");
+            deferredPublication = output.textContent === beforeBatch;
+          });
+          await sleep(30);
+          const batched =
+            deferredPublication &&
+            getValue(key) === "ONE" &&
+            requests.length === 2 &&
+            requests[0].signal.aborted &&
+            requests[1].key === "ONE" &&
+            output.textContent === "pending:ONE" &&
+            rendererRoot.textContent === "pending:ONE";
+
+          query("two");
+          button.click();
+          await sleep(30);
+          const latest = requests[2];
+          const superseded =
+            requests.length === 3 &&
+            requests[1].signal.aborted &&
+            latest.key === "TWO" &&
+            getValue(clicks) === 1;
+          latest.resolve("fresh");
+          await sleep(30);
+          requests[0].resolve("stale");
+          requests[1].resolve("stale");
+          await sleep(30);
+          const current =
+            getValue(resource.state)?.status === "ready" &&
+            output.textContent === "ready:fresh" &&
+            rendererRoot.textContent === "ready:fresh" &&
+            events.includes("ready:fresh");
+
+          disposeHydration();
+          unmountRenderer();
+          stopEffect();
+          resource.dispose();
+          display.dispose();
+          key.dispose();
+          return (
+            adopted &&
+            batched &&
+            superseded &&
+            current &&
+            requests[2].signal.aborted &&
+            cleanups >= 2 &&
+            getValue(resource.state) === undefined &&
+            host.childNodes.length === 0 &&
+            rendererRoot.childNodes.length === 0
+          );
+        } finally {
+          disposeHydration?.();
+          unmountRenderer?.();
+          stopEffect();
+          resource.dispose();
+          display.dispose();
+          key.dispose();
+          unset(query);
+          unset(clicks);
+          host.remove();
+          rendererRoot.remove();
+          setGlobalSchedule(false);
+        }
+      });
+    }
+  });
+
   describe("library", () => {
     describe("functions", () => {
+      describe("keyedClass", () => {
+        it("updates only matching keys across compiled and h rows, including resets", () => {
+          const selected = reactive(0);
+          const rowClass = keyedClass(selected, "row active", "row");
+          const template = createCompiledTemplate("<li></li>", (node, key: number) =>
+            bindCompiledValue(node, rowClass(key), "class"),
+          );
+          const first = template(0);
+          const second = h("li", { class: rowClass(1) }) as Element;
+          const other = template(2);
+          const list = h("ul", null, first, second, other);
+          const unmount = render(list, "", false);
+          const writes: Element[] = [];
+          const stops = [first, second, other].map((node) =>
+            onAttributeChange(() => writes.push(node), node),
+          );
+          try {
+            if (first.className !== "row active" || second.className !== "row")
+              return false;
+            selected(1);
+            if (writes.length !== 2 || writes[0] !== first || writes[1] !== second)
+              return false;
+            selected(null);
+            if (second.className !== "row") return false;
+            selected(2);
+            unmount();
+            selected(0);
+            return first.getAttribute("class") === "row" && other.className === "row active";
+          } finally {
+            stops.forEach((stop) => stop());
+            unmount();
+            unset(selected);
+          }
+        });
+
+        it("keeps a live key when another candidate is discarded or setup fails", () => {
+          const selected = reactive("none");
+          const binding = keyedClass(selected, "active")("item");
+          const live = h("div", { class: binding }) as Element;
+          const unmount = render(live, "", false);
+          const abandoned = h("div", { class: binding }) as Element;
+          let failed: Element | undefined;
+          const template = createCompiledTemplate("<div></div>", (node) => {
+            failed = node;
+            bindCompiledValue(node, binding, "class");
+            bindCompiledValue(node, false, "onclick");
+          });
+          try {
+            selected("item");
+            if (live.className !== "active" || abandoned.className !== "active")
+              return false;
+            discardRenderCandidate(abandoned);
+            try {
+              template(undefined);
+              return false;
+            } catch (error) {
+              if (!(error instanceof TypeError)) throw error;
+            }
+            selected("none");
+            return (
+              !live.hasAttribute("class") &&
+              abandoned.className === "active" &&
+              failed?.className === "active"
+            );
+          } finally {
+            discardRenderCandidate(abandoned);
+            unmount();
+            unset(selected);
+          }
+        });
+
+        it("leaves no class attribute on keys with an empty inactive class", () => {
+          const selected = reactive(0);
+          const rowClass = keyedClass(selected, "danger");
+          const template = createCompiledTemplate("<li></li>", (node, key: number) =>
+            bindCompiledValue(node, rowClass(key), "class"),
+          );
+          const first = template(0);
+          const second = template(1);
+          const unmount = render(h("ul", null, first, second), "", false);
+          try {
+            if (first.className !== "danger" || second.hasAttribute("class"))
+              return false;
+            selected(1);
+            return !first.hasAttribute("class") && second.className === "danger";
+          } finally {
+            unmount();
+            unset(selected);
+          }
+        });
+      });
+
+      describe("compiled templates", () => {
+        it("rejects reactive and unknown native event props without writing attributes", () => {
+          const label = reactive("data only");
+          const button = document.createElement("button");
+          const invalid: [unknown, string][] = [
+            [label, "onclick"],
+            [() => {}, "ONCLICK"],
+            [() => {}, "onhydrotest"],
+          ];
+          try {
+            for (const [value, name] of invalid) {
+              try {
+                bindCompiledValue(button, value, name);
+                return false;
+              } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+              }
+            }
+            return button.getAttributeNames().length === 0;
+          } finally {
+            unset(label);
+          }
+        });
+
+        it("installs native event props without ownership records when tracking is off", () => {
+          let clicks = 0;
+          const onclick = () => clicks++;
+          const template = createCompiledTemplate("<button></button>", (root) =>
+            bindCompiledValue(root, onclick, "onclick"),
+          );
+          const tracked = template(undefined);
+          setTrackNativeEvents(false);
+          try {
+            const compiled = template(undefined) as HTMLButtonElement;
+            const element = h("button", { onclick }) as HTMLButtonElement;
+            compiled.click();
+            element.click();
+            return (
+              internals.hydration.hasOwnership(tracked) &&
+              !internals.hydration.hasOwnership(compiled) &&
+              !internals.hydration.hasOwnership(element) &&
+              clicks === 2
+            );
+          } finally {
+            setTrackNativeEvents(true);
+          }
+        });
+
+        it("keeps reactive named values from writing other attributes", () => {
+          const value = reactive<unknown>({
+            onclick: "data only",
+            title: "other",
+          });
+          const template = createCompiledTemplate(
+            '<button title="static">Test</button>',
+            (root) => bindCompiledValue(root, value, "data-value"),
+          );
+          const button = template(undefined);
+          const unmount = render(button, "", false);
+          const isScoped = () =>
+            !button.hasAttribute("onclick") &&
+            button.getAttribute("title") === "static";
+          try {
+            const initialized =
+              isScoped() && !button.hasAttribute("data-value");
+            value("first");
+            const updated = button.getAttribute("data-value") === "first";
+            value({ onclick: "data only", title: "other" });
+            const ignored = isScoped() && !button.hasAttribute("data-value");
+            value("second");
+            return (
+              initialized &&
+              updated &&
+              ignored &&
+              isScoped() &&
+              button.getAttribute("data-value") === "second"
+            );
+          } finally {
+            unmount();
+            unset(value);
+          }
+        });
+
+        it("binds reactive text, attributes and native events, then cleans up bindings", () => {
+          const label = reactive("before");
+          const className = reactive("");
+          let clicks = 0;
+          const template = createCompiledTemplate(
+            '<button type="button"> </button>',
+            (root, text: typeof label) => {
+              bindCompiledValue(root, className, "class");
+              bindCompiledValue(root.firstChild as Text, text);
+              bindCompiledValue(
+                root,
+                () => {
+                  clicks++;
+                  return false;
+                },
+                "onclick",
+              );
+            },
+          );
+          const button = template(label) as HTMLButtonElement;
+          const unmount = render(button, "", false);
+          try {
+            label("after <&>");
+            className("active");
+            button.click();
+            const updated =
+              button.textContent === "after <&>" &&
+              button.className === "active" &&
+              clicks === 1;
+            unmount();
+            label("detached");
+            return (
+              updated && clicks === 1 && button.textContent === "after <&>"
+            );
+          } finally {
+            unmount();
+            unset(label);
+            unset(className);
+          }
+        });
+
+        it("preserves bound row identity through swaps, updates and removals", () => {
+          setReuseElements(false);
+          const data = reactive([
+            { id: 1, label: "one" },
+            { id: 2, label: "two" },
+          ]);
+          const table = h("table", null, h("tbody", null)) as HTMLTableElement;
+          const tbody = table.firstChild as Element;
+          const template = createCompiledTemplate(
+            "<tr><td> </td></tr>",
+            (root, row: (typeof data)[number]) => {
+              bindCompiledValue(root, row, "bind");
+              bindCompiledValue(root.firstChild!.firstChild as Text, row.label);
+              bindCompiledValue(root, row.id, "data-id");
+            },
+          );
+          const unmount = render(table, "", false);
+          try {
+            view(tbody, data, (_item, index) => template(data[index]));
+            const first = tbody.firstChild;
+            const second = tbody.lastChild;
+            data((rows: typeof data) => {
+              [rows[0], rows[1]] = [rows[1], rows[0]];
+            });
+            data[0].label("updated");
+            data[0].id(3);
+            const swapped =
+              tbody.firstChild === second &&
+              tbody.lastChild === first &&
+              second!.textContent === "updated" &&
+              (second as Element).getAttribute("data-id") === "3";
+            data[1](null);
+            return (
+              swapped && tbody.children.length === 1 && !first!.isConnected
+            );
+          } finally {
+            unmount();
+            unset(data);
+            setReuseElements(true);
+          }
+        });
+
+        it("removes all bound elements after adopting their owner", () => {
+          const owner = reactive({ label: "one" });
+          const template = createCompiledTemplate("<p> </p>", (root) => {
+            bindCompiledValue(root, owner, "bind");
+            bindCompiledValue(root.firstChild as Text, owner.label);
+          });
+          const first = template(undefined);
+          const second = template(undefined);
+          const unmountFirst = render(first, "", false);
+          const unmountSecond = render(second, "", false);
+          try {
+            owner({ label: "adopted" });
+            const adopted =
+              first.textContent === "adopted" &&
+              second.textContent === "adopted";
+            unset(owner);
+            return adopted && !first.isConnected && !second.isConnected;
+          } finally {
+            unmountFirst();
+            unmountSecond();
+            unset(owner);
+          }
+        });
+
+        it("initializes a compiled select after its options are wired", () => {
+          const selected = reactive("chosen");
+          const optionValue = reactive("chosen");
+          const option = createCompiledTemplate(
+            "<option>Chosen</option>",
+            (root) => bindCompiledValue(root, optionValue, "value"),
+          );
+          const template = createCompiledTemplate(
+            '<select><option value="other">Other</option></select>',
+            (root) => {
+              bindCompiledValue(root, selected, "two-way");
+              root.appendChild(option(undefined));
+            },
+          );
+          const select = template(undefined) as HTMLSelectElement;
+          const unmount = render(select, "", false);
+          try {
+            const initialized = select.value === "chosen";
+            selected("other");
+            const updated = select.value === "other";
+            select.value = "chosen";
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+            return (
+              !select.hasAttribute("two-way") &&
+              initialized &&
+              updated &&
+              getValue(selected) === "chosen"
+            );
+          } finally {
+            unmount();
+            unset(selected);
+            unset(optionValue);
+          }
+        });
+
+        it("does not add the two-way marker to compiled inputs", () => {
+          const text = reactive<string>("before");
+          const template = createCompiledTemplate("<input>", (root) =>
+            bindCompiledValue(root, text, "two-way"),
+          );
+          const input = template(undefined) as HTMLInputElement;
+          const unmount = render(input, "", false);
+          try {
+            input.value = "typed";
+            input.dispatchEvent(new window.Event("input", { bubbles: true }));
+            return (
+              !input.hasAttribute("two-way") &&
+              input.value === "typed" &&
+              getValue(text) === "typed"
+            );
+          } finally {
+            unmount();
+            unset(text);
+          }
+        });
+
+        it("disposes partial bindings when template setup throws", () => {
+          const label = reactive("before");
+          let abandonedRoot: HTMLElement | undefined;
+          let abandonedButton: HTMLButtonElement | undefined;
+          let abandoned: Text | undefined;
+          let clicks = 0;
+          const handleClick = () => {
+            clicks++;
+          };
+          const template = createCompiledTemplate(
+            '<section><button type="button"> </button></section>',
+            (root) => {
+              abandonedRoot = root as HTMLElement;
+              abandonedButton = root.firstChild as HTMLButtonElement;
+              abandoned = abandonedButton.firstChild as Text;
+              bindCompiledValue(abandoned, label);
+              bindCompiledValue(root, handleClick, "onclick");
+              bindCompiledValue(abandonedButton, handleClick, "onclick");
+              bindCompiledValue(root, 0, "bind");
+            },
+          );
+          try {
+            try {
+              template(undefined);
+              return false;
+            } catch (error) {
+              if (!(error instanceof TypeError)) throw error;
+            }
+            label("after");
+            abandonedRoot?.click();
+            abandonedButton?.click();
+            return (
+              abandoned?.nodeValue === "before" &&
+              !internals.allNodeChanges.has(abandoned) &&
+              clicks === 0 &&
+              abandonedRoot?.onclick == null &&
+              abandonedButton?.onclick == null
+            );
+          } finally {
+            unset(label);
+          }
+        });
+      });
       describe("h", () => {
         it("does not scan static nested elements for reactivity", () => {
-          const createNodeIterator = document.createNodeIterator;
+          const prototype = window.Element.prototype;
+          const getAttributeNames = prototype.getAttributeNames;
           let scans = 0;
-          document.createNodeIterator = ((
-            root: Node,
-            whatToShow: number,
-            filter?: NodeFilter | null,
-          ) => {
+          prototype.getAttributeNames = function () {
             scans++;
-            return createNodeIterator.call(document, root, whatToShow, filter);
-          }) as typeof document.createNodeIterator;
+            return getAttributeNames.call(this);
+          };
 
           try {
-            h("div", null, h("span", null, h("b", null, "static")));
+            const tree = h(
+              "div",
+              null,
+              h("span", null, h("b", null, "static")),
+            );
+            const skipped = scans === 0;
+            setReactivity(tree);
+            return skipped && scans > 0;
           } finally {
-            document.createNodeIterator = createNodeIterator;
+            prototype.getAttributeNames = getAttributeNames;
           }
-
-          return scans === 0;
         });
 
         it("keeps event props on static elements", () => {
@@ -134,12 +1666,40 @@ export function registerTestSuite(
         });
 
         it("sets conditional data attributes", () => {
-          const image = h("img", {
-            src: "/images/005-preview.avif",
-            ...(true ? { "data-src": "/images/005.avif" } : {}),
-          }) as HTMLImageElement;
+          const image = (source?: string) =>
+            h("img", {
+              src: "/images/005-preview.avif",
+              ...(source ? { "data-src": source } : {}),
+            }) as HTMLImageElement;
 
-          return image.getAttribute("data-src") === "/images/005.avif";
+          return (
+            image("/images/005.avif").getAttribute("data-src") ===
+              "/images/005.avif" && !image().hasAttribute("data-src")
+          );
+        });
+
+        it("flattens nested child arrays", () => {
+          const List = ({ children }: { children: unknown[] }) =>
+            h("ul", null, children);
+          const list = h(
+            List,
+            null,
+            ["a", "b"].map((item) => h("li", null, item)),
+            [[h("li", null, "c")]],
+          ) as Element;
+          const fragment = jsx(Fragment, {
+            children: [
+              jsx("b", { children: "0" }),
+              [jsx("i", { children: "a" }), [jsx("i", { children: "b" })]],
+            ],
+          });
+          const host = document.createElement("div");
+          host.append(fragment);
+
+          return (
+            list.outerHTML === "<ul><li>a</li><li>b</li><li>c</li></ul>" &&
+            host.innerHTML === "<b>0</b><i>a</i><i>b</i>"
+          );
         });
       });
 
@@ -150,7 +1710,7 @@ export function registerTestSuite(
             <div>and here</div>`;
           render(fragment);
           const unmount = render(html`<p>a</p>`, fragment);
-          let condition = bodyElementCount() === initialCount + 1;
+          const condition = bodyElementCount() === initialCount + 1;
           unmount();
 
           return condition && bodyElementCount() === initialCount;
@@ -162,7 +1722,7 @@ export function registerTestSuite(
             <div>and here</div>`;
           render(fragment);
           const unmount = render(html`<p>a</p><p>b</b>`, fragment);
-          let condition = bodyElementCount() === initialCount + 2;
+          const condition = bodyElementCount() === initialCount + 2;
           unmount();
 
           return condition && bodyElementCount() === initialCount;
@@ -173,7 +1733,7 @@ export function registerTestSuite(
           const elem = html`<div>here</div>`;
           render(elem);
           const unmount = render(html`<p>a</p><p>b</b>`, elem);
-          let condition = bodyElementCount() === initialCount + 2;
+          const condition = bodyElementCount() === initialCount + 2;
           unmount();
 
           return condition && bodyElementCount() === initialCount;
@@ -185,7 +1745,7 @@ export function registerTestSuite(
             <div>and here</div>`;
           render(fragment);
           const unmount = render(html`text`, fragment);
-          let condition = bodyElementCount() === initialCount;
+          const condition = bodyElementCount() === initialCount;
           unmount();
 
           return condition && bodyElementCount() === initialCount;
@@ -200,7 +1760,7 @@ export function registerTestSuite(
               <div>and here</div>`,
             text,
           );
-          let condition = bodyElementCount() === initialCount + 2;
+          const condition = bodyElementCount() === initialCount + 2;
           unmount();
 
           return condition && bodyElementCount() === initialCount;
@@ -213,7 +1773,7 @@ export function registerTestSuite(
             <div>and here</div>`;
           render(fragment);
           const unmount = render(html`<p>a</p>`, fragment);
-          let condition = bodyElementCount() === initialCount + 1;
+          const condition = bodyElementCount() === initialCount + 1;
           unmount();
           setInsertDiffing(false);
           return condition && bodyElementCount() === initialCount;
@@ -226,7 +1786,7 @@ export function registerTestSuite(
             <div>and here</div>`;
           render(fragment);
           const unmount = render(html`<p>a</p><p>b</b>`, fragment);
-          let condition = bodyElementCount() === initialCount + 2;
+          const condition = bodyElementCount() === initialCount + 2;
           unmount();
           setInsertDiffing(false);
           return condition && bodyElementCount() === initialCount;
@@ -238,7 +1798,7 @@ export function registerTestSuite(
           const elem = html`<div>here</div>`;
           render(elem);
           const unmount = render(html`<p>a</p><p>b</b>`, elem);
-          let condition = bodyElementCount() === initialCount + 2;
+          const condition = bodyElementCount() === initialCount + 2;
           unmount();
           setInsertDiffing(false);
           return condition && bodyElementCount() === initialCount;
@@ -251,7 +1811,7 @@ export function registerTestSuite(
             <div>and here</div>`;
           render(fragment);
           const unmount = render(html`text`, fragment);
-          let condition = bodyElementCount() === initialCount;
+          const condition = bodyElementCount() === initialCount;
           unmount();
           setInsertDiffing(false);
           return condition && bodyElementCount() === initialCount;
@@ -267,7 +1827,7 @@ export function registerTestSuite(
               <div>and here</div>`,
             text,
           );
-          let condition = bodyElementCount() === initialCount + 2;
+          const condition = bodyElementCount() === initialCount + 2;
           unmount();
           setInsertDiffing(false);
           return condition && bodyElementCount() === initialCount;
@@ -406,7 +1966,7 @@ export function registerTestSuite(
           </tr>` as HTMLTableRowElement;
           const tbody = document.createElement("tbody");
           tbody.append(row);
-          row.querySelector("a")!.dispatchEvent(new window.MouseEvent("click"));
+          row.querySelector("a")!.click();
 
           return (
             row.localName === "tr" &&
@@ -702,8 +2262,7 @@ export function registerTestSuite(
 
         it("variable input (eventListener)", () => {
           const onClick = (e: any) => (e.currentTarget.textContent = 1);
-          const elem = html`<div onclick=${onClick}>0</div>`;
-          //@ts-ignore
+          const elem = html`<div onclick=${onClick}>0</div>` as HTMLDivElement;
           elem.click();
           return elem.textContent!.includes("1");
         });
@@ -721,8 +2280,7 @@ export function registerTestSuite(
           const onClick = (e: any) =>
             (e.currentTarget.textContent =
               Number(e.currentTarget.textContent) + 1);
-          const elem = html`<div onclick=${onClick}>0</div>` as Element;
-          //@ts-ignore
+          const elem = html`<div onclick=${onClick}>0</div>` as HTMLDivElement;
           elem.click();
           return elem.textContent!.includes("1");
         });
@@ -736,10 +2294,8 @@ export function registerTestSuite(
               once: true,
             },
           };
-          const elem = html`<div onclick=${onClick}>0</div>` as Element;
-          //@ts-ignore
+          const elem = html`<div onclick=${onClick}>0</div>` as HTMLDivElement;
           elem.click();
-          //@ts-ignore
           elem.click();
           return elem.textContent!.includes("1");
         });
@@ -764,7 +2320,6 @@ export function registerTestSuite(
             target: "_blank",
           };
           const elem = html`<a ${props}>0</a>` as HTMLAnchorElement;
-          //@ts-ignore
           elem.click();
           return (
             elem.id === "test" &&
@@ -787,9 +2342,7 @@ export function registerTestSuite(
             target: "_blank",
           };
           const elem = html`<a ${props}>0</a>` as HTMLAnchorElement;
-          //@ts-ignore
           elem.click();
-          //@ts-ignore
           elem.click();
           return (
             elem.id === "test" &&
@@ -878,11 +2431,10 @@ export function registerTestSuite(
           return elem.id === "test" && !elem.hasAttribute("{{attr}}");
         });
 
-        it("two-way attribute", () => {
+        it("binds two-way input and textarea attributes", () => {
           const text = reactive("text");
           const checked = reactive(true);
           const checkedRadio = reactive("A");
-          const select = reactive("cat");
           const datetime = reactive("2018-06-08T00:00");
 
           const unmount = render(html`
@@ -925,44 +2477,24 @@ export function registerTestSuite(
                 />
                 B
               </label>
-
-              <label for="pet-select">Choose a pet:</label>
-              <select name="pets" id="pet-select" two-way=${select}>
-                <option value="">--Please choose an option--</option>
-                <option value="dog">Dog</option>
-                <option value="cat">Cat</option>
-                <option value="hamster">Hamster</option>
-                <option value="parrot">Parrot</option>
-                <option value="spider">Spider</option>
-                <option value="goldfish">Goldfish</option>
-              </select>
             </div>
           `);
-          let cond =
-            //@ts-ignore
-            $("#text")!.value === "text" &&
-            //@ts-ignore
-            $("textarea").value === "text" &&
-            //@ts-ignore
-            $("#checkbox1").checked &&
-            //@ts-ignore
-            $("#radio1").checked &&
-            //@ts-ignore
-            !$("#radio2").checked &&
-            //@ts-ignore
-            $("select").value === "cat" &&
-            //@ts-ignore
-            $("#datetime").value === "2018-06-08T00:00";
+          const input = (selector: string) => $(selector) as HTMLInputElement;
+          const cond =
+            input("#text").value === "text" &&
+            $("textarea")!.value === "text" &&
+            input("#checkbox1").checked &&
+            input("#radio1").checked &&
+            !input("#radio2").checked &&
+            input("#datetime").value === "2018-06-08T00:00";
 
           // Code Coverage
-          $("#radio1")!.dispatchEvent(new window.Event("change"));
-          //@ts-ignore
-          $("#checkbox1")!.click();
+          input("#radio1").dispatchEvent(new window.Event("change"));
+          input("#checkbox1").click();
 
           text("haha");
           checked(false);
           checkedRadio("B");
-          select("dog");
           datetime("2018-06-09T00:00");
 
           setTimeout(() => {
@@ -970,27 +2502,38 @@ export function registerTestSuite(
             unset(text);
             unset(checked);
             unset(checkedRadio);
-            unset(select);
             unset(datetime);
           });
 
           return (
             cond &&
-            //@ts-ignore
-            $("#text").value === "haha" &&
-            //@ts-ignore
-            $("textarea").value === "haha" &&
-            //@ts-ignore
-            !$("#checkbox1").checked &&
-            //@ts-ignore
-            !$("#radio1").checked &&
-            //@ts-ignore
-            $("#radio2").checked &&
-            //@ts-ignore
-            $("select").value === "dog" &&
-            //@ts-ignore
-            $("#datetime").value === "2018-06-09T00:00"
+            input("#text").value === "haha" &&
+            $("textarea")!.value === "haha" &&
+            !input("#checkbox1").checked &&
+            !input("#radio1").checked &&
+            input("#radio2").checked &&
+            input("#datetime").value === "2018-06-09T00:00"
           );
+        });
+
+        it("binds a two-way single select", () => {
+          const value = reactive("cat");
+          const select = html`<select two-way=${value}>
+            <option value="dog">Dog</option>
+            <option value="cat">Cat</option>
+          </select>` as HTMLSelectElement;
+          const unmount = render(select, "", false);
+          try {
+            if (select.value !== "cat") return false;
+            value("dog");
+            if (String(select.value) !== "dog") return false;
+            select.value = "cat";
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+            return getValue(value) === "cat";
+          } finally {
+            unmount();
+            unset(value);
+          }
         });
 
         it("binds every selection in a native multiple select", () => {
@@ -1275,23 +2818,16 @@ export function registerTestSuite(
           const number = reactive(5);
           const elem = reactive(html`<p>${number}</p>`);
           const unmount = render(elem);
-          const cond = getValue(elem).textContent!.includes(
-            String(getValue(number)),
-          );
-
-          setTimeout(() => number(6), 50);
-
-          setTimeout(() => {
+          try {
+            const initial = getValue(elem).textContent === "5";
+            await sleep(50);
+            number(6);
+            return initial && getValue(elem).textContent === "6";
+          } finally {
+            unmount();
             unset(number);
             unset(elem);
-            unmount();
-          }, 150);
-
-          await sleep(100);
-          return (
-            cond &&
-            getValue(elem).textContent!.includes(String(getValue(number)))
-          );
+          }
         });
 
         it("where does not exist - no render", () => {
@@ -1460,16 +2996,18 @@ export function registerTestSuite(
         it("replace an element will replace the event", () => {
           const click1 = (e: any) => (e.currentTarget.textContent = 1);
           const click2 = (e: any) => (e.currentTarget.textContent = 2);
-          let elem = html` <div id="event" onclick=${click1}>0</div> `;
+          let elem = html`<div id="event" onclick=${click1}>
+            0
+          </div>` as HTMLDivElement;
 
           render(elem);
-          //@ts-ignore
           elem.click();
-          let cond = elem.textContent!.includes("1");
+          const cond = elem.textContent!.includes("1");
 
-          elem = html` <div id="event" onclick=${click2}>0</div> `;
+          elem = html`<div id="event" onclick=${click2}>
+            0
+          </div>` as HTMLDivElement;
           const unmount = render(elem, "#event");
-          //@ts-ignore
           elem.click();
 
           setTimeout(unmount);
@@ -2119,8 +3657,7 @@ export function registerTestSuite(
               ${counter}
             </div>
           `);
-          //@ts-ignore
-          $("#reactClick").click();
+          document.getElementById("reactClick")!.click();
 
           setTimeout(() => {
             unmount();
@@ -2131,8 +3668,8 @@ export function registerTestSuite(
         });
 
         it("reactive (object)", () => {
-          let obj1 = reactive({ a: { b: 5 } });
-          let obj2 = reactive({ a: { b: 5 } });
+          const obj1 = reactive({ a: { b: 5 } });
+          const obj2 = reactive({ a: { b: 5 } });
 
           const unmount = render(html`
             <div>
@@ -2158,10 +3695,8 @@ export function registerTestSuite(
               </div>
             </div>
           `);
-          //@ts-ignore
-          $("#reactiveObj1").click();
-          //@ts-ignore
-          $("#reactiveObj2").click();
+          document.getElementById("reactiveObj1")!.click();
+          document.getElementById("reactiveObj2")!.click();
           setTimeout(() => {
             unmount();
             unset(obj1);
@@ -2219,14 +3754,10 @@ export function registerTestSuite(
               ${arr2[1][0]}
             </div>
           `);
-          //@ts-ignore
-          $("#reactiveArr1").click();
-          //@ts-ignore
-          $("#reactiveArr2").click();
-          //@ts-ignore
-          $("#reactiveArr3").click();
-          //@ts-ignore
-          $("#reactiveArr4").click();
+          document.getElementById("reactiveArr1")!.click();
+          document.getElementById("reactiveArr2")!.click();
+          document.getElementById("reactiveArr3")!.click();
+          document.getElementById("reactiveArr4")!.click();
 
           setTimeout(() => {
             unmount();
@@ -2250,7 +3781,7 @@ export function registerTestSuite(
           hydro.d = 44;
           hydro.d = undefined;
           const e = reactive(44);
-          e((prev: any) => undefined);
+          e((_previous: any) => undefined);
 
           setTimeout(() => {
             unset(a);
@@ -2455,8 +3986,8 @@ export function registerTestSuite(
             result++;
           });
 
-          test((prev: number) => {
-            prev = 1;
+          test((_previous: number) => {
+            _previous = 1;
           });
 
           setTimeout(() => {
@@ -2613,24 +4144,31 @@ export function registerTestSuite(
 
           setTimeout(unset, 0, isTrue);
 
-          //@ts-ignore
-          return wasSetTrue === true;
+          return wasSetTrue;
+        });
+
+        it("stops observing its condition once the output is unset", () => {
+          const condition = reactive(true);
+          const value = ternary(condition, "yes", "no");
+          unset(value);
+          condition(false);
+          const stayedUnset = getValue(value) === undefined;
+          unset(value);
+          unset(condition);
+          return stayedUnset;
         });
 
         it("re-renders component", () => {
           const isToggleOn = reactive(false);
-          let unmount: Function;
-
           const handleClick = () => isToggleOn((prev: Boolean) => !prev);
 
-          unmount = render(html`
+          const unmount = render(html`
             <button id="reRender" onclick=${handleClick}>
               ${ternary(isToggleOn, "ON", "OFF")}
             </button>
           `);
 
-          //@ts-ignore
-          $("#reRender").click();
+          document.getElementById("reRender")!.click();
 
           setTimeout(() => {
             unmount();
@@ -2642,11 +4180,9 @@ export function registerTestSuite(
 
         it("re-renders component - function", () => {
           const isToggleOn = reactive(false);
-          let unmount: Function;
-
           const handleClick = () => isToggleOn((prev: Boolean) => !prev);
 
-          unmount = render(html`
+          const unmount = render(html`
             <button id="reRenderF" onclick=${handleClick}>
               ${ternary(
                 isToggleOn,
@@ -2656,8 +4192,7 @@ export function registerTestSuite(
             </button>
           `);
 
-          //@ts-ignore
-          $("#reRenderF").click();
+          document.getElementById("reRenderF")!.click();
 
           setTimeout(() => {
             unmount();
@@ -2847,6 +4382,59 @@ export function registerTestSuite(
           return !elem.hasAttribute("checked");
         });
 
+        it("writes enumerated draggable and spellcheck values as text", () => {
+          const draggable = reactive(true);
+          const elem = html`<div
+            draggable=${draggable}
+            spellcheck=${false}
+          ></div>` as Element;
+          const unmount = render(elem);
+          const fromH = h("p", {
+            draggable: false,
+            spellcheck: "true",
+          }) as Element;
+
+          let cond =
+            elem.getAttribute("draggable") === "true" &&
+            elem.getAttribute("spellcheck") === "false" &&
+            fromH.getAttribute("draggable") === "false" &&
+            fromH.getAttribute("spellcheck") === "true";
+          draggable(false);
+          cond = cond && elem.getAttribute("draggable") === "false";
+          draggable(true);
+          cond = cond && elem.getAttribute("draggable") === "true";
+
+          setTimeout(() => {
+            unset(draggable);
+            unmount();
+          });
+
+          return cond;
+        });
+
+        it("keeps hidden until-found apart from boolean hidden", () => {
+          const hidden = reactive<string | boolean>("until-found");
+          const elem = html`<p hidden=${hidden}>x</p>` as Element;
+          const unmount = render(elem);
+
+          let cond = elem.getAttribute("hidden") === "until-found";
+          hidden(false);
+          cond = cond && !elem.hasAttribute("hidden");
+          hidden("until-found");
+          cond = cond && elem.getAttribute("hidden") === "until-found";
+          hidden(true);
+          cond = cond && elem.getAttribute("hidden") === "";
+          hidden("until-found");
+          cond = cond && elem.getAttribute("hidden") === "until-found";
+
+          setTimeout(() => {
+            unset(hidden);
+            unmount();
+          });
+
+          return cond;
+        });
+
         it("updateDOM does not remove focus", () => {
           const count = reactive(0);
           const increment = () => count(1);
@@ -2861,11 +4449,10 @@ export function registerTestSuite(
           `;
 
           const unmount = render(elem);
-          //@ts-ignore
           // needed for automation
-          $("#thisB").focus();
-          //@ts-ignore
-          $("#thisB").click();
+          const button = document.getElementById("thisB")!;
+          button.focus();
+          button.click();
 
           onCleanup(unset, elem, count);
 
@@ -2963,6 +4550,33 @@ export function registerTestSuite(
       });
 
       describe("view", () => {
+        it("fills empty roots in place without blurring a focused root", () => {
+          const host = document.createElement("div");
+          const roots = [document.createElement("ul"), document.createElement("ul")];
+          const order = [document.createElement("p"), ...roots, document.createElement("p")];
+          roots[1].tabIndex = 0;
+          host.append(...order);
+          const unmount = render(host, "", false);
+          const lists = [reactive(["a", "b"]), reactive(["c", "d"])];
+          try {
+            roots[1].focus();
+            roots.forEach((root, index) =>
+              view(root, lists[index], (item) => html`<li>${item}</li>`, {
+                key: (item) => item,
+              }),
+            );
+            return (
+              roots[0].textContent === "ab" &&
+              roots[1].textContent === "cd" &&
+              Array.from(host.children).every((child, index) => child === order[index]) &&
+              document.activeElement === roots[1]
+            );
+          } finally {
+            unmount();
+            lists.forEach((list) => unset(list));
+          }
+        });
+
         it("accepts a view root inside a shadow tree", () => {
           const host = document.createElement("div");
           const shadow = host.attachShadow({ mode: "open" });
@@ -3546,6 +5160,53 @@ export function registerTestSuite(
         return condition;
       });
 
+      it("keeps adopted nested bindings live through promotion and cleanup", () => {
+        const owner = reactive({ label: "one", detail: "original" });
+        const first = html`<p>${owner.label}</p>`;
+        const second = html`<span>${owner.label}</span>`;
+        const unmountFirst = render(first, "", false);
+        const unmountSecond = render(second, "", false);
+
+        owner({ label: "two", detail: "adopted" });
+        const adopted =
+          first.textContent === "two" && second.textContent === "two";
+        const detail = html`<strong>${owner.detail}</strong>`;
+        const unmountDetail = render(detail, "", false);
+        try {
+          owner({ label: "three", detail: "promoted" });
+          const promoted =
+            first.textContent === "three" &&
+            second.textContent === "three" &&
+            detail.textContent === "promoted";
+
+          unmountFirst();
+          owner((current: typeof owner) => {
+            current.label = "remaining";
+          });
+          const oneNodeRemoved =
+            first.textContent === "three" && second.textContent === "remaining";
+
+          unmountSecond();
+          owner((current: typeof owner) => {
+            current.label = "detached";
+            current.detail = "live";
+          });
+          return (
+            adopted &&
+            promoted &&
+            oneNodeRemoved &&
+            second.textContent === "remaining" &&
+            !internals.allNodeChanges.has(second.firstChild as Text) &&
+            detail.textContent === "live"
+          );
+        } finally {
+          unmountFirst();
+          unmountSecond();
+          unmountDetail();
+          unset(owner);
+        }
+      });
+
       it("replaces reactive text with an element and fragment", () => {
         const value = reactive("text");
         const elem = html`<div>${value}</div>` as HTMLDivElement;
@@ -3622,7 +5283,7 @@ export function registerTestSuite(
 
         sameKey("b");
         const condition =
-          repeated.textContent === "xx" &&
+          repeated.textContent === "__hydro1__x" &&
           objectText.textContent === '{"value":1}' &&
           sameKeyElem.localName === "p";
         unset(objectValue);
@@ -3646,7 +5307,7 @@ export function registerTestSuite(
           element.getAttribute("data-value") !== null &&
           element.textContent === "[object Object]" &&
           fragment.nodeType === 11 &&
-          fragment.textContent === "fragment" &&
+          fragment.firstChild?.textContent === "fragment" &&
           withNode.firstChild === node;
         unset(value);
         return condition;
@@ -4116,14 +5777,17 @@ export function registerTestSuite(
         return condition;
       });
 
-      it("skips identical ternary output", () => {
+      it("checks the live output before skipping identical ternary values", () => {
         const condition = reactive(true);
         const value = ternary(condition, "same", "same");
         condition(false);
-        const result = getValue(value) === "same";
+        const unchanged = getValue(value) === "same";
+        value("override");
+        condition(true);
+        const restored = getValue(value) === "same";
         unset(value);
         unset(condition);
-        return result;
+        return unchanged && restored;
       });
 
       it("covers tracking while proxy checks are nested", () => {
@@ -4391,12 +6055,13 @@ export function registerTestSuite(
         const props = reactive({
           onclick: (e: any) => (e.currentTarget.textContent = 1),
         });
-        const elem = html` <p id="testREvent" ${props}>0</p> `;
+        const elem = html`<p id="testREvent" ${props}>
+          0
+        </p>` as HTMLParagraphElement;
         const unmount = render(elem);
 
         props({ onclick: (e: any) => (e.currentTarget.textContent = 2) });
 
-        //@ts-ignore
         elem.click();
 
         setTimeout(() => {
@@ -4411,7 +6076,9 @@ export function registerTestSuite(
         const props = reactive({
           onclick: (e: any) => (e.currentTarget.textContent = 1),
         });
-        const elem = html` <p id="testREvent" ${props}>0</p> `;
+        const elem = html`<p id="testREvent" ${props}>
+          0
+        </p>` as HTMLParagraphElement;
         const unmount = render(elem);
 
         props({
@@ -4422,7 +6089,6 @@ export function registerTestSuite(
           id: "testREvent2",
         });
 
-        //@ts-ignore
         elem.click();
 
         setTimeout(() => {
@@ -4445,12 +6111,10 @@ export function registerTestSuite(
           <p id="testEvent" onclick=${testEvent}>0</p>
         `);
 
-        //@ts-ignore
-        $("#testEvent").click();
-        //@ts-ignore
-        $("#testEvent").click();
+        document.getElementById("testEvent")!.click();
+        document.getElementById("testEvent")!.click();
 
-        let cond = $("#testEvent")!.textContent!.includes("5");
+        const cond = $("#testEvent")!.textContent!.includes("5");
 
         testEvent({
           event: (e: any) =>
@@ -4459,10 +6123,8 @@ export function registerTestSuite(
           options: { once: true },
         });
 
-        //@ts-ignore
-        $("#testEvent").click();
-        //@ts-ignore
-        $("#testEvent").click();
+        document.getElementById("testEvent")!.click();
+        document.getElementById("testEvent")!.click();
 
         setTimeout(() => {
           unset(testEvent);
@@ -4506,23 +6168,19 @@ export function registerTestSuite(
           <p id="testEvent2" onclick=${testEvent2}>0</p>
         `);
 
-        //@ts-ignore
-        $("#testEvent2").click();
-        //@ts-ignore
-        $("#testEvent2").click();
+        document.getElementById("testEvent2")!.click();
+        document.getElementById("testEvent2")!.click();
 
-        let cond = $("#testEvent2")!.textContent!.includes("5");
+        const cond = $("#testEvent2")!.textContent!.includes("5");
 
         testEvent2(
-          (x: any) => (e: any) =>
+          (_previous: any) => (e: any) =>
             (e.currentTarget.textContent =
               Number(e.currentTarget.textContent) + 10),
         );
 
-        //@ts-ignore
-        $("#testEvent2").click();
-        //@ts-ignore
-        $("#testEvent2").click();
+        document.getElementById("testEvent2")!.click();
+        document.getElementById("testEvent2")!.click();
 
         setTimeout(() => {
           unset(testEvent2);
@@ -4893,6 +6551,32 @@ export function registerTestSuite(
         unmount();
         unset(state);
         return shown && written;
+      });
+
+      it("ignores two-way input during deferred cleanup after unmount", () => {
+        const state = reactive({ text: "initial" });
+        const input = html`<input
+          title="${state.text}"
+          two-way="${state.text}"
+        />` as HTMLInputElement;
+        const unmount = render(input, "", false);
+        try {
+          input.value = "typed";
+          input.dispatchEvent(new window.Event("input"));
+          const written = getValue(state).text === "typed";
+
+          setGlobalSchedule(true);
+          unmount();
+          input.value = "obsolete";
+          input.dispatchEvent(new window.Event("input"));
+          return (
+            written && !input.isConnected && getValue(state).text === "typed"
+          );
+        } finally {
+          setGlobalSchedule(false);
+          unmount();
+          unset(state);
+        }
       });
     });
   });
