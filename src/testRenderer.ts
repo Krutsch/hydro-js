@@ -91,10 +91,15 @@ test("shares read-only composition with a DOM-free renderer", async () => {
   const count = reactive(0);
   const doubled = computed(() => getValue(count)! * 2);
   const values: number[] = [];
-  const stop = effect(() => { values.push(getValue(doubled)!); });
+  const stop = effect(() => {
+    values.push(getValue(doubled)!);
+  });
   const unmount = ui.mount(root, () => ui.bind(doubled));
   try {
-    batch(() => { count(1); count(2); });
+    batch(() => {
+      count(1);
+      count(2);
+    });
     assert.deepEqual(values, [0, 4]);
     await Promise.resolve();
     const text = root.children[0];
@@ -112,11 +117,14 @@ test("shares read-only composition with a DOM-free renderer", async () => {
 });
 
 test("tracks reads in a fresh runtime first used through batch", () => {
-  const module = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  execFileSync(process.execPath, [
-    "--input-type=module",
-    "--eval",
-    `
+  const module = (path: string) =>
+    JSON.stringify(new URL(path, import.meta.url).href);
+  execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
       import assert from "node:assert/strict";
       import { getValue, reactive } from ${module("./renderer.js")};
       import { batch, computed, effect } from ${module("./composition.js")};
@@ -128,7 +136,9 @@ test("tracks reads in a fresh runtime first used through batch", () => {
       count(2);
       assert.deepEqual(values, [2, 4]);
     `,
-  ], { stdio: "pipe" });
+    ],
+    { stdio: "pipe" },
+  );
 });
 
 test("object host preserves identity and order when moving nodes", () => {
@@ -463,7 +473,11 @@ test("honors unmount requested while retiring a block", ({ mock }) => {
   const { root, host, ui, disposed } = fixture();
   const mode = reactive("first");
   const stop = ui.mount(root, () =>
-    ui.h("parent", null, ui.block(mode, (value) => ui.h(value ?? "empty"))),
+    ui.h(
+      "parent",
+      null,
+      ui.block(mode, (value) => ui.h(value ?? "empty")),
+    ),
   );
   const disposeNode = host.disposeNode!;
   host.disposeNode = (node) => {

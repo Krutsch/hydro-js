@@ -1,6 +1,6 @@
 {
   "name": "hydro-js",
-  "version": "2.3.5",
+  "version": "2.4.0",
   "description": "A lightweight reactive library",
   "type": "module",
   "main": "./dist/library.js",
@@ -45,7 +45,7 @@
     }
   },
   "scripts": {
-    "build": "tsc && esbuild dist/library.js --minify --format=esm --outfile=dist/library.min.js && esbuild dist/library.js --bundle --minify --format=esm --outfile=dist/library.standalone.min.js",
+    "build": "tsc && node minify.mjs",
     "dev": "concurrently \"serve dist\" \"tsc -w\"",
     "test": "npm run test:dom && tsc -p examples && node --test dist/testReactivity.js dist/testRenderer.js examples/terminal-renderer.test.js && npm run test:browser",
     "test:dom": "tsc && node dist/testHAPPYDOM.js && node dist/testJSDOM.js && node dist/testLinkeDOM.js",
@@ -78,10 +78,11 @@
     "happy-dom": "^21.0.4",
     "jsdom": "^31.3.0",
     "linkedom": "^0.18.15",
-    "playwright": "^1.66.0",
-    "playwright-core": "^1.66.0",
+    "oxc-minify": "^0.164.0",
+    "playwright": "^1.66.1",
+    "playwright-core": "^1.66.1",
     "serve": "^14.2.8",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "repository": {
     "type": "git",

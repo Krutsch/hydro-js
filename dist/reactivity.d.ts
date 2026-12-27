@@ -33,15 +33,14 @@ export interface hydroObject extends Record<PropertyKey, any> {
 export type reactiveObject<Value> = Value & hydroObject & ReactiveSignal<Value>;
 interface NodeBindings {
     formatMarker(keys: PropertyKey[]): string;
-    owns(owner: hydroObject): boolean;
-    canTransferNodes(previous: hydroObject, next: hydroObject): boolean;
     isNode(value: unknown): boolean;
     clearTrace(owner: hydroObject, key?: PropertyKey): void;
     releaseNodes(owner: hydroObject): void;
     swapNodes(owner: hydroObject, key: PropertyKey, value: any, previous: any): boolean;
-    updateNodes(target: hydroObject, owner: hydroObject, key: PropertyKey, value: any, previous: any, adopting: boolean, input: unknown): void;
-    transferNodes(previous: hydroObject, next: hydroObject): boolean;
-    updateChild(owner: hydroObject, key: PropertyKey, value: hydroObject): void;
+    updateNodes(target: hydroObject, owner: hydroObject, key: PropertyKey, value: any, previous: any, input: unknown, followers?: Map<PropertyKey, unknown>): void;
+    owns(owner: hydroObject): boolean;
+    transferNodes(previous: hydroObject, next: hydroObject, key: PropertyKey, parent: hydroObject): void;
+    updateChild(owner: hydroObject, key: PropertyKey, value: hydroObject, parent: hydroObject, source?: PropertyKey): void;
 }
 export declare function registerNodeBindings(bindings: NodeBindings): void;
 export declare let globalSchedule: boolean;
@@ -79,6 +78,7 @@ type SetRegistry<Key, Value> = {
     delete(key: Key): unknown;
 };
 export declare function subscribe<Key, Value>(registry: SetRegistry<Key, Value>, key: Key, handler: Value): () => void;
+export declare const rawTarget: unique symbol;
 export declare function proxyValue(target: object, value: any): any;
 export declare const hydro: hydroObject;
 export {};

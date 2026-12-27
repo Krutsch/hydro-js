@@ -69,6 +69,7 @@ const plates: Record<PlateName, PlateLayout & { label: string }> = {
 };
 
 export function buildCanvasScene(
+  // deno-lint-ignore no-unused-vars -- h is the JSX factory in the example tsconfig.
   { h, bind, block }: SceneRenderer,
   { front, showHatch, hover, selectFront }: SceneState,
 ) {

@@ -16,7 +16,7 @@ export function Fragment(props: Props) {
   return frag;
 }
 
-export namespace JSX {
+export declare namespace JSX {
   export type Element = any;
   export interface IntrinsicElements {
     [name: string]: any;

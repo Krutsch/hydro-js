@@ -339,8 +339,8 @@ Successful empty strings, `null`, and `undefined` remain successes. Refreshes
 and failures preserve the last successful value in `previous`. Reload requests
 source reevaluation and reports whether the currently evaluated source has a
 key. Reevaluation is deferred inside a batch; reloading after disposal throws.
-Source changes and disposal abort the previous request, and
-generation checks reject late results even when a loader ignores cancellation.
+Source changes and disposal abort the previous request. Hydro checks the
+request's abort signal before publishing, even when a loader ignores cancellation.
 A current error named `AbortError` is not silently suppressed.
 
 There is no cache, automatic retry, mutation framework, or Suspense. Return the
@@ -360,9 +360,8 @@ import { html, reactive, getValue } from "hydro-js";
 import { hydrate } from "hydro-js/hydrate";
 
 const count = reactive(0);
-const candidate = html`<button onclick=${() => count(getValue(count) + 1)}>
-  ${count}
-</button>`;
+const increment = () => count(getValue(count) + 1);
+const candidate = html`<button onclick=${increment}>${count}</button>`;
 const container = document.getElementById("counter");
 if (!container) throw new Error("Missing counter island");
 const unmount = hydrate(candidate, container);
@@ -528,6 +527,14 @@ args: `boolean`<br>
 Connects the incoming tree before diffing. With a connected element target and native `moveBefore()` support, Hydro can move reused descendants without losing focus or open popovers. Unsupported browsers and other targets use traditional moves. Defaults to `false`.
 
 Custom elements without `connectedMoveCallback()` can still run disconnect and reconnect hooks during a native move. If those hooks recreate the element's contents, preserving the host does not preserve its inputs or focus. Traditional moves, including the fallback used by keyed `view()`, can also reconnect custom elements.
+
+### setTrackNativeEvents
+
+args: `boolean`<br>
+
+Controls whether `h()` and compiled templates record the native event props, such as `onclick`, that they set on an element. Defaults to `true`. With `false`, handlers are still validated and installed, but Hydro keeps no per-element record, so the browser can drop more element wrappers. In js-framework-benchmark, this saved 0.74 MB (4.6%) after creating 10,000 rows with two `onclick` links each, with no measurable change in speed.
+
+Hydro then no longer knows about these handlers: `render()` diffing can reuse an element that has a different handler and keep the old one, hydration does not move them, and unmounting or failed compiled setup does not reset them to `null`. Turn tracking off only in apps that use `setReuseElements(false)` and do not hydrate. The setting applies to elements created after the call.
 
 ### setReactivity
 
@@ -784,6 +791,8 @@ args: ReturnType<typeof reactive>
 
 Deletes the Proxy object and removes all observers (both recursively). This is important for keeping memory low. This happens by setting the value to `null`.
 
+If another signal still holds the same object, the object keeps its observers and views until that signal is unset as well.
+
 ### ternary
 
 args:
@@ -810,6 +819,31 @@ const unmount = render(button);
 setTimeout(() => toggleValue(false), 1e3); // Will re-validate the ternary after 1s
 // Later: unmount(); // runs onCleanup and disposes the ternary subscription
 ```
+
+### keyedClass
+
+`keyedClass(selected, active, inactive = "")` returns a function that maps a
+stable string, number, or symbol key to a `class` binding. Use it with `h()`,
+JSX, or compiled client templates when one selection controls a list of links,
+tabs, or rows. Create the function once per list, outside the row builder.
+
+```js
+const selected = reactive("inbox");
+const tabClass = keyedClass(selected, "tab active", "tab");
+const tabs = reactive([{ id: "inbox" }, { id: "archive" }]);
+
+view("#tabs", tabs, (tab) =>
+  h("button", { class: tabClass(tab.id), onclick: () => selected(tab.id) }, tab.id),
+);
+```
+
+Pass a synchronous, top-level Hydro signal. Each class string replaces the
+entire class attribute; an empty string removes it. An unmatched selection
+(including a reset to `null`) leaves every element inactive. Elements with
+the same key change together. Only the previous and next keys update when the
+selection changes. Hydro shares one subscription and releases it when the
+last binding is removed. The binding is not a string or a signal; use
+`ternary()` for `html` template interpolation or arbitrary predicates.
 
 ### hydro
 
@@ -854,6 +888,8 @@ view("#table-rows", data, (item, index) => (
   </tr>
 ));
 ```
+
+When a connected, empty `div`, `ol`, `section`, `table`, `tbody`, or `ul` root gets its first rows, Hydro detaches the root, appends the rows, and reinserts it at the same position, so the browser inserts the subtree once. Roots that are focused, have a `popover` or `is` attribute, or already have children get the rows through a fragment instead. A `MutationObserver` watching the root's parent sees the root removed and added again.
 
 Pass the element directly for a root inside a shadow tree. Keep the unmount handle for renders inside that tree and call it when the host disconnects; native disconnection does not run Hydro cleanup.
 

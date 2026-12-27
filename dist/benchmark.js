@@ -246,20 +246,124 @@ export async function runScenarios(deps) {
     const { createResource } = await import("./async.js");
     const { hydrate } = await import("./hydrate.js");
     const shared = reactive(0);
+    const retained = [];
+    await scenario("retained fragments release unmounted children", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const fragment = html `<p>${shared}</p>
+          <i></i>`;
+            refs.push(new WeakRef(fragment.firstChild));
+            render(fragment)();
+            retained.push(fragment);
+        }
+    });
+    retained.length = 0;
+    await scenario("retained watch stops release callbacks", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            const stop = watchEffect(() => getValue(shared) + payload.index);
+            refs.push(new WeakRef(payload));
+            stop();
+            retained.push(stop);
+        }
+    });
+    retained.length = 0;
+    await scenario("retained observer stops release callbacks", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            const stop = observe(shared, () => payload.index);
+            refs.push(new WeakRef(payload));
+            stop();
+            retained.push(stop);
+        }
+    });
+    retained.length = 0;
+    await scenario("retained tree stops release roots", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const node = document.createElement("main");
+            const stop = lib.onTreeChange(() => { }, node);
+            refs.push(new WeakRef(node));
+            stop();
+            retained.push(stop);
+        }
+    });
+    retained.length = 0;
+    await scenario("retained computed handles release getters", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            const derived = computed(() => getValue(shared) + payload.index);
+            refs.push(new WeakRef(payload));
+            derived.dispose();
+            retained.push(derived);
+        }
+    });
+    retained.length = 0;
+    await scenario("retained resources release loaders", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            const resource = createResource(() => undefined, () => payload);
+            refs.push(new WeakRef(payload));
+            resource.dispose();
+            retained.push(resource);
+        }
+    });
+    retained.length = 0;
+    await scenario("aborted pending requests release keys", false, async (refs) => {
+        const pending = new Promise(() => { });
+        retained.push(pending);
+        const resources = Array.from({ length: N }, (_, index) => {
+            const key = { index };
+            refs.push(new WeakRef(key));
+            return createResource(() => key, () => pending);
+        });
+        await Promise.resolve();
+        for (const resource of resources)
+            resource.dispose();
+    });
+    retained.length = 0;
+    await scenario("native handlers on retained unmounted nodes", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const payload = { index };
+            const button = lib.h("button", { onclick: () => payload.index });
+            refs.push(new WeakRef(payload));
+            render(button)();
+            retained.push(button);
+        }
+    });
+    retained.length = 0;
+    await scenario("unmount with a throwing cleanup", false, (refs) => {
+        const failure = new Error("cleanup");
+        for (let index = 0; index < N; index++) {
+            const node = html `<p>${shared}</p>`;
+            refs.push(new WeakRef(node));
+            onCleanup(() => {
+                throw failure;
+            }, node);
+            try {
+                render(node)();
+            }
+            catch (error) {
+                if (error !== failure)
+                    throw error;
+            }
+        }
+    });
     await scenario("composition/resources release captured values", false, (refs) => {
         const keys = Object.keys(hydro).length;
         const observers = hydro.getObservers().size;
         for (let index = 0; index < N; index++) {
             const payload = { index };
             const derived = computed(() => getValue(shared) + payload.index);
-            const stop = effect(() => { getValue(derived); });
+            const stop = effect(() => {
+                getValue(derived);
+            });
             const resource = createResource(() => getValue(shared), () => payload);
             refs.push(new WeakRef(payload));
             stop();
             derived.dispose();
             resource.dispose();
         }
-        if (Object.keys(hydro).length !== keys || hydro.getObservers().size !== observers)
+        if (Object.keys(hydro).length !== keys ||
+            hydro.getObservers().size !== observers)
             throw new Error("Composition/resource disposal retained signal slots or observers");
     });
     unset(shared);
@@ -270,10 +374,15 @@ export async function runScenarios(deps) {
             const host = document.createElement("div");
             host.innerHTML = '<section><input value="server"><p>server</p></section>';
             document.body.append(host);
+            // Must match the server markup exactly: added whitespace is a mismatch.
+            // prettier-ignore
             const candidate = html `<section><input two-way=${label}><p>${label}</p></section>`;
             const dispose = hydrate(candidate, host);
             refs.push(new WeakRef(candidate));
-            activeHydration.push(() => { dispose(); host.remove(); });
+            activeHydration.push(() => {
+                dispose();
+                host.remove();
+            });
         }
     });
     for (const dispose of activeHydration)
@@ -304,7 +413,7 @@ export async function runScenarios(deps) {
             let root = html `<ul id=${id}></ul>`;
             const unmount = render(root);
             let data = reactive([{ id: i, label: `row-${i}` }]);
-            view(`#${id}`, data, (item, index) => html `<li>${data[index].id}</li>`);
+            view(`#${id}`, data, (_item, index) => html `<li>${data[index].id}</li>`);
             refs.push(new WeakRef(getValue(data)));
             unmount();
             root = null;
@@ -319,7 +428,7 @@ export async function runScenarios(deps) {
     // - kept as a faithful reproduction of the actual benchmark app for context/
     // regression coverage of that exact sequence, not as the primary guard
     // (see 5c for that).
-    await scenario("view + ternary(shared) + bind: repeated create/clear (real app pattern)", false, async (refs) => {
+    await scenario("view + ternary(shared) + bind: repeated create/clear (real app pattern)", false, (refs) => {
         setReuseElements(false); // matches js-framework-benchmark keyed app
         const rootId = "bench-view-realworld";
         const root = html `<ul id=${rootId}></ul>`;
@@ -364,7 +473,7 @@ export async function runScenarios(deps) {
     //     subscription itself is still never stopped, so the row Proxy (and the
     //     closure capturing it) leaks forever, smaller but unbounded.
     //   - Both together: neither leaks.
-    await scenario("view + ternary(shared, never-nulled) + bind: repeated create/clear", false, async (refs) => {
+    await scenario("view + ternary(shared, never-nulled) + bind: repeated create/clear", false, (refs) => {
         setReuseElements(false);
         const rootId = "bench-view-realworld-nonull";
         const root = html `<ul id=${rootId}></ul>`;
@@ -393,6 +502,62 @@ export async function runScenarios(deps) {
         root.remove();
         setReuseElements(true);
     });
+    // 5d. Retained handles, partial updates and moved Proxies must not pin nodes.
+    const handles = [];
+    await scenario("scheduled render handles release trees", false, async (refs) => {
+        setGlobalSchedule(true);
+        const unmounts = [];
+        for (let i = 0; i < N; i++) {
+            const previous = html `<p>old</p>`;
+            document.body.append(previous);
+            refs.push(new WeakRef(previous));
+            handles.push(render(html `<p>new</p>`, previous));
+            const elem = html `<p>unmounted</p>`;
+            refs.push(new WeakRef(elem));
+            unmounts.push(render(elem));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        for (const unmount of unmounts)
+            unmount();
+        handles.push(unmounts);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        document.body.textContent = "";
+        setGlobalSchedule(false);
+    });
+    const first = reactive("a");
+    const second = reactive("b");
+    await scenario("detached node with one of two keys updated", false, (refs) => {
+        for (let i = 0; i < N; i++) {
+            const elem = html `<p x="${first}" y="${second}"></p>`;
+            const unmount = render(elem);
+            refs.push(new WeakRef(elem));
+            elem.remove();
+            first(`n${i}`);
+            unmount();
+        }
+    });
+    const boundArray = reactive([{ x: 1 }, { x: 2 }]);
+    await scenario("bind to an array signal, then unmount", false, (refs) => {
+        for (let i = 0; i < N; i++) {
+            const elem = html `<p bind=${boundArray}>x</p>`;
+            render(elem)();
+            refs.push(new WeakRef(elem));
+        }
+    });
+    const swapped = reactive(Array.from({ length: N }, (_, x) => ({ x })));
+    await scenario("swap reactive rows, then unmount", false, (refs) => {
+        const list = html `<ul></ul>`;
+        for (let i = 0; i < N; i++) {
+            const row = html `<li>${swapped[i].x}</li>`;
+            list.append(row);
+            refs.push(new WeakRef(row));
+        }
+        const unmount = render(list);
+        const rows = getValue(swapped);
+        for (let i = 0; i + 1 < N; i += 2)
+            [rows[i], rows[i + 1]] = [rows[i + 1], rows[i]];
+        unmount();
+    });
     // 6. CONTROL: non-reactive nodes must always be collectable (~0).
     await scenario("control: non-reactive", true, (refs) => {
         for (let i = 0; i < N; i++) {
@@ -413,6 +578,10 @@ export async function runScenarios(deps) {
             e = null;
         }
     });
+    // Retained until here on purpose: these must not keep nodes alive.
+    handles.length = 0;
+    for (const signal of [first, second, boundArray, swapped])
+        unset(signal);
     // ---- Correctness guards: the fix must not break reactivity ----
     const correctness = [];
     // reactive update still reflects in DOM, and unmount still detaches.

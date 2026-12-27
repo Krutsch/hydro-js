@@ -3,7 +3,6 @@ import { createReadonlyValue, getValue, reactive, unset, } from "./reactivity.js
 export function createResource(source, loader) {
     const revision = reactive(0);
     let disposed = false;
-    let generation = 0;
     let key;
     let previous;
     let stop = () => { };
@@ -13,7 +12,8 @@ export function createResource(source, loader) {
         if (disposed)
             return;
         disposed = true;
-        generation++;
+        source = loader = undefined;
+        key = previous = undefined;
         try {
             stop();
         }
@@ -26,6 +26,9 @@ export function createResource(source, loader) {
             }
         }
     }
+    function fail(error) {
+        publish({ status: "error", error, ...(previous && { previous }) });
+    }
     try {
         stop = effect((onCleanup) => {
             getValue(revision);
@@ -34,44 +37,33 @@ export function createResource(source, loader) {
                 key = source();
             }
             catch (error) {
-                publish({ status: "error", error, ...(previous && { previous }) });
+                fail(error);
                 return;
             }
             if (key === undefined) {
                 publish({ status: "idle" });
                 return;
             }
-            const requestKey = key;
             const controller = new AbortController();
-            const request = ++generation;
-            const current = () => !disposed && request === generation;
-            onCleanup(() => {
-                generation++;
-                controller.abort();
-            });
+            const { signal } = controller;
+            onCleanup(() => controller.abort());
             publish({ status: "pending", ...(previous && { previous }) });
-            const fail = (error) => {
-                if (current()) {
-                    publish({ status: "error", error, ...(previous && { previous }) });
-                }
-            };
-            queueMicrotask(() => {
-                if (!current())
+            queueMicrotask(async () => {
+                if (signal.aborted)
                     return;
-                let result;
+                let value;
                 try {
-                    result = loader(requestKey, { signal: controller.signal });
+                    value = await loader(key, { signal });
                 }
                 catch (error) {
-                    fail(error);
+                    if (!signal.aborted)
+                        fail(error);
                     return;
                 }
-                Promise.resolve(result).then((value) => {
-                    if (!current())
-                        return;
-                    previous = { value };
-                    publish({ status: "ready", value });
-                }, fail);
+                if (signal.aborted)
+                    return;
+                previous = { value };
+                publish({ status: "ready", value });
             });
         });
     }

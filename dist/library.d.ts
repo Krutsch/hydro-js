@@ -1,4 +1,4 @@
-import { getValue, canWriteReactiveValue, hydro, observe, reactive, setAsyncUpdate, setGlobalSchedule, setReuseElements, ternary, unobserve, unset, watchEffect, type hydroObject, type reactiveObject } from "./reactivity.js";
+import { getValue, canWriteReactiveValue, hydro, observe, reactive, setAsyncUpdate, setGlobalSchedule, setReuseElements, ternary, unobserve, unset, watchEffect, type hydroObject, type ReadableSignal, type reactiveObject } from "./reactivity.js";
 export type { hydroObject } from "./reactivity.js";
 declare global {
     interface Window {
@@ -39,7 +39,7 @@ type nodeChange = [
     hydroObject,
     string,
     PropertyKey?,
-    compiledAttribute?: true
+    true?
 ];
 type nodeChanges = nodeChange | nodeChange[];
 interface EventObject {
@@ -55,6 +55,15 @@ declare function isServerSide(): boolean;
 declare function setInsertDiffing(willInsert: boolean): void;
 declare function setShouldSetReactivity(willSet: boolean): void;
 declare function setIgnoreIsConnected(ignore: boolean): void;
+declare function setTrackNativeEvents(track: boolean): void;
+declare class KeyedClassBinding {
+    readonly key: PropertyKey;
+    readonly attach: (key: PropertyKey, node: Element) => string;
+    readonly detach: (key: PropertyKey, node: Element) => void;
+    constructor(key: PropertyKey, attach: (key: PropertyKey, node: Element) => string, detach: (key: PropertyKey, node: Element) => void);
+}
+export type { KeyedClassBinding };
+declare function keyedClass(selected: ReadableSignal<PropertyKey | null | undefined>, active: string, inactive?: string): (key: PropertyKey) => KeyedClassBinding;
 declare function html(htmlArray: TemplateStringsArray, ...variables: Array<any>): Element | DocumentFragment | Text;
 type htmlPolicy = {
     createHTML(markup: string): object | string;
@@ -126,4 +135,4 @@ declare const internals: {
     };
     readonly boolAttrList: string[];
 };
-export { render, discardRenderCandidate, html, createHTMLTag, createCompiledTemplate, bindCompiledValue, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };
+export { render, discardRenderCandidate, html, createHTMLTag, createCompiledTemplate, bindCompiledValue, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, setTrackNativeEvents, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, keyedClass, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };

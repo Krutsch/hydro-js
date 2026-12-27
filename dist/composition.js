@@ -2,9 +2,8 @@ import { createReadonlyValue, hydro, installCompositionRuntime, installReadTrack
 let installed = false;
 let tracking = false;
 let active;
-let depth = 0;
+let inTransaction = false;
 let batching = 0;
-let flushing = false;
 const derivations = new Set();
 const effects = new Set();
 const computedValues = new Map();
@@ -25,35 +24,34 @@ function report(errors) {
     if (errors.length)
         throw new AggregateError(errors, "Reactive work failed");
 }
+function clearDependencies({ dependencies }) {
+    for (const keys of dependencies.values()) {
+        for (const stop of keys.values())
+            stop();
+    }
+    dependencies.clear();
+}
 function transaction(action, a, b, c, d) {
-    if (depth) {
-        depth++;
-        try {
-            return action(a, b, c, d);
-        }
-        finally {
-            depth--;
-        }
-    }
-    depth = 1;
-    let value;
-    let errors;
+    if (inTransaction)
+        return action(a, b, c, d);
+    inTransaction = true;
     try {
-        value = action(a, b, c, d);
-    }
-    catch (error) {
-        errors = [error];
-    }
-    depth = 0;
-    if (derivations.size || observers.size || effects.size || publications) {
-        if (errors)
+        let value;
+        try {
+            value = action(a, b, c, d);
+        }
+        catch (error) {
+            const errors = [error];
             attempt(errors, flush);
-        else
+            report(errors);
+        }
+        if (derivations.size || observers.size || effects.size || publications)
             flush();
+        return value;
     }
-    if (errors)
-        report(errors);
-    return value;
+    finally {
+        inTransaction = false;
+    }
 }
 function initialize() {
     if (installed)
@@ -120,9 +118,7 @@ function trackReads() {
         if (!keys.has(key)) {
             active = undefined;
             try {
-                keys.set(key, {
-                    stop: owner.observe(key, current.invalidate),
-                });
+                keys.set(key, owner.observe(key, current.invalidate));
             }
             finally {
                 active = current;
@@ -131,12 +127,9 @@ function trackReads() {
     });
 }
 function flush() {
-    if (depth || batching || flushing)
-        return;
-    flushing = true;
     const errors = [];
     const executions = new Map();
-    const observerExecutions = new Map();
+    let observerExecutions;
     try {
         while (derivations.size || observers.size || effects.size || publications?.size) {
             if (!derivations.size && !observers.size && !effects.size) {
@@ -152,6 +145,7 @@ function flush() {
             }
             const queue = derivations.size ? derivations : effects;
             if (!derivations.size && observers.size) {
+                observerExecutions ??= new Map();
                 for (const [owner, handlers] of [...observers]) {
                     for (const handler of [...handlers.keys()]) {
                         if (observers.get(owner) !== handlers)
@@ -178,29 +172,37 @@ function flush() {
                 }
                 continue;
             }
-            const current = queue.values().next().value;
-            queue.delete(current);
-            const count = (executions.get(current) ?? 0) + 1;
-            executions.set(current, count);
-            if (count > 100) {
-                attempt(errors, current.stop);
-                errors.push(new Error("Reactive computation cycle"));
-            }
-            else {
-                attempt(errors, current.run);
+            for (const current of queue) {
+                const count = (executions.get(current) ?? 0) + 1;
+                executions.set(current, count);
+                if (count > 100) {
+                    attempt(errors, current.stop);
+                    errors.push(new Error("Reactive computation cycle"));
+                }
+                else {
+                    attempt(errors, current.run);
+                }
+                if (queue === effects && (derivations.size || observers.size))
+                    break;
             }
         }
     }
     finally {
-        flushing = false;
         publications = undefined;
         setPublicationBatch(undefined);
     }
     report(errors);
 }
-function computation(callback, derived) {
+function computation(callback, queue) {
+    function cleanup() {
+        if (!current.cleanups.length)
+            return;
+        const errors = [];
+        for (const dispose of current.cleanups.splice(0))
+            attempt(errors, dispose);
+        report(errors);
+    }
     const current = {
-        derived,
         dirty: true,
         running: false,
         stopped: false,
@@ -210,7 +212,7 @@ function computation(callback, derived) {
             if (current.stopped)
                 return;
             current.dirty = true;
-            (derived ? derivations : effects).add(current);
+            queue.add(current);
         },
         run() {
             if (current.stopped || !current.dirty)
@@ -218,45 +220,36 @@ function computation(callback, derived) {
             if (current.running)
                 throw new Error("Reactive computation cycle");
             current.dirty = false;
-            (derived ? derivations : effects).delete(current);
+            queue.delete(current);
             const previous = active;
             active = undefined;
-            const errors = [];
             try {
-                for (const cleanup of current.cleanups.splice(0)) {
-                    attempt(errors, cleanup);
-                }
-                report(errors);
-                if (current.stopped || !callback)
+                cleanup();
+                if (current.stopped)
                     return;
-                for (const keys of current.dependencies.values()) {
-                    for (const dependency of keys.values())
-                        dependency.stop();
-                }
-                current.dependencies.clear();
+                clearDependencies(current);
                 active = current;
                 current.running = true;
-                const cleanup = callback((cleanup) => {
+                const returned = callback((cleanup) => {
                     if (active !== current || !current.running || current.stopped) {
                         throw new Error("Register effect cleanup synchronously");
                     }
                     current.cleanups.push(cleanup);
                 });
-                if (isPromise(cleanup)) {
+                if (isPromise(returned)) {
                     throw new TypeError("Effects must be synchronous");
                 }
-                if (typeof cleanup === "function") {
+                if (typeof returned === "function") {
                     if (current.stopped) {
                         active = undefined;
-                        cleanup();
+                        returned();
                     }
                     else
-                        current.cleanups.push(cleanup);
+                        current.cleanups.push(returned);
                 }
             }
             catch (error) {
-                errors.length = 0;
-                errors.push(error);
+                const errors = [error];
                 attempt(errors, current.stop);
                 report(errors);
             }
@@ -271,25 +264,16 @@ function computation(callback, derived) {
             current.stopped = true;
             callback = undefined;
             current.dirty = false;
-            derivations.delete(current);
-            effects.delete(current);
-            for (const keys of current.dependencies.values()) {
-                for (const dependency of keys.values())
-                    dependency.stop();
-            }
-            current.dependencies.clear();
+            queue.delete(current);
+            clearDependencies(current);
             const previous = active;
             active = undefined;
-            const errors = [];
             try {
-                for (const cleanup of current.cleanups.splice(0)) {
-                    attempt(errors, cleanup);
-                }
+                cleanup();
             }
             finally {
                 active = previous;
             }
-            report(errors);
         },
     };
     invalidators.add(current.invalidate);
@@ -298,8 +282,15 @@ function computation(callback, derived) {
 export function effect(callback) {
     initialize();
     trackReads();
-    const current = computation(callback, false);
-    transaction(current.run);
+    const current = computation(callback, effects);
+    try {
+        transaction(current.run);
+    }
+    catch (error) {
+        const errors = [error];
+        attempt(errors, current.stop);
+        report(errors);
+    }
     return current.stop;
 }
 export function computed(getter) {
@@ -323,7 +314,7 @@ export function computed(getter) {
             key = keysOf(output.signal)[0];
             computedValues.set(key, current);
         }
-    }, true);
+    }, derivations);
     try {
         transaction(current.run);
     }

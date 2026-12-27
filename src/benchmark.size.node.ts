@@ -217,7 +217,13 @@ async function measureTarget(target: SizeTarget): Promise<SizeResult> {
         gzipBytes: total.gzipBytes + module.gzipBytes,
         brotliBytes: total.brotliBytes + module.brotliBytes,
       }),
-      { name: target.name, rawBytes: 0, minifiedBytes: 0, gzipBytes: 0, brotliBytes: 0 },
+      {
+        name: target.name,
+        rawBytes: 0,
+        minifiedBytes: 0,
+        gzipBytes: 0,
+        brotliBytes: 0,
+      },
     );
   }
   const rawCode =
@@ -225,9 +231,11 @@ async function measureTarget(target: SizeTarget): Promise<SizeResult> {
       ? await readFile(target.path, "utf8")
       : await bundleTarget(target.entry, false);
   const minifiedCode =
-    target.type === "source"
-      ? await minifySource(rawCode)
-      : await bundleTarget(target.entry, true);
+    target.type === "bundle"
+      ? await bundleTarget(target.entry, true)
+      : target.path.endsWith(".min.js")
+        ? rawCode
+        : await minifySource(rawCode);
   const minifiedBuffer = Buffer.from(minifiedCode);
 
   return {

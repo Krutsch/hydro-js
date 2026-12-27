@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.4.0 2026-12-27
+
+### Added
+
+- [`keyedClass()`](README.md#keyedclass) lets one selection control classes across a list in `h()`, JSX, or compiled client templates, with automatic cleanup.
+- [`setTrackNativeEvents(false)`](README.md#settracknativeevents) saves memory by skipping bookkeeping for native event props such as `onclick` in `h()` and compiled templates. Only disable tracking if you use `setReuseElements(false)` and do not hydrate.
+
+### Compatibility
+
+- On an object created with `Object.create(state)`, assigning a non-`null` value to a writable data property defined on reactive `state` now updates `state` itself instead of shadowing the property. Setters are unchanged.
+
+### Fixes
+
+- Swapping, sorting, or sharing reactive objects in an array keeps text, attributes, and two-way inputs bound to the correct positions, including in batches.
+- Assigning a new object to an alias updates its text and attributes even if the original signal was reassigned or unset. Signals sharing an object keep independent nested views, and the object's observers stay active until its last signal is unset.
+- Positional `view()` rebuilds its rows when replacements cannot be updated in place (such as strings, numbers, or `null`) or omit fields. Omitted fields are removed from the data and DOM, and their observers receive `undefined`.
+- With `setReuseElements(false)`, all changed rows render even when the same update appends rows.
+- Shrinking a positional `view()` removes every node belonging to each removed row. Unmounting releases fragment children, bindings, and native listeners even if a cleanup callback throws.
+- Stopping observers releases their callbacks, disposing computed values releases their last value (including `null`), and effects clean up when their initial flush fails.
+- Disposing resources releases their loaders and request state. Aborted requests no longer apply late results or errors.
+- `html` renders nullish slots as empty, preserves caller-owned child arrays, and handles empty attribute spreads. It also preserves literal text and slot values that look like internal markers, such as `__hydro1__`.
+
+### Performance
+
+- Reduce work in DOM diffing, cached `html` templates, view appends, and setup for signals, `ternary` values, observers, and compiled event props. Writes to signals and plain reactive fields avoid an extra Proxy trap.
+- Fill empty view roots (`div`, `ol`, `section`, `table`, `tbody`, `ul`) while briefly detached and omit the `class` attribute for empty `keyedClass()` values. Together these cut 10,000-row creation time by 20 ms (4.7%) in js-framework-benchmark.
+- Store event listeners in one flat record per element, saving about 180 B per row with two `html` event handlers.
+- Split each `html` template once instead of rescanning it for every slot. Templates with several slots in the same text or attribute are 12 to 14% faster, and bundles that use `html` are about 220 B smaller (Brotli).
+
+### Build and Tests
+
+- Use `oxc-minify` to shorten names in `library.min.js` and `library.standalone.min.js`, making both files about 5% smaller (Brotli).
+- Target ES2024 so that newer built-ins unavailable in Node 22 and 24 fail type checking.
+- Add binding and retention regression tests, update the reactive sort fixture, and enable Deno lint for authored sources.
+
 ## 2.3.5 2026-12-16
 
 - perf: use the single-argument `createElement()` path in `h()` unless an `is` option is supplied

@@ -15,10 +15,7 @@ window.document.write(`
     </body>
   </html>
 `);
-// @ts-expect-error
-globalThis.window = window;
-// @ts-expect-error
-globalThis.document = window.document;
+Object.assign(globalThis, { window, document: window.document });
 await window.happyDOM.waitUntilComplete();
 const library = await import("hydro-js");
 assert.equal(library.reactive, reactive);
@@ -87,6 +84,9 @@ const stopStandalone = standaloneLibrary.render(standaloneView, undefined, false
 try {
     standaloneSignal("after");
     assert.equal(standaloneView.textContent, "after");
+    // A signal of another reactivity copy is not ours to unset, but must not throw.
+    unset(standaloneSignal);
+    assert.equal(standaloneLibrary.getValue(standaloneSignal), "after");
 }
 finally {
     stopStandalone();

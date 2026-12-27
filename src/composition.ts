@@ -16,13 +16,11 @@ export type EffectCallback = (
   onCleanup: CleanupRegistrar,
 ) => void | (() => void);
 
-type Dependency = { stop: () => void };
 type Computation = {
-  derived: boolean;
   dirty: boolean;
   running: boolean;
   stopped: boolean;
-  dependencies: Map<hydroObject, Map<PropertyKey, Dependency>>;
+  dependencies: Map<hydroObject, Map<PropertyKey, () => void>>;
   cleanups: (() => void)[];
   invalidate(): void;
   run(): void;
@@ -36,9 +34,8 @@ type Publication = {
 let installed = false;
 let tracking = false;
 let active: Computation | undefined;
-let depth = 0;
+let inTransaction = false;
 let batching = 0;
-let flushing = false;
 const derivations = new Set<Computation>();
 const effects = new Set<Computation>();
 const computedValues = new Map<PropertyKey, Computation>();
@@ -59,6 +56,13 @@ function report(errors: unknown[]) {
   if (errors.length) throw new AggregateError(errors, "Reactive work failed");
 }
 
+function clearDependencies({ dependencies }: Computation) {
+  for (const keys of dependencies.values()) {
+    for (const stop of keys.values()) stop();
+  }
+  dependencies.clear();
+}
+
 function transaction<Value>(
   action: (...args: any[]) => Value,
   a?: unknown,
@@ -66,29 +70,23 @@ function transaction<Value>(
   c?: unknown,
   d?: unknown,
 ): Value {
-  if (depth) {
-    depth++;
-    try {
-      return action(a, b, c, d);
-    } finally {
-      depth--;
-    }
-  }
-  depth = 1;
-  let value!: Value;
-  let errors: unknown[] | undefined;
+  if (inTransaction) return action(a, b, c, d);
+  inTransaction = true;
   try {
-    value = action(a, b, c, d);
-  } catch (error) {
-    errors = [error];
+    let value!: Value;
+    try {
+      value = action(a, b, c, d);
+    } catch (error) {
+      const errors = [error];
+      attempt(errors, flush);
+      report(errors);
+    }
+    if (derivations.size || observers.size || effects.size || publications)
+      flush();
+    return value;
+  } finally {
+    inTransaction = false;
   }
-  depth = 0;
-  if (derivations.size || observers.size || effects.size || publications) {
-    if (errors) attempt(errors, flush);
-    else flush();
-  }
-  if (errors) report(errors);
-  return value;
 }
 
 function initialize() {
@@ -112,7 +110,7 @@ function initialize() {
           handler(value, previous);
         } else {
           let pending = observers.get(handlers);
-          if (!pending) observers.set(handlers, pending = new Map());
+          if (!pending) observers.set(handlers, (pending = new Map()));
           const first = pending.get(handler);
           pending.set(handler, [value, first ? first[1] : previous]);
         }
@@ -140,13 +138,11 @@ function trackReads() {
     const current = active;
     if (!current || current.stopped) return;
     let keys = current.dependencies.get(owner);
-    if (!keys) current.dependencies.set(owner, keys = new Map());
+    if (!keys) current.dependencies.set(owner, (keys = new Map()));
     if (!keys.has(key)) {
       active = undefined;
       try {
-        keys.set(key, {
-          stop: owner.observe(key, current.invalidate)!,
-        });
+        keys.set(key, owner.observe(key, current.invalidate)!);
       } finally {
         active = current;
       }
@@ -155,14 +151,15 @@ function trackReads() {
 }
 
 function flush() {
-  if (depth || batching || flushing) return;
-  flushing = true;
   const errors: unknown[] = [];
   const executions = new Map<Computation, number>();
-  const observerExecutions = new Map<object, Map<Function, number>>();
+  let observerExecutions: Map<object, Map<Function, number>> | undefined;
   try {
     while (
-      derivations.size || observers.size || effects.size || publications?.size
+      derivations.size ||
+      observers.size ||
+      effects.size ||
+      publications?.size
     ) {
       if (!derivations.size && !observers.size && !effects.size) {
         const pending = publications!;
@@ -177,6 +174,7 @@ function flush() {
       }
       const queue = derivations.size ? derivations : effects;
       if (!derivations.size && observers.size) {
+        observerExecutions ??= new Map();
         for (const [owner, handlers] of [...observers]) {
           for (const handler of [...handlers.keys()]) {
             if (observers.get(owner) !== handlers) break;
@@ -184,7 +182,7 @@ function flush() {
             if (!values) continue;
             handlers.delete(handler);
             let counts = observerExecutions.get(owner);
-            if (!counts) observerExecutions.set(owner, counts = new Map());
+            if (!counts) observerExecutions.set(owner, (counts = new Map()));
             const count = (counts.get(handler) ?? 0) + 1;
             counts.set(handler, count);
             if (count > 100) {
@@ -199,19 +197,19 @@ function flush() {
         }
         continue;
       }
-      const current = queue.values().next().value!;
-      queue.delete(current);
-      const count = (executions.get(current) ?? 0) + 1;
-      executions.set(current, count);
-      if (count > 100) {
-        attempt(errors, current.stop);
-        errors.push(new Error("Reactive computation cycle"));
-      } else {
-        attempt(errors, current.run);
+      for (const current of queue) {
+        const count = (executions.get(current) ?? 0) + 1;
+        executions.set(current, count);
+        if (count > 100) {
+          attempt(errors, current.stop);
+          errors.push(new Error("Reactive computation cycle"));
+        } else {
+          attempt(errors, current.run);
+        }
+        if (queue === effects && (derivations.size || observers.size)) break;
       }
     }
   } finally {
-    flushing = false;
     publications = undefined;
     setPublicationBatch(undefined);
   }
@@ -219,11 +217,17 @@ function flush() {
 }
 
 function computation(
-  callback: EffectCallback | undefined,
-  derived: boolean,
+  callback: EffectCallback,
+  queue: Set<Computation>,
 ): Computation {
+  function cleanup() {
+    if (!current.cleanups.length) return;
+    const errors: unknown[] = [];
+    for (const dispose of current.cleanups.splice(0)) attempt(errors, dispose);
+    report(errors);
+  }
+
   const current: Computation = {
-    derived,
     dirty: true,
     running: false,
     stopped: false,
@@ -232,46 +236,38 @@ function computation(
     invalidate() {
       if (current.stopped) return;
       current.dirty = true;
-      (derived ? derivations : effects).add(current);
+      queue.add(current);
     },
     run() {
       if (current.stopped || !current.dirty) return;
       if (current.running) throw new Error("Reactive computation cycle");
       current.dirty = false;
-      (derived ? derivations : effects).delete(current);
+      queue.delete(current);
       const previous = active;
       active = undefined;
-      const errors: unknown[] = [];
       try {
-        for (const cleanup of current.cleanups.splice(0)) {
-          attempt(errors, cleanup);
-        }
-        report(errors);
-        if (current.stopped || !callback) return;
-        for (const keys of current.dependencies.values()) {
-          for (const dependency of keys.values()) dependency.stop();
-        }
-        current.dependencies.clear();
+        cleanup();
+        if (current.stopped) return;
+        clearDependencies(current);
         active = current;
         current.running = true;
-        const cleanup = callback((cleanup) => {
+        const returned = callback((cleanup) => {
           if (active !== current || !current.running || current.stopped) {
             throw new Error("Register effect cleanup synchronously");
           }
           current.cleanups.push(cleanup);
         });
-        if (isPromise(cleanup)) {
+        if (isPromise(returned)) {
           throw new TypeError("Effects must be synchronous");
         }
-        if (typeof cleanup === "function") {
+        if (typeof returned === "function") {
           if (current.stopped) {
             active = undefined;
-            cleanup();
-          } else current.cleanups.push(cleanup);
+            returned();
+          } else current.cleanups.push(returned);
         }
       } catch (error) {
-        errors.length = 0;
-        errors.push(error);
+        const errors = [error];
         attempt(errors, current.stop);
         report(errors);
       } finally {
@@ -282,25 +278,17 @@ function computation(
     stop() {
       if (current.stopped) return;
       current.stopped = true;
-      callback = undefined;
+      callback = undefined!;
       current.dirty = false;
-      derivations.delete(current);
-      effects.delete(current);
-      for (const keys of current.dependencies.values()) {
-        for (const dependency of keys.values()) dependency.stop();
-      }
-      current.dependencies.clear();
+      queue.delete(current);
+      clearDependencies(current);
       const previous = active;
       active = undefined;
-      const errors: unknown[] = [];
       try {
-        for (const cleanup of current.cleanups.splice(0)) {
-          attempt(errors, cleanup);
-        }
+        cleanup();
       } finally {
         active = previous;
       }
-      report(errors);
     },
   };
   invalidators.add(current.invalidate);
@@ -310,8 +298,14 @@ function computation(
 export function effect(callback: EffectCallback): () => void {
   initialize();
   trackReads();
-  const current = computation(callback, false);
-  transaction(current.run);
+  const current = computation(callback, effects);
+  try {
+    transaction(current.run);
+  } catch (error) {
+    const errors = [error];
+    attempt(errors, current.stop);
+    report(errors);
+  }
   return current.stop;
 }
 
@@ -335,7 +329,7 @@ export function computed<Value>(getter: () => Value): ReadonlySignal<Value> {
       key = keysOf(output.signal)[0];
       computedValues.set(key, current);
     }
-  }, true);
+  }, derivations);
   try {
     transaction(current.run);
   } catch (error) {
@@ -350,7 +344,7 @@ export function batch<Value>(action: () => Value): Value {
   publications ??= new Map();
   setPublicationBatch((owner, key, previous, publish) => {
     let updates = publications!.get(owner);
-    if (!updates) publications!.set(owner, updates = new Map());
+    if (!updates) publications!.set(owner, (updates = new Map()));
     const first = updates.get(key);
     updates.set(key, {
       previous: first ? first.previous : previous,

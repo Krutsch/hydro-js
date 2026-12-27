@@ -160,9 +160,11 @@ async function measureTarget(target) {
     const rawCode = target.type === "source"
         ? await readFile(target.path, "utf8")
         : await bundleTarget(target.entry, false);
-    const minifiedCode = target.type === "source"
-        ? await minifySource(rawCode)
-        : await bundleTarget(target.entry, true);
+    const minifiedCode = target.type === "bundle"
+        ? await bundleTarget(target.entry, true)
+        : target.path.endsWith(".min.js")
+            ? rawCode
+            : await minifySource(rawCode);
     const minifiedBuffer = Buffer.from(minifiedCode);
     return {
         name: target.name,

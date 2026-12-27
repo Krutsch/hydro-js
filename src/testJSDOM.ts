@@ -9,9 +9,7 @@ const { window } = new JSDOM(`<!doctype html>
     </body>
   </html>`);
 
-// @ts-expect-error
-globalThis.window = window;
-globalThis.document = window.document;
+Object.assign(globalThis, { window, document: window.document });
 
 const { registerTestSuite } = await import("./test.js");
 await runNodeTestSuite("JSDOM", registerTestSuite);

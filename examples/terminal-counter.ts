@@ -122,7 +122,7 @@ export function createTerminalHost(output: Output) {
       const action = root.children.find(
         (node) => node.tag === "action" && node.props!.key === key,
       );
-      action?.props!.onPress?.();
+      action?.props?.onPress?.();
     },
     close() {
       closed = true;

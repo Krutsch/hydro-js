@@ -1,0 +1,17 @@
+{
+  "lint": {
+    "exclude": ["dist/"],
+    "rules": {
+      "exclude": [
+        // Preserve the library's dynamic Proxy and callback types.
+        "ban-types",
+        "no-explicit-any",
+        // TypeScript emits these .js specifiers for the Node and browser entry points.
+        "no-sloppy-imports",
+        // Browser and SSR DOM windows are not necessarily globalThis.
+        "no-window",
+        "no-window-prefix",
+      ],
+    },
+  },
+}

@@ -41,12 +41,11 @@ const minAbsoluteRegressionMs = Number(process.env.PERF_MIN_ABSOLUTE_REGRESSION_
 // uses for its happy-dom run.
 const shimWindow = new Window({ url: "https://localhost:8080" });
 shimWindow.document.write(`<!doctype html><html lang="en"><head></head><body></body></html>`);
-// @ts-expect-error - install DOM globals before importing the library
-globalThis.window = shimWindow;
-// @ts-expect-error
-globalThis.document = shimWindow.document;
-// @ts-expect-error
-globalThis.MouseEvent = shimWindow.MouseEvent;
+Object.assign(globalThis, {
+    window: shimWindow,
+    document: shimWindow.document,
+    MouseEvent: shimWindow.MouseEvent,
+});
 await shimWindow.happyDOM.waitUntilComplete();
 const { toPerfBaseline, diffPerf, formatPerfReport, formatScaledInteractionReport, summarizeFirstPaint, } = await import("./benchmark.perf.js");
 const MIME = {

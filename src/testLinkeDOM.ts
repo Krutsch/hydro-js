@@ -19,6 +19,7 @@ await runNodeTestSuite("LinkeDOM", registerTestSuite, {
     noFocus,
   "refreshes a JSX listener on the same focused element": noFocus,
   "updateDOM does not remove focus": noFocus,
+  "fills empty roots in place without blurring a focused root": noFocus,
   "binds a two-way single select": noSelect,
   "binds every selection in a native multiple select": noSelect,
   "initializes a multiple select after wiring interpolated options": noSelect,

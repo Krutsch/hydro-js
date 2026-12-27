@@ -16,6 +16,30 @@ test("signal paths read, write and format per path", () => {
     state.user.name.setter((name) => name + "!");
     assert.equal(getValue(state.user.name), "b!");
 });
+test("setters on reactive objects notify observers of the fields they write", () => {
+    class Temperature {
+        celsius = 0;
+        get fahrenheit() {
+            return this.celsius * 1.8 + 32;
+        }
+        set fahrenheit(value) {
+            this.celsius = (value - 32) / 1.8;
+        }
+    }
+    const own = {
+        celsius: 0,
+        set fahrenheit(value) {
+            this.celsius = (value - 32) / 1.8;
+        },
+    };
+    for (const source of [new Temperature(), own]) {
+        const state = reactive(source);
+        const seen = [];
+        observe(state.celsius, (value) => seen.push(value));
+        state.fahrenheit(212);
+        assert.deepEqual(seen, [100]);
+    }
+});
 test("public reactivity entry runs without a DOM", () => {
     assert.equal(typeof globalThis.document, "undefined");
     const count = reactive(1);

@@ -3,9 +3,12 @@ import {
   createHTMLTag,
   discardRenderCandidate,
   getAttributeBindings,
+  observe,
+  setGlobalSchedule,
   setReactivity,
   setShouldSetReactivity,
 } from "./library.js";
+import { batch, computed, effect } from "./composition.js";
 import {
   diffPerf,
   type PerfReport,
@@ -62,6 +65,217 @@ export function registerAdditionalTests(
   } = api;
 
   describe("shared coverage additions", () => {
+    it("releases a disposed null computed slot and its observers", () => {
+      const derived = computed(() => null);
+      const key = (derived as any).keys[0];
+      const stop = hydro.observe(key, () => {});
+      derived.dispose();
+      const released = !(key in hydro) && !hydro.getObservers().has(key);
+      stop();
+      return released && getValue(derived) === undefined;
+    });
+
+    it("releases an effect if its first write fails during flushing", () => {
+      const source = reactive(0);
+      const other = reactive(0);
+      const expected = new Error("flush");
+      const fail = effect(() => {
+        if (getValue(other)) throw expected;
+      });
+      let runs = 0;
+      let disposed = 0;
+      try {
+        effect(() => {
+          getValue(source);
+          runs++;
+          other(1);
+          return () => {
+            disposed++;
+          };
+        });
+        return false;
+      } catch (error) {
+        source(1);
+        return error === expected && runs === 1 && disposed === 1;
+      } finally {
+        fail();
+        unset(source);
+        unset(other);
+      }
+    });
+
+    it("does not let stale unsubscribe handles cancel later registrations", () => {
+      const root = document.createElement("main");
+      let calls = 0;
+      const listen = () => calls++;
+      const first = onTreeChange(listen, root);
+      first();
+      const second = onTreeChange(listen, root);
+      first();
+      const unmount = render(root, "", false);
+      const rows = reactive([1]);
+      view(root, rows, () => html`<p>value</p>`);
+      second();
+      unmount();
+      return calls === 1;
+    });
+
+    it("schedules cyclic proxy graphs without recursion", () => {
+      const state = reactive({ child: {} });
+      const root = getValue(state);
+      root.child.parent = root;
+      try {
+        setGlobalSchedule(true);
+        return root.asyncUpdate && root.child.asyncUpdate;
+      } finally {
+        delete root.child.parent;
+        setGlobalSchedule(false);
+        unset(state);
+      }
+    });
+
+    it("keeps nullish slots empty and does not rewrite child arrays", () => {
+      const child = html`<i>item</i>`;
+      const nodes = Object.freeze([child]);
+      const element = html`<p>${null}${nodes}${undefined}</p>`;
+      return element.textContent === "item" && nodes[0] === element.firstChild;
+    });
+
+    it("binds cached HTML listeners without converting callbacks to text", () => {
+      let calls = 0;
+      const handler = () => calls++;
+      handler.toString = () => {
+        throw new Error("unexpected conversion");
+      };
+      const button = html`<button onclick=${handler}>click</button>`;
+      const unmount = render(button, "", false);
+      button.click();
+      unmount();
+      button.click();
+      return calls === 1;
+    });
+
+    it("consumes an empty attribute spread without looping", () => {
+      const props = reactive({});
+      const element = html`<p ${props}>text</p>`;
+      unset(props);
+      return !element.hasAttributes() && element.textContent === "text";
+    });
+
+    it("releases all roots and bindings even when a cleanup throws", () => {
+      const value = reactive("text");
+      const fragment = html`<i>${value}</i><b>${value}</b>`;
+      const first = fragment.firstChild;
+      const last = fragment.lastChild;
+      const expected = new Error("cleanup");
+      let cleaned = false;
+      onCleanup(() => {
+        throw expected;
+      }, first);
+      onCleanup(() => {
+        cleaned = true;
+      }, first);
+      const unmount = render(fragment, "", false);
+      try {
+        unmount();
+        return false;
+      } catch (error) {
+        return (
+          error === expected &&
+          cleaned &&
+          !first.isConnected &&
+          !last.isConnected &&
+          !internals.allNodeChanges.has(first.firstChild) &&
+          !internals.allNodeChanges.has(last.firstChild)
+        );
+      } finally {
+        unmount();
+        unset(value);
+      }
+    });
+
+    it("keeps ordinary trace keys separate from metadata and prototype names", () => {
+      const state = reactive({
+        size: 1,
+        ["__proto__"]: "before",
+        constructor: "own",
+      });
+      const node = html`<p>
+        ${state.size}/${state.__proto__}/${state.constructor}
+      </p>`;
+      const unmount = render(node, "", false);
+      try {
+        state({ size: 2, ["__proto__"]: "after", constructor: "next" });
+        return node.textContent.trim() === "2/after/next";
+      } finally {
+        unmount();
+        unset(state);
+      }
+    });
+
+    it("shrinks positional views with multiple roots per row", async () => {
+      const root = document.createElement("main");
+      const unmount = render(root, "", false);
+      const rows = reactive([{ id: 1 }, { id: 2 }]);
+      let cleaned = 0;
+      try {
+        view(root, rows, (_item: unknown, index: number) => {
+          const row = html`<b>${rows[index].id}</b><i>!</i>`;
+          onCleanup(() => cleaned++, row.lastChild);
+          return row;
+        });
+        rows([{ id: 3 }]);
+        await sleep(20);
+        getValue(rows)[0].id = 4;
+        return (
+          root.textContent === "4!" &&
+          getValue(rows).length === 1 &&
+          cleaned === 2
+        );
+      } finally {
+        unmount();
+      }
+    });
+
+    it("tracks shared row positions through batched moves and two-way edits", () => {
+      const data = reactive([{ label: "A" }, { label: "B" }, { label: "C" }]);
+      const rows = getValue(data);
+      const original = rows[0];
+      rows[0] = rows[1];
+      const root = html`<main></main>`;
+      for (let index = 0; index < 3; index++) {
+        root.append(
+          html`<p title=${data[index].label}>
+            ${data[index].label}<input two-way=${data[index].label} />
+          </p>`,
+        );
+      }
+      const labels = () =>
+        [...root.children].map((row) => row.textContent.trim()).join(",");
+      const unmount = render(root, "", false);
+      try {
+        rows[1].label = "X";
+        if (labels() !== "X,X,C") return false;
+        batch(() => {
+          rows[0] = original;
+          [rows[1], rows[2]] = [rows[2], rows[1]];
+          rows[1].label = "Y";
+        });
+        const field = root.children[2].querySelector("input");
+        field.value = "Z";
+        field.dispatchEvent(new window.Event("input"));
+        return (
+          labels() === "A,Y,Z" &&
+          root.children[1].title === "Y" &&
+          rows[2].label === "Z" &&
+          rows[1].label === "Y"
+        );
+      } finally {
+        unmount();
+        unset(data);
+      }
+    });
+
     it("wires reactive nodes inserted while traversing", () => {
       const child = document.createElement("span");
       child.textContent = "{{nestedDuringTraversal}}";
@@ -202,6 +416,370 @@ export function registerAdditionalTests(
           unset(state);
         }
       });
+    }
+
+    for (const reuse of [true, false]) {
+      for (const [kind, change] of [
+        ["no change", () => {}],
+        ["a primitive", (state) => state(5)],
+        ["an array", (state) => state([1])],
+        ["another Proxy", (state, other) => state(getValue(other))],
+        ["unset", (state) => unset(state)],
+      ] as [string, (state: any, other: any) => void][]) {
+        it(`updates an alias view after ${kind} on the original signal (reuse: ${reuse})`, () => {
+          setReuseElements(reuse);
+          const state = reactive({ label: "before" });
+          const early = html`<p title=${state.label}>${state.label}</p>`;
+          const alias = reactive(getValue(state));
+          const other = reactive({ label: "other" });
+          const late = html`<p title=${state.label}>${state.label}</p>`;
+          const view = html`<p title=${alias.label}>${alias.label}</p>`;
+          const views = [early, late, view] as HTMLElement[];
+          const stops = views.map((elem) => render(elem, "", false));
+          const shows = (elem: HTMLElement, value: string) =>
+            elem.title === value && elem.textContent === value;
+          try {
+            change(state, other);
+            const kept = shows(views[2], "before");
+            alias({ label: "replaced" });
+            const replaced = shows(views[2], "replaced");
+            // Without reuse a view follows only the first replacement.
+            if (!reuse) return kept && replaced;
+            getValue(alias).label = "written";
+            const written = shows(views[2], "written");
+            if (kind !== "no change") return kept && replaced && written;
+
+            const separate = views.slice(0, 2).every((v) => shows(v, "before"));
+            state({ label: "own" });
+            return (
+              kept &&
+              replaced &&
+              written &&
+              separate &&
+              views.slice(0, 2).every((v) => shows(v, "own")) &&
+              shows(views[2], "written")
+            );
+          } finally {
+            setReuseElements(true);
+            for (const stop of stops) stop();
+            unset(alias);
+            unset(state);
+            unset(other);
+          }
+        });
+      }
+    }
+
+    for (const [kind, change] of [
+      [
+        "swapped",
+        (a, b) => {
+          const row = a[0];
+          a[0] = b[0];
+          b[0] = row;
+          a[0].t = "written";
+        },
+      ],
+      [
+        "shared and replaced in the source",
+        (a, b) => {
+          a[0] = b[0];
+          b[0] = { t: "new" };
+          a[0].t = "written";
+        },
+      ],
+      [
+        "shared and replaced in the target",
+        (a, b) => {
+          a[0] = b[0];
+          a[0] = { t: "new" };
+          b[0].t = "written";
+        },
+      ],
+    ] as [string, (a: any[], b: any[]) => void][]) {
+      it(`keeps two lists apart when a row at the same index is ${kind}`, () => {
+        const lists = [reactive([{ t: "a" }]), reactive([{ t: "b" }])];
+        const views = lists.map(
+          (list) => html`<p title=${list[0].t}>${list[0].t}</p>` as HTMLElement,
+        );
+        const stops = views.map((elem) => render(elem, "", false));
+        try {
+          change(getValue(lists[0]), getValue(lists[1]));
+          return views.every((elem, index) => {
+            const { t } = getValue(lists[index])[0];
+            return elem.title === t && elem.textContent === t;
+          });
+        } finally {
+          for (const stop of stops) stop();
+          for (const list of lists) unset(list);
+        }
+      });
+    }
+
+    for (const early of [true, false]) {
+      for (const batched of [true, false]) {
+        it(`keeps nested views of two signals apart (view before alias: ${early}, batch: ${batched})`, () => {
+          const run = batched ? batch : (fn: () => void) => fn();
+          const state = reactive({ x: { a: "1" } });
+          const field = (signal: any) =>
+            html`<p title=${signal.x.a}>${signal.x.a}</p>` as HTMLElement;
+          let own = early && field(state);
+          const alias = reactive(getValue(state));
+          own ||= field(state);
+          const view = field(alias);
+          const both = html`<p title=${alias.x.a}>
+            ${state.x.a}${alias.x.a}
+          </p>` as HTMLElement;
+          const input = html`<input two-way=${alias.x.a} />` as any;
+          const elems = [own, view, both, input] as HTMLElement[];
+          const stops = elems.map((elem) => render(elem, "", false));
+          const shows = (first: string, second: string) =>
+            [own, view].every((elem, index) => {
+              const value = index ? second : first;
+              return elem.title === value && elem.textContent === value;
+            }) &&
+            both.title === second &&
+            both.textContent!.trim() === first + second &&
+            input.value === second;
+          try {
+            const results = [shows("1", "1")];
+            run(() => alias({ x: { a: "2" } }));
+            results.push(shows("1", "2"));
+            run(() => (getValue(state).x.a = "3"));
+            results.push(shows("3", "2"));
+            input.value = "4";
+            input.dispatchEvent(new window.Event("input"));
+            results.push(shows("3", "4") && getValue(state).x.a === "3");
+            run(() => state({ x: { a: "5" } }));
+            results.push(shows("5", "4"));
+            return results.every(Boolean);
+          } finally {
+            for (const stop of stops) stop();
+            unset(alias);
+            unset(state);
+          }
+        });
+      }
+    }
+
+    for (const reuse of [true, false]) {
+      it(`keeps observers of an object until its last signal is unset (reuse: ${reuse})`, () => {
+        setReuseElements(reuse);
+        try {
+          const state = reactive({ a: "1" });
+          const alias = reactive(getValue(state));
+          const object = getValue(state);
+          const seen: string[] = [];
+          observe(alias.a, (value: string) => seen.push(value));
+          unset(state);
+          object.a = "2";
+          const kept = seen.join() === "2";
+          unset(alias);
+          seen.length = 0;
+          object.a = "3";
+          return kept && !seen.length;
+        } finally {
+          setReuseElements(true);
+        }
+      });
+    }
+
+    for (const [kind, before, after] of [
+      ["strings", ["a", "b"], ["x", "b"]],
+      ["strings and appends", ["a", "b"], ["x", "b", "c"]],
+      ["numbers", [1, 2], [3, 2]],
+      ["numbers and appends", [1, 2], [3, 2, 4]],
+      ["null by an object", [null, { t: 1 }], [{ t: 2 }, { t: 1 }]],
+      ["an object by null", [{ t: 1 }, { t: 2 }], [null, { t: 2 }]],
+      ["an object by a string", [{ t: 1 }, { t: 2 }], [{ t: 3 }, "s"]],
+      ["a row with its own constructor", [{ t: 1, constructor: "old" }], [{ t: 2 }]],
+      ["an array by a shorter one", [[1, 2]], [[5]]],
+      ["an array by an object", [[1, 2]], [{ t: 1 }]],
+    ] as [string, any[], any[]][]) {
+      it(`renders list rows again when an update replaces ${kind}`, () => {
+        const root = document.createElement("ul");
+        const stop = render(root, "", false);
+        const expected = after.map((row) => JSON.stringify(row)).join("|");
+        const data = reactive(before);
+        try {
+          view(root, data, (row: any) => {
+            const elem = document.createElement("li");
+            elem.textContent = JSON.stringify(row);
+            return elem;
+          });
+          data(after);
+          const model = getValue(data)
+            .map((row: any) => JSON.stringify(row))
+            .join("|");
+          return (
+            model === expected &&
+            Array.from(root.children, (row) => row.textContent).join("|") ===
+              expected
+          );
+        } finally {
+          stop();
+        }
+      });
+    }
+
+    it("moves every alias view with the original signal", () => {
+      const state = reactive({ label: "before" });
+      const aliases = [reactive(getValue(state)), reactive(getValue(state))];
+      const elem = html`<p title=${aliases[0].label}>
+        ${state.label}${aliases[0].label}${aliases[1].label}
+      </p>` as HTMLElement;
+      const only = html`<p>${aliases[1].label}</p>` as HTMLElement;
+      const stops = [elem, only].map((node) => render(node, "", false));
+      const shows = (value: string) =>
+        elem.title === value &&
+        elem.textContent!.trim() === value.repeat(3) &&
+        only.textContent === value;
+      try {
+        state({ label: "after" });
+        const moved = shows("after");
+        getValue(state).label = "written";
+        const written = shows("written");
+        state({ label: "again" });
+        return moved && written && shows("again");
+      } finally {
+        for (const stop of stops) stop();
+        for (const signal of [...aliases, state]) unset(signal);
+      }
+    });
+
+    for (const bound of [true, false]) {
+      for (const [kind, next] of [
+        ["replaces", [{ a: "3" }, { a: "4", b: "5" }]],
+        ["replaces a later row", [{ a: "3", b: "6" }, { a: "4" }]],
+        ["appends", [{ a: "3" }, { a: "4", b: "5" }, { a: "7" }]],
+      ] as [string, any[]][]) {
+        it(`drops fields that a new row lacks when an update ${kind} (bind: ${bound})`, () => {
+          const root = document.createElement("ul");
+          const stop = render(root, "", false);
+          const data = reactive([
+            { a: "1", b: "2" },
+            { a: "1", b: "2" },
+          ]);
+          const full = next.map((row) => ({ ...row, b: "9" }));
+          const shows = (rows: any[]) =>
+            JSON.stringify(getValue(data)) === JSON.stringify(rows) &&
+            Array.from(root.children, (row) => row.textContent).join() ===
+              rows.map((row) => `${row.a}-${row.b ?? ""}`).join();
+          try {
+            view(root, data, (item: any, index: number) =>
+              bound
+                ? html`<li>${data[index].a}-${data[index].b}</li>`
+                : html`<li>${item.a}-${item.b ?? ""}</li>`,
+            );
+            const expected = structuredClone(next);
+            data(next);
+            const dropped = shows(expected);
+            data(structuredClone(full));
+            return dropped && (!bound || shows(full));
+          } finally {
+            stop();
+            unset(data);
+          }
+        });
+      }
+    }
+
+    for (const batched of [false, true]) {
+      it(`keeps observers of a row that loses a field and renders it again (batched: ${batched})`, async () => {
+        const root = document.createElement("ul");
+        const data = reactive([{ a: "1", b: "2" }] as any[]);
+        const outside = html`<p>${data[0].a}-${data[0].b}</p>` as HTMLElement;
+        const stops = [root, outside].map((node) => render(node, "", false));
+        const seen: unknown[] = [];
+        const write = async (rows: any[]) => {
+          if (batched) batch(() => data(rows));
+          else data(rows);
+          await sleep(50);
+        };
+        try {
+          view(root, data, (item: any) =>
+            item.b ? html`<li>${item.b}</li>` : html`<li>none</li>`,
+          );
+          observe(data[0].a, (value: unknown) => seen.push(value));
+          observe(data[0].b, (value: unknown) => seen.push(value));
+          await write([{ a: "3" }]);
+          const dropped =
+            root.textContent === "none" &&
+            outside.textContent === "3-" &&
+            JSON.stringify(getValue(data)) === '[{"a":"3"}]' &&
+            seen.join() === ",3";
+          await write([{ a: "4", b: "5" }]);
+          return (
+            dropped && outside.textContent === "4-5" && seen.join() === ",3,4,5"
+          );
+        } finally {
+          for (const stop of stops) stop();
+          unset(data);
+        }
+      });
+    }
+
+    it("keeps the elements of rows that lose no field", () => {
+      const root = document.createElement("ul");
+      const stop = render(root, "", false);
+      const data = reactive([{ a: "1" }, { a: "2" }]);
+      try {
+        view(
+          root,
+          data,
+          (_: any, index: number) =>
+            html`<li>${data[index].a}${data[index].b}</li>`,
+        );
+        const rows = Array.from(root.children);
+        data([{ a: "3" }, { a: "4", b: "5" }]);
+        return (
+          root.textContent === "345" &&
+          rows.every((row, index) => row === root.children[index])
+        );
+      } finally {
+        stop();
+        unset(data);
+      }
+    });
+
+    for (const reuse of [true, false]) {
+      for (const bound of [true, false]) {
+        for (const [kind, change] of [
+          [
+            "replaces and appends",
+            ([a, , c]) => [a, { t: "B" }, c, { t: "d" }],
+          ],
+          ["reorders and appends", ([a, b, c]) => [a, c, b, { t: "d" }]],
+          ["inserts", ([a, b, c]) => [a, { t: "X" }, b, c]],
+          ["appends", ([a, b, c]) => [a, b, c, { t: "d" }]],
+        ] as [string, (rows: any[]) => any[]][]) {
+          it(`renders every row when an update ${kind} (reuse: ${reuse}, bind: ${bound})`, () => {
+            setReuseElements(reuse);
+            const root = document.createElement("ul");
+            const stop = render(root, "", false);
+            const data = reactive([{ t: "a" }, { t: "b" }, { t: "c" }]);
+            const matches = () =>
+              Array.from(root.children, (row) => row.textContent).join() ===
+              getValue(data)
+                .map((row: any) => row.t)
+                .join();
+            try {
+              view(root, data, (_: any, index: number) =>
+                bound
+                  ? html`<li bind=${data[index]}>${data[index].t}</li>`
+                  : html`<li>${data[index].t}</li>`,
+              );
+              data(change([...getValue(data)]));
+              const rendered = matches();
+              getValue(data)[1].t = "written";
+              return rendered && matches();
+            } finally {
+              setReuseElements(true);
+              stop();
+            }
+          });
+        }
+      }
     }
 
     it("discards only a detached render candidate the caller owns", async () => {
@@ -460,14 +1038,9 @@ export function registerAdditionalTests(
           ],
         },
       };
-      const operationDelta = diffPerf(
-        operationRegression,
-        baseline,
-      ).deltas[0];
-      const firstPaintDelta = diffPerf(
-        operationRegression,
-        baseline,
-      ).firstPaintDeltas[0];
+      const operationDelta = diffPerf(operationRegression, baseline).deltas[0];
+      const firstPaintDelta = diffPerf(operationRegression, baseline)
+        .firstPaintDeltas[0];
       return (
         diffPerf(report, baseline).failures.length === 0 &&
         operationDelta.regressed &&
@@ -605,7 +1178,7 @@ export function registerAdditionalTests(
       }
     });
 
-    it("keeps legacy marker substitution consistent across slot counts", () => {
+    it("keeps values that look like markers as text", () => {
       const middle = reactive("before");
       const show = (attr: string, text: string) =>
         html`<p data-text="${attr}|${middle}|${"$&"}|${"four"}|${"five"}">
@@ -623,12 +1196,13 @@ export function registerAdditionalTests(
       try {
         middle("after");
         return (
-          first.getAttribute("data-text") === "after|after|$&|four|five" &&
-          first.textContent.trim() === "after|after|$&|four|five" &&
+          first.getAttribute("data-text") ===
+            "__hydro1__|after|$&|four|five" &&
+          first.textContent.trim() === "__hydro6__|after|$&|four|five" &&
           second.getAttribute("data-text") === "different|after|$&|four|five" &&
           second.textContent.trim() === "second|after|$&|four|five" &&
-          sparse.getAttribute("data-text") === "after|after" &&
-          sparse.textContent.trim() === "after|after"
+          sparse.getAttribute("data-text") === "__hydro1__|after" &&
+          sparse.textContent.trim() === "__hydro3__|after"
         );
       } finally {
         stopFirst();
@@ -638,7 +1212,7 @@ export function registerAdditionalTests(
       }
     });
 
-    it("keeps dense marker replacement sequential for assembled and overlapping tokens", () => {
+    it("keeps slots apart when values and static text form a marker", () => {
       const fields = Array<string>(10).fill("safe_value");
       const attr = [
         '<p data-text="',
@@ -672,8 +1246,8 @@ export function registerAdditionalTests(
       const overlapping = buildText();
       return (
         assembled.getAttribute("data-text") ===
-          ["two", "two", ...fields].join("|") &&
-        overlapping.textContent === "onetwo__hydro2twohydro3__five"
+          ["__hydro1__", "two", ...fields].join("|") &&
+        overlapping.textContent === "onetwothreehydro1fourfive"
       );
     });
 
@@ -1479,6 +2053,170 @@ export function registerAdditionalTests(
       unmount();
       unset(data);
       return condition;
+    });
+
+    it("updates the right rows after swapping and sorting proxies", () => {
+      const data = reactive([3, 1, 2, 5, 4].map((x) => ({ x })));
+      const list = html`<ul></ul>`;
+      for (let i = 0; i < 5; i++) list.append(html`<li>${data[i].x}</li>`);
+      const unmount = render(list, "", false);
+      const rows: { x: number | string }[] = getValue(data);
+      [rows[0], rows[1]] = [rows[1], rows[0]];
+      const swapped = list.textContent === "13254";
+      rows
+        .toSorted((first, second) => Number(first.x) - Number(second.x))
+        .forEach((row, index) => (rows[index] = row));
+      const sorted = list.textContent === "12345";
+      rows.forEach((row, index) => (row.x = `n${index}`));
+      const updated = list.textContent === "n0n1n2n3n4";
+      unmount();
+      unset(data);
+      return swapped && sorted && updated;
+    });
+
+    it("still swaps rows after a tree change handler threw", () => {
+      setReuseElements(false);
+      const data = reactive([{ id: 1 }, { id: 2 }]);
+      const rows = getValue(data);
+      const list = html`<ul>
+        <li bind=${data[0]}>1</li>
+        <li bind=${data[1]}>2</li>
+      </ul>`;
+      const unmount = render(list, "", false);
+      const text = () => list.textContent.replace(/\s/g, "");
+      const stop = onTreeChange(() => {
+        throw new Error("handler failed");
+      }, list);
+
+      let threw = false;
+      try {
+        rows[0] = rows[1];
+      } catch {
+        threw = true;
+      }
+      stop();
+      const swapped = text() === "21";
+      rows[0] = rows[1];
+      const swappedBack = text() === "12" && rows[0].id === 1;
+
+      unmount();
+      unset(data);
+      setReuseElements(true);
+      return threw && swapped && swappedBack;
+    });
+
+    it("follows a proxy that is assigned over another one", () => {
+      hydro.assignedA = { name: "A" };
+      hydro.assignedB = { name: "B" };
+      const previous = hydro.assignedA;
+      const next = hydro.assignedB;
+      const elem = html`<p>{{assignedA.name}}</p>`;
+      const unmount = render(elem, "", false);
+      hydro.assignedA = next;
+      const assigned = elem.textContent === "B";
+      previous.name = "stale";
+      const detached = elem.textContent === "B";
+      next.name = "B2";
+      const followed = elem.textContent === "B2";
+      unmount();
+      hydro.assignedA = null;
+      hydro.assignedB = null;
+      return assigned && detached && followed;
+    });
+
+    it("does not add bound proxies to a bound array", () => {
+      const list = reactive([1]);
+      const other = reactive({ y: 1 });
+      const elem = html`<p bind="${list} ${other}">x</p>`;
+      const unmount = render(elem, "", false);
+      const condition = getValue(list).length === 1;
+      unmount();
+      unset(list);
+      unset(other);
+      return condition;
+    });
+
+    it("renders html rows with nodes, node arrays and fragments in views", () => {
+      const root = html`<div></div>`;
+      const unmount = render(root, "", false);
+      const label = reactive("T");
+      const data = reactive([{ n: 1 }]);
+      let rendered = 0;
+      setReuseElements(false);
+      try {
+        view(root, data, (item: any) => {
+          const row = html`<i>${label}</i>${html`<b>${item.n}</b>`}${[
+              html`<u>${item.n}</u>`,
+            ]}`;
+          onRender(() => rendered++, row.firstChild);
+          return row;
+        });
+        const mounted = root.textContent === "T11" && rendered === 1;
+        data([{ n: 2 }, { n: 3 }]);
+        const replaced = root.textContent === "T22T33" && rendered === 3;
+        label("L");
+        return (
+          mounted &&
+          replaced &&
+          root.textContent === "L22L33" &&
+          root.querySelectorAll("b").length === 2 &&
+          !root.querySelector("template")
+        );
+      } finally {
+        setReuseElements(true);
+        unmount();
+        unset(label);
+      }
+    });
+
+    it("reuses an element whose events are declared in another order", () => {
+      const calls: string[] = [];
+      const log = (entry: string) => () => calls.push(entry);
+      const target = html`<button onclick=${log("old click")} onfoo=${log("old foo")}>x</button>`;
+      const unmount = render(target, "", false);
+      const fire = (name: string) => target.dispatchEvent(new window.Event(name));
+      try {
+        render(
+          html`<button onfoo=${log("new foo")} onclick=${log("new click")}>x</button>`,
+          target,
+          false,
+        );
+        const reused = target.isConnected;
+        fire("click");
+        fire("foo");
+
+        const fewer = html`<button onclick=${log("last")}>x</button>`;
+        const remove = render(fewer, target, false);
+        const replaced = fewer.isConnected && !target.isConnected;
+        remove();
+        return reused && replaced && calls.join() === "new click,new foo";
+      } finally {
+        unmount();
+      }
+    });
+
+    it("replaces one reactive handler and keeps the other events", async () => {
+      const calls: string[] = [];
+      const handler = reactive(() => calls.push("first"));
+      const button = html`<button onclick=${handler} onfoo=${() => calls.push("foo")}></button>`;
+      const unmount = render(button, "", false);
+      const fire = () => {
+        button.dispatchEvent(new window.Event("click"));
+        button.dispatchEvent(new window.Event("foo"));
+      };
+      try {
+        fire();
+        handler(() => () => calls.push("second"));
+        await sleep(5);
+        fire();
+        unmount();
+        await sleep(5);
+        fire();
+        return calls.join() === "first,foo,second,foo";
+      } finally {
+        unmount();
+        unset(handler);
+      }
     });
 
     it("keeps bound keyed rows in order after a swap", async () => {

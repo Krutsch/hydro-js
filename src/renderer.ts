@@ -1,7 +1,6 @@
 import {
   getValue as readValue,
   isPromise,
-  type ReactiveSignal,
   type ReadableSignal,
   readRendererSignal,
   rendererSignalKey,
