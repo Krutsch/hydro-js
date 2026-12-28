@@ -1,11 +1,14 @@
 import {
+  attempt,
+  combineErrors,
   createReadonlyValue,
+  ensureHandlers,
   hydro,
-  type hydroObject,
   installCompositionRuntime,
   installReadTracking,
   isPromise,
   keysOf,
+  rawTarget,
   type ReadonlySignal,
   setPublicationBatch,
 } from "./reactivity.js";
@@ -16,13 +19,23 @@ export type EffectCallback = (
   onCleanup: CleanupRegistrar,
 ) => void | (() => void);
 
+type Dependency = {
+  version: number;
+  registry: ReturnType<typeof ensureHandlers>;
+  key: PropertyKey;
+};
 type Computation = {
   dirty: boolean;
   running: boolean;
   stopped: boolean;
-  dependencies: Map<hydroObject, Map<PropertyKey, () => void>>;
+  version: number;
+  // Runs during the flush with this id, to detect cycles.
+  flush: number;
+  runs: number;
+  // Keyed by handler Set, which stays the same when a new object adopts it.
+  dependencies: Map<Set<Function>, Dependency>;
   cleanups: (() => void)[];
-  invalidate(): void;
+  invalidate(handlers: Set<Function>): void;
   run(): void;
   stop(): void;
 };
@@ -36,6 +49,7 @@ let tracking = false;
 let active: Computation | undefined;
 let inTransaction = false;
 let batching = 0;
+let flushes = 0;
 const derivations = new Set<Computation>();
 const effects = new Set<Computation>();
 const computedValues = new Map<PropertyKey, Computation>();
@@ -43,24 +57,27 @@ const invalidators = new WeakSet<Function>();
 const observers = new Map<object, Map<Function, [unknown, unknown]>>();
 let publications: Map<object, Map<PropertyKey, Publication>> | undefined;
 
-function attempt(errors: unknown[], action: () => void) {
-  try {
-    action();
-  } catch (error) {
-    errors.push(error);
-  }
+const failure = "Reactive work failed";
+
+// Throws the error together with those of the cleanup.
+function failAfter(error: unknown, cleanup: () => void): never {
+  const errors = [error];
+  attempt(errors, cleanup);
+  throw combineErrors(errors, failure);
 }
 
 function report(errors: unknown[]) {
-  if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, "Reactive work failed");
+  if (errors.length) throw combineErrors(errors, failure);
 }
 
-function clearDependencies({ dependencies }: Computation) {
-  for (const keys of dependencies.values()) {
-    for (const stop of keys.values()) stop();
+// Drops the dependencies that the current version did not read.
+function clearDependencies(current: Computation) {
+  for (const [handlers, { version, registry, key }] of current.dependencies) {
+    if (version === current.version) continue;
+    handlers.delete(current.invalidate);
+    if (!handlers.size && registry.get(key) === handlers) registry.delete(key);
+    current.dependencies.delete(handlers);
   }
-  dependencies.clear();
 }
 
 function transaction<Value>(
@@ -77,9 +94,7 @@ function transaction<Value>(
     try {
       value = action(a, b, c, d);
     } catch (error) {
-      const errors = [error];
-      attempt(errors, flush);
-      report(errors);
+      failAfter(error, flush);
     }
     if (derivations.size || observers.size || effects.size || publications)
       flush();
@@ -104,9 +119,13 @@ function initialize() {
     },
     notify(handlers, value, previous, called) {
       for (const handler of handlers) {
+        if (invalidators.has(handler)) {
+          handler(handlers);
+          continue;
+        }
         if (called?.has(handler)) continue;
         called?.add(handler);
-        if (!batching || invalidators.has(handler)) {
+        if (!batching) {
           handler(value, previous);
         } else {
           let pending = observers.get(handlers);
@@ -129,30 +148,41 @@ function initialize() {
 function trackReads() {
   if (tracking) return;
   tracking = true;
-  installReadTracking((owner, key) => {
-    if (computedValues.size && owner === hydro) {
+  const signals = hydro[rawTarget];
+  installReadTracking((target, key) => {
+    if (computedValues.size && target === signals) {
       const computed = computedValues.get(key);
       if (computed?.running) throw new Error("Reactive computation cycle");
       if (computed?.dirty) transaction(computed.run);
     }
     const current = active;
     if (!current || current.stopped) return;
-    let keys = current.dependencies.get(owner);
-    if (!keys) current.dependencies.set(owner, (keys = new Map()));
-    if (!keys.has(key)) {
-      active = undefined;
-      try {
-        keys.set(key, owner.observe(key, current.invalidate)!);
-      } finally {
-        active = current;
+    const { dependencies, version } = current;
+    const registry = ensureHandlers(target);
+    let handlers = registry.get(key);
+    if (!handlers) registry.set(key, (handlers = new Set()));
+    const known = dependencies.get(handlers);
+    if (known) {
+      if (known.version === version) return;
+      known.version = version;
+      // Move to the end, as a new subscription would: this keeps the run order.
+      if (handlers.size > 1) {
+        handlers.delete(current.invalidate);
+        handlers.add(current.invalidate);
+      } else if (target !== signals) {
+        registry.delete(key);
+        registry.set(key, handlers);
       }
+    } else {
+      handlers.add(current.invalidate);
+      dependencies.set(handlers, { version, registry, key });
     }
   });
 }
 
 function flush() {
   const errors: unknown[] = [];
-  const executions = new Map<Computation, number>();
+  const id = ++flushes;
   let observerExecutions: Map<object, Map<Function, number>> | undefined;
   try {
     while (
@@ -167,7 +197,7 @@ function flush() {
         setPublicationBatch(undefined);
         for (const updates of pending.values()) {
           for (const { publish, previous } of updates.values()) {
-            attempt(errors, () => publish(previous));
+            attempt(errors, publish, previous);
           }
         }
         continue;
@@ -188,7 +218,7 @@ function flush() {
             if (count > 100) {
               errors.push(new Error("Reactive observer cycle"));
             } else {
-              attempt(errors, () => handler(...values));
+              attempt(errors, handler, ...values);
             }
           }
           if (!handlers.size && observers.get(owner) === handlers) {
@@ -198,9 +228,11 @@ function flush() {
         continue;
       }
       for (const current of queue) {
-        const count = (executions.get(current) ?? 0) + 1;
-        executions.set(current, count);
-        if (count > 100) {
+        if (current.flush !== id) {
+          current.flush = id;
+          current.runs = 0;
+        }
+        if (++current.runs > 100) {
           attempt(errors, current.stop);
           errors.push(new Error("Reactive computation cycle"));
         } else {
@@ -231,10 +263,19 @@ function computation(
     dirty: true,
     running: false,
     stopped: false,
+    version: 0,
+    flush: 0,
+    runs: 0,
     dependencies: new Map(),
     cleanups: [],
-    invalidate() {
+    invalidate(handlers) {
       if (current.stopped) return;
+      // A run ignores writes to what it has not read yet.
+      if (
+        current.running &&
+        current.dependencies.get(handlers)?.version !== current.version
+      )
+        return;
       current.dirty = true;
       queue.add(current);
     },
@@ -248,7 +289,7 @@ function computation(
       try {
         cleanup();
         if (current.stopped) return;
-        clearDependencies(current);
+        current.version++;
         active = current;
         current.running = true;
         const returned = callback((cleanup) => {
@@ -266,10 +307,9 @@ function computation(
             returned();
           } else current.cleanups.push(returned);
         }
+        clearDependencies(current);
       } catch (error) {
-        const errors = [error];
-        attempt(errors, current.stop);
-        report(errors);
+        failAfter(error, current.stop);
       } finally {
         current.running = false;
         active = previous;
@@ -281,6 +321,7 @@ function computation(
       callback = undefined!;
       current.dirty = false;
       queue.delete(current);
+      current.version++;
       clearDependencies(current);
       const previous = active;
       active = undefined;
@@ -302,9 +343,7 @@ export function effect(callback: EffectCallback): () => void {
   try {
     transaction(current.run);
   } catch (error) {
-    const errors = [error];
-    attempt(errors, current.stop);
-    report(errors);
+    failAfter(error, current.stop);
   }
   return current.stop;
 }

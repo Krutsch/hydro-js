@@ -1,4 +1,4 @@
-import { getValue, deferPublication, canWriteReactiveValue, globalSchedule, hydro, hydroToReactive, isFunction, isObject, isProxy, keysOf, observe, proxyValue, rawTarget, reactive, reactiveAliases, reactiveSymbol, readRendererSignal, registerNodeBindings, rendererSignalKey, resolveObject, reuseElements, setAsyncUpdate, setGlobalSchedule, setReuseElements, subscribe, subscribeRendererSignal, ternary, unobserve, unset, watchEffect, } from "./reactivity.js";
+import { attempt, combineErrors, getValue, deferPublication, canWriteReactiveValue, globalSchedule, hydro, hydroToReactive, isAsync, isFunction, isObject, isProxy, keysOf, observe, proxyValue, rawOf, reactive, reactiveAliases, reactiveSymbol, readRendererSignal, registerNodeBindings, rendererSignalKey, resolveObject, reuseElements, setAsyncUpdate, setGlobalSchedule, setReuseElements, subscribe, subscribeRendererSignal, ternary, unobserve, unset, watchEffect, } from "./reactivity.js";
 const tracePosition = Symbol();
 const traceCount = Symbol();
 const nextGroup = Symbol();
@@ -37,32 +37,23 @@ function addToOneOrMany(current, value) {
     }
     return [current, value];
 }
-function attempt(errors, action, ...args) {
-    try {
-        return action(...args);
-    }
-    catch (error) {
-        errors.push(error);
-    }
+function listOf(value) {
+    return Array.isArray(value) ? value : [value];
 }
 function runOneOrMany(value) {
-    if (Array.isArray(value)) {
-        const errors = [];
-        for (const fn of value)
-            attempt(errors, fn);
-        reportErrors(errors);
-    }
-    else {
-        value();
-    }
+    const errors = [];
+    for (const fn of listOf(value))
+        attempt(errors, fn);
+    reportErrors(errors);
 }
 const reactivityMap = new WeakMap();
 const bindMap = new WeakMap(); // Bind an Element to data. If the data is being unset, the DOM Element disappears too.
 const boundElemProxies = new WeakMap(); // Reverse of bindMap: which Proxies an Element is bound to. Always a list, because the Proxy itself may be an array.
 const onRenderMap = new WeakMap(); // Lifecycle Hook that is being called after rendering
 const onCleanupMap = new WeakMap(); // Lifecycle Hook that is being called when unmount function is being called
-const treeChangeHandlers = new WeakMap();
-const attributeChangeHandlers = new WeakMap();
+// Created on first use, so that writes skip the lookup until someone subscribes.
+let treeChangeHandlers;
+let attributeChangeHandlers;
 const fragmentToElements = new WeakMap(); // Used to retreive Elements from DocumentFragment after it has been rendered â€“ for diffing
 // Assigned by render() the first time it records a fragment, so replaceElement does not statically pull render and the diffing code into bundles that never call it.
 let renderFragmentChild;
@@ -149,8 +140,8 @@ function isDocumentFragment(node) {
 function isEventObject(obj) {
     return (isObject(obj) && "event" /* Placeholder.event */ in obj && "options" /* Placeholder.options */ in obj);
 }
-function rawOf(value) {
-    return value?.[rawTarget] ?? value;
+function isEvent(value) {
+    return isFunction(value) || isEventObject(value);
 }
 function proxyOr(value, fallback) {
     return isObject(value) && isProxy(value) ? value : fallback;
@@ -288,11 +279,7 @@ function addEventListener(node, eventName, listener) {
     }
     const current = elemEventFunctions.get(node);
     const isSame = (entry) => entry.name === eventName && sameListener(entry, event, options);
-    const existing = Array.isArray(current)
-        ? current.find(isSame)
-        : current && isSame(current)
-            ? current
-            : undefined;
+    const existing = current && listOf(current).find(isSame);
     // An object literal: a class instance made diffing rows with events slower.
     const registration = existing ?? {
         name: eventName,
@@ -306,9 +293,6 @@ function addEventListener(node, eventName, listener) {
 }
 function dispatchTrackedEvent(event) {
     Reflect.apply(this.event, event.currentTarget, [event]);
-}
-function listenersOf(handlers) {
-    return Array.isArray(handlers) ? handlers : [handlers];
 }
 function sameListener(registration, event, options) {
     return (registration.event === event &&
@@ -356,7 +340,7 @@ function removeTrackedEventListener(node, eventName, handler) {
     if (!handlers)
         return;
     const remaining = [];
-    for (const entry of listenersOf(handlers)) {
+    for (const entry of listOf(handlers)) {
         if (entry.name === eventName && entry.event === handler)
             removeRegistrations(node, entry);
         else
@@ -368,7 +352,7 @@ function removeTrackedEventListener(node, eventName, handler) {
         elemEventFunctions.set(node, remaining.length === 1 ? remaining[0] : remaining);
 }
 function removeRegistrations(node, handlers) {
-    for (const entry of listenersOf(handlers))
+    for (const entry of listOf(handlers))
         node.removeEventListener(entry.name, entry, entry.options?.capture);
 }
 function purgeTrackedEventListeners(node) {
@@ -404,18 +388,14 @@ function untrackBoundElement(proxy, elem) {
         bindMap.delete(proxy);
 }
 function firstBoundElement(proxy) {
-    const elements = bindMap.get(proxy);
-    return Array.isArray(elements) ? elements[0] : elements;
+    return listOf(bindMap.get(proxy))[0];
 }
 function removeBoundElements(proxy) {
     const elements = bindMap.get(proxy);
     if (!elements)
         return;
     bindMap.delete(proxy);
-    if (Array.isArray(elements))
-        elements.forEach(removeElement);
-    else
-        removeElement(elements);
+    listOf(elements).forEach(removeElement);
 }
 function html(htmlArray, ...variables) {
     return (createCachedHTML(htmlArray, variables) ?? buildHTML(htmlArray, variables));
@@ -444,7 +424,7 @@ function buildHTML(htmlArray, variables, policy, reactivity) {
         else if (isPrimitive(variable) || reactiveSymbol in variable) {
             resolvedVariables[i] = String(variable);
         }
-        else if (isFunction(variable) || isEventObject(variable)) {
+        else if (isEvent(variable)) {
             const funcName = randomText();
             eventFunctions.set(funcName, variable);
             resolvedVariables[i] = funcName;
@@ -462,7 +442,7 @@ function buildHTML(htmlArray, variables, policy, reactivity) {
         else if (isObject(variable)) {
             let result = "";
             for (const [key, value] of Object.entries(variable)) {
-                if (isFunction(value) || isEventObject(value)) {
+                if (isEvent(value)) {
                     const funcName = randomText();
                     eventFunctions.set(funcName, value);
                     result += `${key}="${funcName}"`;
@@ -486,12 +466,8 @@ function buildHTML(htmlArray, variables, policy, reactivity) {
         for (const template of DOM.querySelectorAll("template[id^=lbInsertNodes]"))
             template.replaceWith(insertNodes[index++]);
     }
-    if (!deferred) {
-        if (reactivity === true)
-            wireNewRows([DOM], eventFunctions);
-        else if (reactivity ?? shouldSetReactivity)
-            setReactivity(DOM, eventFunctions);
-    }
+    if (!deferred && (reactivity ?? shouldSetReactivity))
+        setReactivity(DOM, eventFunctions);
     return parsedHTML(DOM, reactivity === true);
 }
 function parser(DOMString, policy) {
@@ -694,10 +670,8 @@ function bindCompiledValue(node, value, attribute) {
         // A keyed store hits V8's store IC; Reflect.set takes the generic runtime
         // path. Strict mode still throws a TypeError for getter-only properties.
         node[attribute] = value;
-        if (value != null && trackNativeEvents) {
-            const element = node;
-            element[nativeEventNames] = addToOneOrMany(element[nativeEventNames], attribute);
-        }
+        if (value != null)
+            trackNativeEvent(node, attribute);
         return;
     }
     if (isReactiveValue(value)) {
@@ -822,7 +796,7 @@ function applyCompiledParts(root, parts, variables) {
         if (markers.length === 1 &&
             attr?.startsWith("on") &&
             !isReactiveValue(variable) &&
-            (isFunction(variable) || isEventObject(variable))) {
+            isEvent(variable)) {
             bindEvent(node, attr, variable);
             continue;
         }
@@ -881,8 +855,7 @@ function wireReactiveValue(node, variable, key, compiledAttribute) {
     if (key === "two-way" /* Placeholder.twoWay */ ||
         resolvedValue == null ||
         isObject(resolvedValue) ||
-        isFunction(resolvedValue) ||
-        isEventObject(resolvedValue)) {
+        isFunction(resolvedValue)) {
         return false;
     }
     const applied = setAttribute(elem, key, resolvedValue);
@@ -959,13 +932,8 @@ function h(name, props, ...children) {
         }
         if (isElementProperty(elem, i, isFragment) && !attributeOnlySet.has(i)) {
             elem[i] = value;
-            if (trackNativeEvents &&
-                !isFragment &&
-                i.startsWith("on") &&
-                isFunction(value)) {
-                const element = elem;
-                element[nativeEventNames] = addToOneOrMany(element[nativeEventNames], i);
-            }
+            if (!isFragment && i.startsWith("on") && isFunction(value))
+                trackNativeEvent(elem, i);
         }
         else {
             setAttribute(elem, i, value);
@@ -1023,6 +991,10 @@ function h(name, props, ...children) {
 // the upgraded one, and customized built-ins keep their own entry.
 const elementProperties = new WeakMap();
 const nativeEventNames = Symbol();
+function trackNativeEvent(elem, name) {
+    if (trackNativeEvents)
+        elem[nativeEventNames] = addToOneOrMany(elem[nativeEventNames], name);
+}
 function isElementProperty(elem, prop, isFragment) {
     if (isFragment)
         return prop in elem;
@@ -1038,21 +1010,6 @@ function isElementProperty(elem, prop, isFragment) {
         properties.set(prop, known);
     }
     return known;
-}
-/* c8 ignore end */
-function wireNewRows(elements, eventFunctions) {
-    for (const element of elements) {
-        if (isDocumentFragment(element)) {
-            let child = element.firstChild;
-            while (child) {
-                setReactivity(child, eventFunctions);
-                child = child.nextSibling;
-            }
-        }
-        else {
-            setReactivity(element, eventFunctions);
-        }
-    }
 }
 function wireSelectBindings(bindings) {
     if (!bindings)
@@ -1187,7 +1144,7 @@ function setReactivitySingle(node, key, val, compiledAttribute) {
                 attr_OR_text = attr_OR_text.replace(hydroMatch, "");
                 node.removeAttribute("two-way" /* Placeholder.twoWay */);
             }
-            else if (isFunction(resolvedValue) || isEventObject(resolvedValue)) {
+            else if (isEvent(resolvedValue)) {
                 attr_OR_text = attr_OR_text.replace(hydroMatch, "");
                 bindEvent(node, key, resolvedValue);
             }
@@ -1195,7 +1152,7 @@ function setReactivitySingle(node, key, val, compiledAttribute) {
                 // Case: setting attrs on Element - <p ${props}>
                 attr_OR_text = attr_OR_text.replace(hydroMatch, "");
                 for (const [subKey, subVal] of Object.entries(resolvedValue)) {
-                    const event = isFunction(subVal) || isEventObject(subVal);
+                    const event = isEvent(subVal);
                     if (event) {
                         bindEvent(node, subKey, subVal, undefined, false);
                         // Whole-object replacements may add keys not present at setup.
@@ -1547,8 +1504,8 @@ function compareEvents(elem, where, onlyTextChildren, updates) {
         (!sameTrackedEvents(elem, where, updates) ||
             !sameNativeEvents(elem, where, updates)))
         return false;
-    if (!sameLifecycle(onRenderMap, elem, where) ||
-        !sameLifecycle(onCleanupMap, elem, where) ||
+    if ((calledOnRender && !sameLifecycle(onRenderMap, elem, where)) ||
+        (calledOnCleanup && !sameLifecycle(onCleanupMap, elem, where)) ||
         (elementMounts && !sameMountSetups(elem, where)))
         return false;
     let whereChild = where.firstChild;
@@ -1566,8 +1523,8 @@ function sameTrackedEvents(elem, where, updates) {
         return true;
     if (!first || !second)
         return false;
-    let incoming = listenersOf(first);
-    let current = listenersOf(second);
+    let incoming = listOf(first);
+    let current = listOf(second);
     if (incoming.length !== current.length)
         return false;
     for (let index = 0; index < incoming.length; index++) {
@@ -1787,7 +1744,8 @@ function runTextLifecycles(parent, lifecyleMap, errors) {
     }
 }
 function diffKey(elem) {
-    return elem.localName + "\0" + (elem.getAttribute("id") ?? "");
+    const id = elem.getAttribute("id");
+    return id ? elem.localName + "\0" + id : elem.localName;
 }
 const DIFF_INDEX_MIN = 32;
 const DIFF_HASH_PRIME = 16777619;
@@ -1875,6 +1833,10 @@ function refreshDiffIndex(index, candidates, hashes) {
     }
     index.dirty.clear();
 }
+function skipTaken(matches, taken) {
+    while (taken.has(matches.nodes[matches.start]))
+        matches.start++;
+}
 function moveConnected(node, before) {
     const parent = before.parentNode;
     if (parent?.moveBefore &&
@@ -1931,10 +1893,10 @@ function treeDiff(elem, where, errors) {
         const key = diffKey(wElem);
         const sameTag = tag2Elements.get(key);
         if (sameTag) {
-            sameTag.push(wElem);
+            sameTag.nodes.push(wElem);
         }
         else {
-            tag2Elements.set(key, [wElem]);
+            tag2Elements.set(key, { nodes: [wElem], start: 0 });
         }
     }
     // Re-use any where Element if possible, then remove elem Element.
@@ -1946,6 +1908,7 @@ function treeDiff(elem, where, errors) {
     let hashes;
     let indexed;
     let reused;
+    let inOrder = true;
     for (const subElem of elemElements) {
         if (subElem === elem)
             continue;
@@ -1954,9 +1917,18 @@ function treeDiff(elem, where, errors) {
         const sameElements = tag2Elements.get(diffKey(subElem));
         if (!sameElements)
             continue;
-        let matches;
-        if (sameElements.length >= DIFF_INDEX_MIN &&
-            elemElements.length >= DIFF_INDEX_MIN) {
+        skipTaken(sameElements, taken);
+        const { nodes, start } = sameElements;
+        const large = nodes.length >= DIFF_INDEX_MIN && elemElements.length >= DIFF_INDEX_MIN;
+        let whereElem;
+        let matches = sameElements;
+        // Until the first change, equal trees match in order without fingerprints.
+        if (large && inOrder && start < nodes.length) {
+            inOrder = compare(subElem, nodes[start], false, true);
+            if (inOrder)
+                whereElem = nodes[start];
+        }
+        if (large && !whereElem) {
             indexed ??= new Map();
             hashes ??= new Map();
             let index = indexed.get(sameElements);
@@ -1964,8 +1936,8 @@ function treeDiff(elem, where, errors) {
                 const byHash = new Map();
                 // Reused candidates can never match again, so they are not hashed:
                 // after a mostly unchanged re-render, few candidates are left.
-                for (const candidate of sameElements) {
-                    if (taken.size !== 0 && taken.has(candidate))
+                for (const candidate of nodes) {
+                    if (taken.has(candidate))
                         continue;
                     const hash = diffFingerprint(candidate, hashes);
                     const existing = byHash.get(hash);
@@ -1978,50 +1950,50 @@ function treeDiff(elem, where, errors) {
                 indexed.set(sameElements, index);
             }
             else {
-                refreshDiffIndex(index, sameElements, hashes);
+                refreshDiffIndex(index, nodes, hashes);
             }
             matches = index.byHash.get(diffFingerprint(subElem, hashes));
             if (!matches)
                 continue;
-            while (taken.has(matches.nodes[matches.start]))
-                matches.start++;
+            skipTaken(matches, taken);
         }
-        const candidates = matches?.nodes ?? sameElements;
-        for (let index = matches?.start ?? 0; index < candidates.length; index++) {
-            const whereElem = candidates[index];
-            if (taken.size !== 0 && taken.has(whereElem))
-                continue;
-            if (compare(subElem, whereElem, false, true)) {
-                if (hashes && indexed) {
-                    for (let parent = whereElem.parentElement; parent; parent = parent.parentElement) {
-                        const hash = hashes.get(parent);
-                        if (hash === undefined)
-                            break;
-                        hashes.delete(parent);
-                        const group = tag2Elements.get(diffKey(parent));
-                        const affected = group && indexed.get(group);
-                        if (affected) {
-                            const dirty = (affected.dirty ??= new Map());
-                            if (!dirty.has(parent))
-                                dirty.set(parent, hash);
-                        }
-                    }
+        for (let index = matches.start; !whereElem && index < matches.nodes.length; index++) {
+            const candidate = matches.nodes[index];
+            if (!taken.has(candidate) && compare(subElem, candidate, false, true))
+                whereElem = candidate;
+        }
+        if (!whereElem)
+            continue;
+        taken.add(whereElem);
+        for (const inner of whereElem.querySelectorAll("*"))
+            taken.add(inner);
+        reused = subElem;
+        // `elem` can be a part of `where`; replacing a node by itself would drop it.
+        if (whereElem === subElem)
+            continue;
+        if (hashes && indexed) {
+            for (let parent = whereElem.parentElement; parent; parent = parent.parentElement) {
+                const hash = hashes.get(parent);
+                if (hash === undefined)
+                    break;
+                hashes.delete(parent);
+                const group = tag2Elements.get(diffKey(parent));
+                const affected = group && indexed.get(group);
+                if (affected) {
+                    const dirty = (affected.dirty ??= new Map());
+                    if (!dirty.has(parent))
+                        dirty.set(parent, hash);
                 }
-                if (canMove && moveConnected(whereElem, subElem)) {
-                    subElem.remove();
-                    moved = true;
-                }
-                else {
-                    subElem.replaceWith(whereElem);
-                }
-                runLifecyle(subElem, onCleanupMap, errors);
-                taken.add(whereElem);
-                for (const inner of whereElem.querySelectorAll("*"))
-                    taken.add(inner);
-                reused = subElem;
-                break;
             }
         }
+        if (canMove && moveConnected(whereElem, subElem)) {
+            subElem.remove();
+            moved = true;
+        }
+        else {
+            subElem.replaceWith(whereElem);
+        }
+        runLifecyle(subElem, onCleanupMap, errors);
     }
     if (insertBeforeDiffing) {
         const newElems = isDocumentFragment(elem)
@@ -2175,7 +2147,7 @@ function purgeReactivity(target, nativeEvents) {
         // row disposal skips the per-handler DOM write and expando delete.
         const names = nativeEvents && elem[nativeEventNames];
         if (names) {
-            for (const name of Array.isArray(names) ? names : [names])
+            for (const name of listOf(names))
                 Reflect.set(elem, name, null);
             delete elem[nativeEventNames];
         }
@@ -2190,12 +2162,7 @@ function purgeReactivity(target, nativeEvents) {
     const changes = allNodeChanges.get(node);
     if (!changes)
         return;
-    const many = isNodeChangeList(changes);
-    const count = many ? changes.length : 1;
-    for (let i = 0; i < count; i++) {
-        const change = many
-            ? changes[i]
-            : changes;
+    for (const change of changeList(changes)) {
         const proxy = change[3];
         const hydroKey = change[4];
         let head = reactivityMap.get(proxy);
@@ -2333,13 +2300,13 @@ function runElementMount(node, mount, rendering, errors) {
     }
 }
 function onTreeChange(fn, root) {
-    return subscribe(treeChangeHandlers, root, fn);
+    return subscribe((treeChangeHandlers ??= new WeakMap()), root, fn);
 }
 function onAttributeChange(fn, element) {
-    return subscribe(attributeChangeHandlers, element, fn);
+    return subscribe((attributeChangeHandlers ??= new WeakMap()), element, fn);
 }
 function notifyAttributeChange(element, name) {
-    const handlers = attributeChangeHandlers.get(element);
+    const handlers = attributeChangeHandlers?.get(element);
     if (handlers) {
         for (const handler of handlers)
             handler(name);
@@ -2347,7 +2314,7 @@ function notifyAttributeChange(element, name) {
 }
 function notifyTreeChange(parent, errors) {
     let current = parent;
-    while (current) {
+    while (treeChangeHandlers && current) {
         const handlers = treeChangeHandlers.get(current);
         if (handlers) {
             for (const handler of handlers) {
@@ -2414,7 +2381,7 @@ function updateBoundNodes(target, owner, key, value, previous, input, followers)
     }
     for (let own = reactivityMap.get(owner); own; own = own[nextGroup])
         if (own !== group)
-            queueDOMUpdate(target.asyncUpdate, own, name, next, previous);
+            queueDOMUpdate(isAsync(owner), own, name, next, previous);
 }
 function transferBoundNodes(previous, next, key, parent) {
     const traces = tracesAt(previous, key, parent);
@@ -2424,15 +2391,14 @@ function transferBoundNodes(previous, next, key, parent) {
     if (elements) {
         bindMap.delete(previous);
         bindMap.set(next, elements);
-        for (const elem of Array.isArray(elements) ? elements : [elements]) {
+        for (const elem of listOf(elements)) {
             const proxies = boundElemProxies.get(elem);
             proxies[proxies.indexOf(previous)] = next;
         }
     }
 }
 function checkReactivityMap(obj, keyToNodeMap, key, val, oldVal) {
-    // Read once: every read is a trip through the Proxy get trap.
-    const deferred = obj.asyncUpdate;
+    const deferred = isAsync(obj);
     queueDOMUpdate(deferred, keyToNodeMap, key, val, oldVal);
     if (isObject(val)) {
         // Walk whichever side is smaller - a handful of tracked keys against a 10k
@@ -2575,13 +2541,13 @@ function applyNodeChanges(node, changes, val, oldVal, errors, replaced) {
                     writeTwoWayValue(node, val, false);
                 }
             }
-            else if (isFunction(val) || isEventObject(val)) {
+            else if (isEvent(val)) {
                 bindEvent(node, key, val, oldVal);
             }
             else if (isObject(val)) {
                 const entries = Object.entries(val);
                 for (const [subKey, subVal] of entries) {
-                    if (isFunction(subVal) || isEventObject(subVal)) {
+                    if (isEvent(subVal)) {
                         bindEvent(node, subKey, subVal, oldVal?.[subKey], false);
                     }
                     else {
@@ -2722,7 +2688,8 @@ function mountViewRows(root, items, render, errors, offset = 0) {
     for (const row of rows)
         runLifecyle(row, onRenderMap, errors);
     if (!wired)
-        wireNewRows(rows, viewEvents);
+        for (const row of rows)
+            setReactivity(row, viewEvents);
 }
 function discardRows(rows, error) {
     const errors = [error];
@@ -2770,15 +2737,14 @@ function keyedView(root, data, renderRow, keyOf) {
     let updating = false;
     function reconcile(items) {
         const keys = items.map(keyOf);
-        if (new Set(keys).size !== items.length) {
-            throw new Error("Keyed view requires a unique key for each row");
-        }
         const next = new Map();
         const oldIndices = [];
         const created = new Set();
         try {
             for (let index = 0; index < items.length; index++) {
                 const key = keys[index];
+                if (next.has(key))
+                    throw new Error("Keyed view requires a unique key for each row");
                 const value = items[index];
                 const previous = rows.get(key);
                 if (previous?.node.parentNode === root &&
@@ -2859,7 +2825,7 @@ function keyedView(root, data, renderRow, keyOf) {
             while (pending !== undefined && root.isConnected) {
                 const current = pending;
                 pending = undefined;
-                reconcile(current ?? []);
+                reconcile(rawOf(current) ?? []);
             }
         }
         finally {
@@ -2958,7 +2924,7 @@ function view(root, data, renderFunction, options) {
                     if (reused) {
                         if (dropFields(row, replacement))
                             dropped = true;
-                        Object.assign(row, replacement);
+                        Object.assign(row, rawOf(replacement));
                         items[index] = row;
                     }
                 }
@@ -3064,7 +3030,7 @@ function adoptNode(from, to) {
     const events = elemEventFunctions.get(from);
     if (events) {
         removeRegistrations(from, events);
-        for (const entry of listenersOf(events))
+        for (const entry of listOf(events))
             to.addEventListener(entry.name, entry, entry.options);
         moveOwnership(elemEventFunctions, from, to);
     }
@@ -3072,7 +3038,7 @@ function adoptNode(from, to) {
     if (twoWay) {
         if (!isFormField(to))
             throw new TypeError("Cannot adopt a form binding onto this node");
-        for (const binding of Array.isArray(twoWay) ? twoWay : [twoWay]) {
+        for (const binding of listOf(twoWay)) {
             from.removeEventListener(binding.eventName, binding);
             binding.node = to;
             to.addEventListener(binding.eventName, binding);
@@ -3082,7 +3048,7 @@ function adoptNode(from, to) {
     const names = from[nativeEventNames];
     if (names) {
         to[nativeEventNames] = names;
-        for (const name of Array.isArray(names) ? names : [names]) {
+        for (const name of listOf(names)) {
             if (!Reflect.set(to, name, Reflect.get(from, name)))
                 throw new TypeError(`Cannot adopt native event property ${name}`);
             Reflect.set(from, name, null);
@@ -3091,9 +3057,7 @@ function adoptNode(from, to) {
     }
 }
 function lifecycleError(errors) {
-    return errors.length === 1
-        ? errors[0]
-        : new AggregateError(errors, "Lifecycle callbacks failed");
+    return combineErrors(errors, "Lifecycle callbacks failed");
 }
 function reportErrors(errors) {
     if (errors.length)
@@ -3152,7 +3116,6 @@ function activateAdopted(roots, fragment) {
         serverRenderUnmounts.add(dispose);
     return dispose;
 }
-let boolAttrListCache;
 const internals = {
     compare,
     allNodeChanges,
@@ -3176,8 +3139,8 @@ const internals = {
                 elemEventFunctions.has(node) ||
                 twoWayBindings?.has(node) ||
                 boundElemProxies.has(node) ||
-                treeChangeHandlers.has(node) ||
-                attributeChangeHandlers.has(node) ||
+                treeChangeHandlers?.has(node) ||
+                attributeChangeHandlers?.has(node) ||
                 node[nativeEventNames] !== undefined);
         },
         adoptNode,
@@ -3188,7 +3151,7 @@ const internals = {
     // Built on first access instead of at module evaluation; only debug code
     // reads it, never the render path.
     get boolAttrList() {
-        return (boolAttrListCache ??= Array.from(boolAttrSet));
+        return [...boolAttrSet];
     },
 };
 export { render, discardRenderCandidate, html, createHTMLTag, createCompiledTemplate, bindCompiledValue, h, hydro, setGlobalSchedule, setReuseElements, setInsertDiffing, setShouldSetReactivity, setIgnoreIsConnected, setTrackNativeEvents, reactive, unset, setAsyncUpdate, unobserve, observe, ternary, keyedClass, emit, watchEffect, internals, getValue, getAttributeBindings, onRender, onCleanup, onMount, onAttributeChange, onTreeChange, disposeServerRenders, setReactivity, $, $$, view, isServerSide, };

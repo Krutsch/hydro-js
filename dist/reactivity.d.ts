@@ -22,7 +22,8 @@ export declare function installCompositionRuntime(runtime: {
     notify: typeof notifyObservers;
     cancel(handlers: object, handler?: unknown): void;
 }): void;
-export declare function installReadTracking(read: (owner: hydroObject, key: PropertyKey) => void): void;
+declare let trackRead: ((target: object, key: PropertyKey) => void) | undefined;
+export declare function installReadTracking(read: typeof trackRead): void;
 export interface hydroObject extends Record<PropertyKey, any> {
     isProxy: boolean;
     asyncUpdate: boolean;
@@ -51,6 +52,9 @@ type rendererSubscriber = (released?: true) => void;
 export declare function isObject(value: unknown): value is Record<string, any>;
 export declare function isFunction(value: unknown): value is Function;
 export declare function isPromise(value: unknown): value is Promise<any>;
+export declare function attempt(errors: unknown[], action: Function, ...args: unknown[]): unknown;
+export declare function combineErrors(errors: unknown[], message: string): unknown;
+export declare function rawOf(value: any): any;
 export declare function isProxy(value: any): value is hydroObject;
 export declare function setGlobalSchedule(willSchedule: boolean): void;
 export declare function setReuseElements(willReuse: boolean): void;
@@ -64,6 +68,7 @@ export declare function keysOf(value: object): PropertyKey[];
 export declare function resolveObject(propertyArray: PropertyKey[]): [any, hydroObject];
 export declare function unset(signal: reactiveObject<any>): void;
 export declare function setAsyncUpdate(signal: reactiveObject<any>, asyncUpdate: boolean): void;
+export declare function isAsync(owner: object): boolean;
 export declare function observe(signal: reactiveObject<any>, fn: Function): any;
 export declare function unobserve(signal: reactiveObject<any>): void;
 export declare function ternary(condition: Function | reactiveObject<any>, trueVal: any, falseVal: any, signal?: reactiveObject<any>): any;
@@ -80,6 +85,8 @@ type SetRegistry<Key, Value> = {
 };
 export declare function subscribe<Key, Value>(registry: SetRegistry<Key, Value>, key: Key, handler: Value): () => void;
 export declare const rawTarget: unique symbol;
+type handlerMap = Map<PropertyKey, Set<Function>>;
+export declare function ensureHandlers(obj: object): handlerMap;
 export declare function proxyValue(target: object, value: any): any;
 export declare const hydro: hydroObject;
 export {};

@@ -9,6 +9,7 @@ import {
   observe,
   onMount,
   setGlobalSchedule,
+  setInsertDiffing,
   setReactivity,
   setShouldSetReactivity,
 } from "./library.js";
@@ -2694,6 +2695,193 @@ export function registerAdditionalTests(
         row("x").textContent === "__hydro0__ x __hydro6__" &&
         row("y").textContent === "__hydro0__ y __hydro6__"
       );
+    });
+
+    it("binds methods of a replaced row to the row that stays", () => {
+      const row = (count: number) => ({
+        count,
+        read() {
+          return this.count;
+        },
+      });
+      const rows = reactive([row(1)]);
+      const root = html`<div></div>`;
+      const unmount = render(root, "", false);
+      view(root, rows, (_: unknown, index: number) =>
+        h("p", null, rows[index].count),
+      );
+      const kept = root.firstChild;
+      rows([row(2)]);
+      const [item] = getValue(rows);
+      item.count = 3;
+      const condition =
+        root.firstChild === kept &&
+        root.textContent === "3" &&
+        item.read() === 3;
+      unmount();
+      return condition;
+    });
+
+    it("keeps a raw object that is assigned again free of settings", () => {
+      const raw = { count: 1 };
+      const state = reactive(raw);
+      const node = html`<p>${state.count}</p>`;
+      const unmount = render(node, "", false);
+      try {
+        raw.count = 2;
+        state(raw);
+        setAsyncUpdate(state.count, false);
+        const reassigned = node.textContent === "2";
+        state({ count: 3 });
+        return (
+          reassigned &&
+          node.textContent === "3" &&
+          Object.keys(raw).join() === "count"
+        );
+      } finally {
+        unmount();
+        unset(state);
+      }
+    });
+
+    it("lets setGlobalSchedule override earlier settings", () => {
+      const state = reactive({ count: 1 });
+      try {
+        setAsyncUpdate(state.count, true);
+        const own = getValue(state).asyncUpdate === true;
+        setGlobalSchedule(false);
+        return own && getValue(state).asyncUpdate === false;
+      } finally {
+        unset(state);
+      }
+    });
+
+    it("discards the rows built before a duplicate key", () => {
+      const rows = reactive([{ id: 1 }]);
+      const root = html`<div></div>`;
+      const unmount = render(root, "", false);
+      let released = 0;
+      view(
+        root,
+        rows,
+        (item: { id: number }) => {
+          const row = h("p", null, item.id);
+          onCleanup(() => released++, row);
+          return row;
+        },
+        { key: (item: { id: number }) => item.id },
+      );
+      const kept = root.firstChild;
+      let message = "";
+      try {
+        rows([{ id: 2 }, { id: 3 }, { id: 2 }]);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      const condition =
+        message.includes("unique key") &&
+        released === 2 &&
+        root.childNodes.length === 1 &&
+        root.firstChild === kept;
+      unmount();
+      unset(rows);
+      return condition;
+    });
+
+    for (const insertBefore of [false, true]) {
+      it(`keeps equal children when an element replaces its own parent (insert: ${insertBefore})`, () => {
+        const child = h(
+          "section",
+          null,
+          h("b", null, "x"),
+          h("b", null, "x"),
+          h("i", null, h("b", null, "x")),
+        );
+        const parent = h("div", null, child);
+        render(parent, "", false);
+        setInsertDiffing(insertBefore);
+        try {
+          const unmount = render(child, parent, false);
+          const condition =
+            child.isConnected &&
+            child.innerHTML === "<b>x</b><b>x</b><i><b>x</b></i>";
+          unmount();
+          return condition;
+        } finally {
+          setInsertDiffing(false);
+        }
+      });
+    }
+
+    it("moves observers to a nested object that inherits from a signal", () => {
+      const base = reactive({ count: 1 });
+      const state = reactive({ child: { count: 0 } });
+      let baseCalls = 0;
+      let childCalls = 0;
+      observe(base.count, () => baseCalls++);
+      observe(state.child.count, () => childCalls++);
+      try {
+        state({ child: Object.create(getValue(base)) });
+        base.count(2);
+        return baseCalls === 1 && childCalls === 1;
+      } finally {
+        unset(state);
+        unset(base);
+      }
+    });
+
+    it("runs effects in the order of their latest subscriptions", () => {
+      const first = reactive(0);
+      const second = reactive(0);
+      const order: string[] = [];
+      const stops = ["a", "b"].map((name) =>
+        effect(() => {
+          order.push(name);
+          getValue(second);
+          if (name === "a") getValue(first);
+        }),
+      );
+      try {
+        first(1);
+        second(1);
+        return order.join("") === "ababa";
+      } finally {
+        for (const stop of stops) stop();
+        unset(first);
+        unset(second);
+      }
+    });
+
+    it("keeps effect subscriptions in step with the latest run", () => {
+      const state = reactive({ on: true, left: 1, right: 1 });
+      const other = reactive(0);
+      let runs = 0;
+      const stop = effect(() => {
+        runs++;
+        // Written before it is read, so this must not start another run.
+        other(runs);
+        getValue(state.on) ? getValue(state.left) : getValue(state.right);
+        getValue(other);
+      });
+      const observed = (key: string) =>
+        getValue(state).getObservers().has(key) as boolean;
+      try {
+        state.right(2);
+        const skipped = runs === 1 && observed("left") && !observed("right");
+        state.on(false);
+        state.left(2);
+        const switched = runs === 2 && !observed("left") && observed("right");
+        state({ on: false, left: 3, right: 3 });
+        const replaced = runs === 3;
+        state.right(4);
+        stop();
+        state.right(5);
+        return skipped && switched && replaced && runs === 4 && !observed("on");
+      } finally {
+        stop();
+        unset(state);
+        unset(other);
+      }
     });
   });
 }
