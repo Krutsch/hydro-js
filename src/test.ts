@@ -33,6 +33,7 @@ import {
   view,
 } from "./library.js";
 import { registerAdditionalTests } from "./testAdditional.js";
+import { isProxy } from "./reactivity.js";
 import { jsx, Fragment } from "./jsx-runtime.js";
 import { batch, computed, effect } from "./composition.js";
 import { createResource } from "./async.js";
@@ -539,6 +540,35 @@ export function registerTestSuite(
   });
 
   describe("hydration", () => {
+    it("replaces adopted element and text slots in full", () => {
+      const host = document.createElement("div");
+      const long =
+        "a server text longer than the string representation of a Text node";
+      host.innerHTML = `<div><b>open</b><i>${long}</i></div>`;
+      document.body.append(host);
+      const open = reactive(true);
+      const branch = ternary(open, () => html`<b>open</b>`, "");
+      const text = reactive<Text | string>(document.createTextNode(long));
+      const candidate = html<HTMLDivElement>`<div>${branch}<i>${text}</i></div>`;
+      let dispose: (() => void) | undefined;
+      try {
+        dispose = hydrate(candidate, host);
+        open(false);
+        text("x");
+        const closed = host.innerHTML === "<div><i>x</i></div>";
+        open(true);
+        text("again");
+        return closed && host.innerHTML === "<div><b>open</b><i>again</i></div>";
+      } finally {
+        dispose?.();
+        discardRenderCandidate(candidate);
+        host.remove();
+        unset(branch);
+        unset(open);
+        unset(text);
+      }
+    });
+
     it("moves keyed classes to the adopted element and releases them", () => {
       const selected = reactive("first");
       const rowClass = keyedClass(selected, "current");
@@ -1494,7 +1524,7 @@ export function registerTestSuite(
 
         it("removes all bound elements after adopting their owner", () => {
           const owner = reactive({ label: "one" });
-          const template = createCompiledTemplate("<p> </p>", (root) => {
+          const template = createCompiledTemplate("<p bind> </p>", (root) => {
             bindCompiledValue(root, owner, "bind");
             bindCompiledValue(root.firstChild as Text, owner.label);
           });
@@ -1505,6 +1535,7 @@ export function registerTestSuite(
           try {
             owner({ label: "adopted" });
             const adopted =
+              !first.hasAttribute("bind") &&
               first.textContent === "adopted" &&
               second.textContent === "adopted";
             unset(owner);
@@ -2385,7 +2416,7 @@ export function registerTestSuite(
           `;
           const unmount = render(elem);
 
-          person((curr: typeof person) => {
+          person((curr) => {
             curr.char.int = 123;
             curr.items[0] = 0;
           });
@@ -3690,7 +3721,7 @@ export function registerTestSuite(
               <div
                 id="reactiveObj1"
                 onclick=${() =>
-                  obj1((current: typeof obj1) => {
+                  obj1((current) => {
                     current.a.b = 777;
 
                     return current;
@@ -3701,7 +3732,7 @@ export function registerTestSuite(
               <div
                 id="reactiveObj2"
                 onclick=${() =>
-                  obj2((current: typeof obj2) => {
+                  obj2((current) => {
                     current.a.b = 777;
                   })}
               >
@@ -3817,6 +3848,7 @@ export function registerTestSuite(
         it("releases object reactive mapping on unset", () => {
           const value = reactive({ label: "mapped" });
           const proxy = getValue(value);
+          if (!isProxy(proxy)) return false;
           const wasMapped = internals.hydroToReactive.has(proxy);
 
           unset(value);
@@ -4143,6 +4175,72 @@ export function registerTestSuite(
       });
 
       describe("ternary", () => {
+        it("switches a live node to empty text and releases the reopened branch", () => {
+          const open = reactive(true);
+          const label = reactive("before");
+          const branch = ternary(
+            open,
+            () => html`<b title=${label}>${label}</b>`,
+            "",
+          );
+          const root = html<HTMLDivElement>`<div>${branch}</div>`;
+          const unmount = render(root, "", false);
+          try {
+            const first = root.querySelector("b")!;
+            open(false);
+            if (root.innerHTML !== "" || first.isConnected) return false;
+            open(true);
+            const second = root.querySelector("b")!;
+            label("after");
+            if (
+              first === second ||
+              first.title !== "before" ||
+              second.title !== "after" ||
+              second.textContent !== "after"
+            )
+              return false;
+
+            unmount();
+            document.body.append(root);
+            open(false);
+            label("detached");
+            return (
+              root.firstElementChild === second &&
+              second.title === "after" &&
+              second.textContent === "after"
+            );
+          } finally {
+            root.remove();
+            unmount();
+            unset(branch);
+            unset(open);
+            unset(label);
+          }
+        });
+
+        it("keeps text live after a node and disconnects it on unmount", () => {
+          const slot = reactive<Element | string | undefined>(
+            document.createElement("b"),
+          );
+          const root = html<HTMLDivElement>`<div>${slot}</div>`;
+          const unmount = render(root, "", false);
+          try {
+            slot("none");
+            if (root.innerHTML !== "none") return false;
+            slot(document.createElement("i"));
+            slot(undefined);
+            if (root.firstElementChild || root.textContent) return false;
+            slot("again");
+            const text = root.lastChild as Text;
+            if (text.data !== "again") return false;
+            unmount();
+            return !internals.allNodeChanges.has(text);
+          } finally {
+            unmount();
+            unset(slot);
+          }
+        });
+
         it("condition as function", () => {
           const isTrue = reactive(true);
 
@@ -4622,6 +4720,29 @@ export function registerTestSuite(
             unmount();
             unmountHost();
             unset(list);
+          }
+        });
+
+        it("filters a keyed view through a computed array", () => {
+          const items = reactive([{ id: 1 }, { id: 2 }, { id: 3 }]);
+          const least = reactive(1);
+          const visible = computed(() =>
+            getValue(items).filter((item) => item.id >= getValue(least)),
+          );
+          const list = html<HTMLUListElement>`<ul></ul>`;
+          view(list, visible, (item) => h("li", null, item.id), {
+            key: (item) => item.id,
+          });
+          const unmount = render(list, "", false);
+          try {
+            const kept = list.children[1];
+            least(2);
+            return list.textContent === "23" && list.children[0] === kept;
+          } finally {
+            unmount();
+            visible.dispose();
+            unset(items);
+            unset(least);
           }
         });
 
@@ -5203,14 +5324,14 @@ export function registerTestSuite(
             detail.textContent === "promoted";
 
           unmountFirst();
-          owner((current: typeof owner) => {
+          owner((current) => {
             current.label = "remaining";
           });
           const oneNodeRemoved =
             first.textContent === "three" && second.textContent === "remaining";
 
           unmountSecond();
-          owner((current: typeof owner) => {
+          owner((current) => {
             current.label = "detached";
             current.detail = "live";
           });
@@ -6317,6 +6438,95 @@ export function registerTestSuite(
           !div.querySelector("i")?.hasAttribute("class");
         unset(slot);
         return ok;
+      });
+
+      it("replaces a mounted node when a promise resolves to text", async () => {
+        const slot = reactive(html`<b>pending</b>`);
+        const root = html<HTMLDivElement>`<div>${slot}</div>`;
+        const unmount = render(root, "", false);
+        try {
+          slot(Promise.resolve("done"));
+          await sleep(0);
+          return root.textContent === "done" && !root.firstElementChild;
+        } finally {
+          unmount();
+          unset(slot);
+        }
+      });
+
+      it("moves every binding when two slots share one node", () => {
+        const node = document.createElement("b");
+        const slot = reactive<Element | string>(node);
+        const root = html<HTMLDivElement>`<div><i>${slot}</i><u>${slot}</u></div>`;
+        const unmount = render(root, "", false);
+        try {
+          slot("x");
+          const long = "a replacement longer than the original node marker";
+          slot(long);
+          const text = root.querySelector("u")!.lastChild as Text;
+          return (
+            root.textContent === long &&
+            !internals.allNodeChanges.has(node) &&
+            internals.hydration
+              .bindings(text)
+              .every((change) => change.node === text)
+          );
+        } finally {
+          unmount();
+          unset(slot);
+        }
+      });
+
+      it("keeps DOM nodes intact when replacing their signal parent", () => {
+        const first = document.createElement("b");
+        const state = reactive({ slot: first });
+        const root = html<HTMLDivElement>`<div>${state.slot}</div>`;
+        const unmount = render(root, "", false);
+        try {
+          if (root.firstElementChild !== first) return false;
+          const next = document.createElement("i");
+          state({ slot: next });
+          if (root.firstElementChild !== next) return false;
+          state({ slot: "done" });
+          return root.innerHTML === "done";
+        } finally {
+          unmount();
+          unset(state);
+        }
+      });
+
+      it("moves only the slot binding when reusing detached nodes", () => {
+        const label = reactive("before");
+        const first = html<HTMLButtonElement>`<button title=${label}></button>`;
+        const second = document.createElement("i");
+        const slot = reactive<Element | string>("initial");
+        const unmount = render(
+          html`<div><i>${slot}</i><u>${slot}</u></div>`,
+          "",
+          false,
+        );
+        setIgnoreIsConnected(true);
+        try {
+          slot(first);
+          for (let i = 0; i < 100; i++) {
+            slot(second);
+            slot(first);
+          }
+          slot(second);
+          label("after");
+          const { bindings } = internals.hydration;
+          return (
+            first.title === "after" &&
+            bindings(first).length === 1 &&
+            bindings(second).length === 2
+          );
+        } finally {
+          setIgnoreIsConnected(false);
+          unmount();
+          discardRenderCandidate(first);
+          unset(slot);
+          unset(label);
+        }
       });
 
       it("releases the bindings inside a replaced reactive Node value", () => {

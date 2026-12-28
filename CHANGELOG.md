@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.4.1 2026-12-28
+
+### Added
+
+- The package ships a [guide for coding agents](skills/hydro-js/SKILL.md) with tested patterns, common mistakes, and a symptom table.
+- Core API examples and usage notes are available in editor hovers through JSDoc.
+
+### Types
+
+- Under `strict`, `signal((value) => ...)`, `observe(signal, (value) => ...)`, and `ternary()` predicates infer their parameters, and `getValue(user.name)` accepts nested primitives.
+- `getValue()` returns the value type rather than a callable signal. Pass signals to `getValue()` and `observe()`, not snapshots.
+- `hydro-js` exports the types `ReactiveSignal`, `ReadonlySignal`, `ReadableSignal`, and `reactiveObject`.
+- `` html<HTMLButtonElement>`...` `` sets the returned node type.
+- Keyed `view()` accepts `computed()` arrays and nested paths.
+
+### Fixes
+
+- Switching a signal or `ternary()` from a node to text, `""` or `undefined` replaces the entire node, including after hydration or promise resolution.
+- Slots sharing a node no longer duplicate text or retain the old node. Switching between reused nodes with `setIgnoreIsConnected(true)` no longer accumulates bindings.
+- Nodes stored in a signal's direct properties keep their DOM identity when the parent object is created or replaced.
+
+### Performance
+
+- Keep one record per binding and store `bind` and `keyedClass()` ownership on the element. Whole-text bindings skip marker offsets, and single text updates bypass marker processing. This reduces memory per row in the keyed js-framework-benchmark app.
+- Static compiled templates no longer pull in select setup through the template factory. Cleanup skips listener lookups until the first tracked listener is registered.
+
 ## 2.4.0 2026-12-28
 
 ### Added

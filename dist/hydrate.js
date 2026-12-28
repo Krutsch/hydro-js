@@ -162,9 +162,9 @@ export function hydrate(candidate, container) {
             }
             const bindings = ownership.bindings(next);
             for (const change of bindings) {
-                if (change[2] !== "two-way")
+                if (change.attr !== "two-way")
                     continue;
-                if (!ownership.canWriteReactiveValue(change[3], change[4])) {
+                if (!ownership.canWriteReactiveValue(change.owner, change.key)) {
                     fail(path, "two-way bindings require a writable source");
                 }
                 const input = previous;
@@ -173,7 +173,7 @@ export function hydrate(candidate, container) {
                     !input.checked)
                     continue;
                 if (wasEdited) {
-                    const existing = controls.find(({ change: other }) => change[3] === other[3] && change[4] === other[4]);
+                    const existing = controls.find(({ change: other }) => change.owner === other.owner && change.key === other.key);
                     if (existing && !sameValue(existing.value, value)) {
                         fail(path, "edited controls disagree about their shared source");
                     }
@@ -257,7 +257,7 @@ export function hydrate(candidate, container) {
             ownership.adoptNode(from, to);
         batch(() => {
             for (const { change, value } of controls) {
-                Reflect.set(change[3], change[4], value);
+                Reflect.set(change.owner, change.key, value);
             }
         });
         if (selection && range && document.activeElement === selection) {

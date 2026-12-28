@@ -1859,6 +1859,62 @@ export function registerAdditionalTests(api, sleep) {
             unset(other);
             return condition;
         });
+        it("releases bindings on deep plain objects and arrays", () => {
+            const data = reactive({ nested: { item: { name: "x" }, list: [1] } });
+            const item = html `<p bind=${data.nested.item.name}>x</p>`;
+            const list = html `<p bind="${data.nested.list[0]} ${data.nested.item.name}">y</p>`;
+            render(item, "", false)();
+            render(list, "", false)();
+            const released = ![item, list].some(internals.hydration.hasOwnership) &&
+                getValue(data).nested.list.length === 1;
+            unset(data);
+            return released;
+        });
+        it("renders a node even if it has an isProxy property", () => {
+            const child = Object.assign(document.createElement("b"), {
+                isProxy: true,
+            });
+            const value = reactive(child);
+            const elem = html `<p>${value}</p>`;
+            const unmount = render(elem, "", false);
+            const mounted = child.parentNode === elem;
+            unmount();
+            unset(value);
+            return mounted;
+        });
+        it("releases every owner of an element on unmount", () => {
+            const list = reactive([1]);
+            const user = reactive({ y: 1 });
+            const elem = html `<p bind="${list} ${user}">x</p>`;
+            const unmount = render(elem, "", false);
+            list([2]);
+            user({ y: 2 });
+            unmount();
+            const remove = render(elem, "", false);
+            unset(list);
+            unset(user);
+            const kept = elem.isConnected;
+            remove();
+            return kept;
+        });
+        it("tracks bound and keyed elements as owned until they unmount", () => {
+            const { hasOwnership } = internals.hydration;
+            const user = reactive({ y: 1 });
+            const selected = reactive(0);
+            const rowClass = keyedClass(selected, "on");
+            const bound = html `<p bind=${user}>x</p>`;
+            const keyed = h("p", { class: rowClass(1) }, "x");
+            const other = h("p", { class: rowClass(2) }, "x");
+            const owned = [bound, keyed].every(hasOwnership);
+            const clean = !bound.hasAttribute("bind");
+            const distinct = !internals.compare(keyed, other);
+            for (const node of [bound, keyed, other])
+                render(node, "", false)();
+            const released = ![bound, keyed, other].some(hasOwnership);
+            unset(user);
+            unset(selected);
+            return owned && clean && distinct && released;
+        });
         it("renders html rows with nodes, node arrays and fragments in views", () => {
             const root = html `<div></div>`;
             const unmount = render(root, "", false);

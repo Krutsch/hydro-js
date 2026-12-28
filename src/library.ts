@@ -37,7 +37,13 @@ import {
   type reactiveObject,
 } from "./reactivity.js";
 
-export type { hydroObject } from "./reactivity.js";
+export type {
+  hydroObject,
+  reactiveObject,
+  ReactiveSignal,
+  ReadableSignal,
+  ReadonlySignal,
+} from "./reactivity.js";
 
 declare global {
   interface Window {
@@ -72,24 +78,28 @@ type isInputPendingOptions = {
   includeContinuous: boolean;
 };
 
-type nodeChange = [
-  number,
-  number,
-  string | undefined,
-  hydroObject,
-  string,
-  PropertyKey?,
-  true?,
-];
+// A node supplied by a signal is replaced, unlike text we created and can edit.
+const NODE_SLOT = -1;
+// One flat record per binding: a long list holds at least one per row.
+type nodeChange = {
+  owner: hydroObject;
+  key: string;
+  node: Element | Text;
+  // Whole-text bindings don't need offsets or an attribute name.
+  start?: number;
+  end?: number;
+  attr?: string;
+  source?: PropertyKey;
+  compiled?: true;
+};
 // Keep one change inline for the common case; upgrade to an array only when a
 // Node carries multiple reactive markers.
 type nodeChanges = nodeChange | nodeChange[];
 
 type nodeToChangeMap = Map<Element | Text, nodeChanges>;
-// A tracked key usually maps to exactly one Node (one row, one cell). Only the
-// rare multi-Node key upgrades to a Map.
-type singleNodeChanges = { node: Element | Text; changes: nodeChanges };
-type nodeChangeEntry = singleNodeChanges | nodeToChangeMap;
+// A tracked key usually has exactly one binding (one row, one cell). Only the
+// rare key with several upgrades to a Map.
+type nodeChangeEntry = nodeChange | nodeToChangeMap;
 const tracePosition = Symbol();
 const traceCount = Symbol();
 const nextGroup = Symbol();
@@ -182,7 +192,8 @@ type trackedListener = EventListenerObject & {
   options?: AddEventListenerOptions;
 };
 type trackedHandlers = trackedListener | trackedListener[];
-const elemEventFunctions = new WeakMap<Element, trackedHandlers>(); // Stores event functions in order to compare Elements against each other.
+// Compiled native handlers need no listener registry or per-element cleanup lookup.
+let elemEventFunctions: WeakMap<Element, trackedHandlers> | undefined;
 function addToOneOrMany<T>(current: T | T[] | undefined, value: T): T | T[] {
   if (current === undefined) return value;
   if (Array.isArray(current)) {
@@ -194,6 +205,20 @@ function addToOneOrMany<T>(current: T | T[] | undefined, value: T): T | T[] {
 function listOf<T>(value: T | T[]): T[] {
   return Array.isArray(value) ? value : [value];
 }
+type elementIndex<Key> = {
+  get(key: Key): Element | Element[] | undefined;
+  set(key: Key, value: Element | Element[]): void;
+  delete(key: Key): void;
+};
+function untrackElement<Key>(index: elementIndex<Key>, key: Key, elem: Element) {
+  const targets = index.get(key);
+  if (targets === elem) index.delete(key);
+  else if (Array.isArray(targets)) {
+    const position = targets.indexOf(elem);
+    if (position !== -1) targets.splice(position, 1);
+    if (targets.length === 1) index.set(key, targets[0]);
+  }
+}
 function runOneOrMany(value: Function | Function[]) {
   const errors: unknown[] = [];
   for (const fn of listOf(value)) attempt(errors, fn);
@@ -201,7 +226,13 @@ function runOneOrMany(value: Function | Function[]) {
 }
 const reactivityMap = new WeakMap<hydroObject, TraceGroup>();
 const bindMap = new WeakMap<hydroObject, Element | Element[]>(); // Bind an Element to data. If the data is being unset, the DOM Element disappears too.
-const boundElemProxies = new WeakMap<Element, hydroObject[]>(); // Reverse of bindMap: which Proxies an Element is bound to. Always a list, because the Proxy itself may be an array.
+// Kept on the Element: a row root has properties anyway, so that costs less than WeakMap entries.
+const boundOwners = Symbol(); // Reverse of bindMap: which Proxies an Element is bound to.
+const keyedBinding = Symbol();
+type ownedElement = Element & {
+  [boundOwners]?: hydroObject | hydroObject[];
+  [keyedBinding]?: KeyedClassBinding;
+};
 const onRenderMap = new WeakMap<ReturnType<typeof html>, lifecycleFn>(); // Lifecycle Hook that is being called after rendering
 const onCleanupMap = new WeakMap<ReturnType<typeof html>, lifecycleFn>(); // Lifecycle Hook that is being called when unmount function is being called
 type treeChangeHandler = (parent: Node) => void;
@@ -237,7 +268,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.4.0";
+const VERSION = "2.4.1";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -335,6 +366,7 @@ function isEvent(value: unknown): value is eventType {
 function proxyOr(value: unknown, fallback: hydroObject): hydroObject {
   return isObject(value) && isProxy(value) ? value : fallback;
 }
+/** `true` when running in Node, Deno, Bun, or a DOM shim such as jsdom or happy-dom. */
 function isServerSide() {
   return (
     // LinkeDOM reports a Chrome user agent but, unlike browsers, has no NodeFilter.
@@ -347,15 +379,22 @@ function randomText() {
   return `hydro-event-${eventFunctionCounter++}`;
 }
 
+/** Connects the incoming tree before `render()` diffs it, so moves can keep focus. Default: `false`. */
 function setInsertDiffing(willInsert: boolean): void {
   insertBeforeDiffing = willInsert;
 }
+/** Turns binding and listener setup in `html` on or off globally. Prefer `createHTMLTag({ reactivity: false })`. */
 function setShouldSetReactivity(willSet: boolean): void {
   shouldSetReactivity = willSet;
 }
+/** Applies updates to detached nodes too and skips cleanup of bindings on removal. Default: `false`. */
 function setIgnoreIsConnected(ignore: boolean): void {
   ignoreIsConnected = ignore;
 }
+/**
+ * Chooses whether `h()` records the `on*` properties it sets. Default: `true`.
+ * Pass `false` only with `setReuseElements(false)` and without hydration.
+ */
 function setTrackNativeEvents(track: boolean): void {
   trackNativeEvents = track;
 }
@@ -370,8 +409,17 @@ class KeyedClassBinding {
   ) {}
 }
 export type { KeyedClassBinding };
-let keyedClasses: WeakMap<Node, KeyedClassBinding> | undefined;
+// Set on first use, so bundlers can drop the checks in apps without keyedClass.
+let usesKeyedClass = false;
 
+/**
+ * Selects one item of a list by class. Create it once, outside the row builder,
+ * and use the result as a `class` prop in `h()` or JSX.
+ *
+ * @example
+ * const rowClass = keyedClass(selectedId, "active");
+ * h("li", { class: rowClass(item.id) }, item.name);
+ */
 function keyedClass(
   selected: ReadableSignal<PropertyKey | null | undefined>,
   active: string,
@@ -381,7 +429,7 @@ function keyedClass(
   const nodes = new Map<unknown, Element | Element[]>();
   let current: unknown;
   let stop: (() => void) | undefined;
-  keyedClasses ??= new WeakMap();
+  usesKeyedClass = true;
 
   // An empty class string removes the attribute.
   function write(key: unknown, value: string) {
@@ -413,12 +461,7 @@ function keyedClass(
     return key === current ? active : inactive;
   }
   function detach(key: PropertyKey, node: Element) {
-    const targets = nodes.get(key);
-    if (Array.isArray(targets)) {
-      const index = targets.indexOf(node);
-      if (index !== -1) targets.splice(index, 1);
-      if (targets.length === 1) nodes.set(key, targets[0]);
-    } else if (targets === node) nodes.delete(key);
+    untrackElement(nodes, key, node);
     if (!nodes.size) {
       stop?.();
       stop = undefined;
@@ -427,11 +470,11 @@ function keyedClass(
   return (key) => new KeyedClassBinding(key, attach, detach);
 }
 
-function bindKeyedClass(node: Element, binding: KeyedClassBinding) {
-  const previous = keyedClasses!.get(node);
+function bindKeyedClass(node: ownedElement, binding: KeyedClassBinding) {
+  const previous = node[keyedBinding];
   if (previous) previous.detach(previous.key, node);
   const value = binding.attach(binding.key, node);
-  keyedClasses!.set(node, binding);
+  node[keyedBinding] = binding;
   // Like write(), "" means no class attribute; a fresh row has none to remove.
   if (value !== "" || node.hasAttribute("class"))
     setAttribute(node, "class", value || null);
@@ -476,7 +519,7 @@ function addEventListener(
     };
   }
 
-  const current = elemEventFunctions.get(node);
+  const current = (elemEventFunctions ??= new WeakMap()).get(node);
   const isSame = (entry: trackedListener) =>
     entry.name === eventName && sameListener(entry, event, options);
   const existing = current && listOf(current).find(isSame);
@@ -556,6 +599,7 @@ function removeTrackedEventListener(
   eventName: string,
   handler: EventListener,
 ) {
+  if (!elemEventFunctions) return;
   const handlers = elemEventFunctions.get(node);
   if (!handlers) return;
 
@@ -579,35 +623,26 @@ function removeRegistrations(node: Element, handlers: trackedHandlers) {
 }
 
 function purgeTrackedEventListeners(node: Element) {
+  if (!elemEventFunctions) return;
   const handlers = elemEventFunctions.get(node);
   if (!handlers) return;
   removeRegistrations(node, handlers);
   elemEventFunctions.delete(node);
 }
 
-function trackBoundElement(proxy: hydroObject, elem: Element) {
-  const proxies = boundElemProxies.get(elem);
-  if (proxies?.includes(proxy)) return;
-  if (proxies) proxies.push(proxy);
-  else boundElemProxies.set(elem, [proxy]);
+function trackBoundElement(proxy: hydroObject, elem: ownedElement) {
+  const owners = elem[boundOwners];
+  if (owners === proxy || (Array.isArray(owners) && owners.includes(proxy)))
+    return;
+  // An array can itself be an owner, even without a Proxy on deep paths.
+  elem[boundOwners] =
+    !owners && Array.isArray(proxy) ? [proxy] : addToOneOrMany(owners, proxy);
   bindMap.set(proxy, addToOneOrMany(bindMap.get(proxy), elem));
 }
 
-function untrackBoundElement(proxy: hydroObject, elem: Element) {
-  const elements = bindMap.get(proxy);
-  if (!elements) return;
-  if (!Array.isArray(elements)) {
-    if (elements === elem) bindMap.delete(proxy);
-    return;
-  }
-
-  const index = elements.indexOf(elem);
-  if (index !== -1) elements.splice(index, 1);
-  if (elements.length === 0) bindMap.delete(proxy);
-}
-
 function firstBoundElement(proxy: hydroObject) {
-  return listOf(bindMap.get(proxy)!)[0];
+  const elements = bindMap.get(proxy);
+  return Array.isArray(elements) ? elements[0] : elements;
 }
 
 function removeBoundElements(proxy: hydroObject) {
@@ -617,10 +652,30 @@ function removeBoundElements(proxy: hydroObject) {
   listOf(elements).forEach(removeElement);
 }
 
-function html(
+type HTMLRoot = Element | DocumentFragment | Text;
+
+/**
+ * Creates real DOM nodes from trusted markup. Returns the element for one root
+ * node, a `DocumentFragment` for several, or an empty `Text`. Specify the root
+ * with `html<HTMLButtonElement>` only when you know its type.
+ *
+ * Slots accept signals (live), nodes, arrays of nodes, event handlers
+ * (`onclick=${fn}`), and `two-way=${signal}` on form fields.
+ *
+ * - Plain strings are parsed as HTML. Use a signal or an `h()` child for text.
+ *   `{{key}}` in them is still replaced with `hydro.key` during binding.
+ * - `false` prints "false". Use `condition ? node : ""`, or `ternary()` if live.
+ * - Functions are not live expressions. Use `computed()` or `ternary()`.
+ *
+ * @example
+ * html`<button onclick=${() => count((n) => n + 1)}>Clicked ${count}</button>`;
+ */
+function html(htmlArray: TemplateStringsArray, ...variables: any[]): HTMLRoot;
+function html<Root extends HTMLRoot>(
   htmlArray: TemplateStringsArray,
-  ...variables: Array<any>
-): Element | DocumentFragment | Text {
+  ...variables: any[]
+): Root;
+function html(htmlArray: TemplateStringsArray, ...variables: any[]): HTMLRoot {
   return (
     createCachedHTML(htmlArray, variables) ?? buildHTML(htmlArray, variables)
   );
@@ -629,6 +684,7 @@ function html(
 type htmlPolicy = { createHTML(markup: string): object | string };
 type htmlTagOptions = { policy?: htmlPolicy; reactivity?: boolean };
 
+/** Creates an `html` tag with its own Trusted Types policy or with binding setup turned off. */
 function createHTMLTag(
   policyOrOptions: htmlPolicy | htmlTagOptions,
 ): typeof html {
@@ -636,8 +692,10 @@ function createHTMLTag(
     "createHTML" in policyOrOptions
       ? { policy: policyOrOptions }
       : policyOrOptions;
-  return (htmlArray, ...variables) =>
-    buildHTML(htmlArray, variables, policy, reactivity);
+  return <Root extends HTMLRoot>(
+    htmlArray: TemplateStringsArray,
+    ...variables: any[]
+  ) => buildHTML(htmlArray, variables, policy, reactivity) as Root;
 }
 
 function buildHTML(
@@ -860,8 +918,10 @@ function markCachedHTMLWired(node: Node) {
 function isViewPrewired(node: Node) {
   return (node as prewirable)[prewiredSymbol] === true;
 }
-const emptyCompiledSelectBindings: selectBinding[] = [];
-let compiledSelectBindings: selectBinding[] | undefined;
+// Keep the form-binding implementation out of static-only template bundles.
+const emptyCompiledSelectBindings: Array<() => void> = [];
+let compiledSelectBindings: Array<() => void> | undefined;
+/** Experimental: runtime target of the `hydro-js-integrations` compiler. Use `html` or `h()` in app code. */
 function createCompiledTemplate<T>(
   markup: string,
   setup: (root: Element, values: T) => void,
@@ -881,7 +941,7 @@ function createCompiledTemplate<T>(
     try {
       const previousSelectBindings = compiledSelectBindings;
       compiledSelectBindings = emptyCompiledSelectBindings;
-      let selectBindings: selectBinding[];
+      let selectBindings: Array<() => void>;
       try {
         setup(root, values);
         selectBindings = compiledSelectBindings;
@@ -889,7 +949,7 @@ function createCompiledTemplate<T>(
         compiledSelectBindings = previousSelectBindings;
       }
       if (selectBindings !== emptyCompiledSelectBindings) {
-        wireSelectBindings(selectBindings);
+        for (const bind of selectBindings) bind();
       }
       markCachedHTMLWired(root);
       return root;
@@ -907,13 +967,14 @@ function isEventName(attribute: string) {
     (attribute.charCodeAt(1) | 32) === 110
   );
 }
+/** Experimental: runtime target of the `hydro-js-integrations` compiler. Use `html` or `h()` in app code. */
 function bindCompiledValue(
   node: Element | Text,
   value: unknown,
   attribute?: string,
 ): void {
   if (
-    keyedClasses &&
+    usesKeyedClass &&
     attribute === "class" &&
     value instanceof KeyedClassBinding
   ) {
@@ -945,7 +1006,10 @@ function bindCompiledValue(
       if (compiledSelectBindings === emptyCompiledSelectBindings) {
         compiledSelectBindings = [];
       }
-      compiledSelectBindings.push([node, String(value)]);
+      const marker = String(value);
+      compiledSelectBindings.push(() =>
+        setReactivitySingle(node, Placeholder.twoWay, marker),
+      );
       return;
     }
     const compiledAttribute =
@@ -1077,9 +1141,8 @@ function applyCompiledParts(
       part.whole &&
       isReactiveValue(variable) &&
       wireReactiveValue(node as Element | Text, variable, attr)
-    ) {
+    )
       continue;
-    }
     if (
       markers.length === 1 &&
       attr?.startsWith("on") &&
@@ -1128,7 +1191,8 @@ function wireReactiveValue(
 ): boolean {
   const keys = keysOf(variable);
   const [resolvedValue, resolvedObj] = resolveObject(keys);
-  if (isNode(resolvedValue)) return false;
+  // Test the target: walking a Proxy's prototype chain is slow.
+  if (isObject(resolvedValue) && isNode(rawOf(resolvedValue))) return false;
   // A reactive value may itself hold further {{...}} markers, which only the
   // generic path resolves recursively.
   if (
@@ -1141,7 +1205,7 @@ function wireReactiveValue(
   if (key === undefined) {
     const text = textOf(resolvedValue);
     node.nodeValue = text;
-    setTraces(0, -1, node, keys, resolvedObj);
+    setTraces(node, keys, resolvedObj);
     return true;
   }
 
@@ -1166,7 +1230,7 @@ function wireReactiveValue(
     applied && !isBoolAttr(key, resolvedValue)
       ? String(resolvedValue).length
       : 0;
-  setTraces(0, length, elem, keys, resolvedObj, key, compiledAttribute);
+  setTraces(elem, keys, resolvedObj, 0, length, key, compiledAttribute);
   return true;
 }
 function restoreInvalidTags(elem: DocumentFragment) {
@@ -1198,9 +1262,17 @@ function wireViewHChild(elem: Element | DocumentFragment, child: unknown) {
 
   const textNode = document.createTextNode(textOf(resolvedValue));
   elem.appendChild(textNode);
-  setTraces(0, -1, textNode, keys, resolvedObj);
+  setTraces(textNode, keys, resolvedObj);
   return true;
 }
+/**
+ * Hyperscript and classic JSX factory: `h("button", { onclick: save }, "Save")`.
+ * Children are text or nodes, not HTML. `{{key}}` in text is still a binding.
+ *
+ * - Event props are the lowercase DOM properties (`onclick`, `oninput`), not
+ *   `onClick`. For custom events use `html` or `addEventListener`.
+ * - `null` and `false` children print as text. Use `condition ? node : ""`.
+ */
 function h(
   name: string | ((...args: any[]) => ReturnType<typeof h>) | FragmentCase,
   props: Record<keyof any, any> | null,
@@ -1220,7 +1292,7 @@ function h(
   for (const i in props) {
     const value = props[i];
     if (
-      keyedClasses &&
+      usesKeyedClass &&
       i === "class" &&
       value instanceof KeyedClassBinding &&
       !isFragment
@@ -1334,6 +1406,10 @@ function wireSelectBindings(bindings: selectBinding[] | undefined) {
     setReactivitySingle(select, Placeholder.twoWay, value);
   }
 }
+/**
+ * Wires `{{ key }}` markers in existing DOM to `hydro.key`. Listeners are looked
+ * up by attribute value: `onclick="save"` uses `{ save: () => {} }`.
+ */
 function setReactivity(
   DOM: ReturnType<typeof html>,
   eventFunctions?: eventFunctions | Record<string, eventType>,
@@ -1454,11 +1530,11 @@ function setReactivitySingle(
       node.after(resolvedValue);
       if (parent) notifyTreeChange(parent);
       setTraces(
-        start,
-        start + String(resolvedValue).length,
         resolvedValue as Element | Text,
         properties,
         resolvedObj,
+        undefined,
+        NODE_SLOT,
         key,
       );
       return;
@@ -1501,11 +1577,11 @@ function setReactivitySingle(
             bindEvent(node, subKey, subVal, undefined, false);
             // Whole-object replacements may add keys not present at setup.
             setTraces(
-              start,
-              start,
               node,
               [...properties, properties[properties.length - 1]],
               resolvedValue as hydroObject,
+              start,
+              start,
               subKey,
             );
             end = start;
@@ -1516,11 +1592,11 @@ function setReactivitySingle(
             end = start + String(subVal).length;
           } else end = start;
           setTraces(
-            start,
-            end,
             node,
             [...properties, subKey],
             resolvedValue as hydroObject,
+            start,
+            end,
             subKey,
           );
         }
@@ -1541,11 +1617,11 @@ function setReactivitySingle(
     }
 
     const change = setTraces(
-      start,
-      end,
       node,
       properties,
       resolvedObj,
+      start,
+      end,
       key,
       compiledAttribute,
     );
@@ -1629,12 +1705,8 @@ function changeAttrVal(
   function changeHandler() {
     const node = binding.node;
     const changes = allNodeChanges.get(node);
-    if (
-      changes !== change &&
-      !(changes && isNodeChangeList(changes) && changes.includes(change))
-    ) {
+    if (Array.isArray(changes) ? !changes.includes(change) : changes !== change)
       return;
-    }
 
     let value: string | boolean | string[];
     if (node instanceof window.HTMLSelectElement && node.multiple) {
@@ -1645,60 +1717,47 @@ function changeAttrVal(
     } else {
       value = isChecked ? (node as HTMLInputElement).checked : node.value;
     }
-    Reflect.set(change[3], change[4], value);
+    Reflect.set(change.owner, change.key, value);
   }
-}
-function isNodeChangeList(changes: nodeChanges): changes is nodeChange[] {
-  return Array.isArray(changes[0]);
-}
-function changeList(changes: nodeChanges): nodeChange[] {
-  return isNodeChangeList(changes) ? changes : [changes];
 }
 type attributeBinding = {
   readonly attribute: string | undefined;
   readonly source: hydroObject | undefined;
 };
+/** Returns a read-only snapshot of the attribute bindings on one element. */
 function getAttributeBindings(element: Element): readonly attributeBinding[] {
   const changes = allNodeChanges.get(element);
   if (!changes) return [];
-  return changeList(changes).map(([, , attribute, owner, , root]) => ({
-    attribute,
+  return listOf(changes).map(({ attr, owner, source }) => ({
+    attribute: attr,
     source:
-      (root !== undefined && reactiveAliases?.get(owner)?.get(root)) ||
+      (source !== undefined && reactiveAliases?.get(owner)?.get(source)) ||
       hydroToReactive.get(owner),
   }));
 }
-function addNodeChange(changes: nodeChanges, change: nodeChange): nodeChanges {
-  return isNodeChangeList(changes)
-    ? (changes.push(change), changes)
-    : [changes, change];
+function trackNodeChange(change: nodeChange) {
+  const { node } = change;
+  allNodeChanges.set(node, addToOneOrMany(allNodeChanges.get(node), change));
 }
 function setTraces(
-  start: number,
-  end: number,
   node: Text | Element,
   path: PropertyKey[],
   resolvedObj: hydroObject,
+  start?: number,
+  end?: number,
   key?: string,
   compiledAttribute?: boolean,
 ): nodeChange {
-  // Set WeakMaps, that will be used to track a change for a Node but also to check if a Node has any other changes.
   const hydroKey = String(path[path.length - 1]);
-  const source =
-    reactiveAliases && path.length > 1 && reactiveAliases.has(hydro[path[0]])
-      ? path[0]
-      : undefined;
-  const change: nodeChange = compiledAttribute
-    ? [start, end, key, resolvedObj, hydroKey, source, true]
-    : source !== undefined
-      ? [start, end, key, resolvedObj, hydroKey, source]
-      : [start, end, key, resolvedObj, hydroKey];
+  const change: nodeChange =
+    end === undefined
+      ? { owner: resolvedObj, key: hydroKey, node }
+      : { owner: resolvedObj, key: hydroKey, node, start, end, attr: key };
+  if (reactiveAliases && path.length > 1 && reactiveAliases.has(hydro[path[0]]))
+    change.source = path[0];
+  if (compiledAttribute) change.compiled = true;
 
-  const changesForNode = allNodeChanges.get(node);
-  allNodeChanges.set(
-    node,
-    changesForNode ? addNodeChange(changesForNode, change) : change,
-  );
+  trackNodeChange(change);
 
   const index = traceIndex(path[path.length - 2]);
   const first = reactivityMap.get(resolvedObj);
@@ -1709,7 +1768,7 @@ function setTraces(
     if (typeof index === "number" && path.length > 2)
       traces[traceList] = path.length === 3 ? path[0] : path.slice(0, -2);
   }
-  addTrace(traces, hydroKey, node, change);
+  addTrace(traces, change);
   return change;
 }
 function createGroup(
@@ -1719,32 +1778,24 @@ function createGroup(
 ) {
   const traces = Object.create(emptyTraces) as TraceGroup;
   traces[tracePosition] = index;
-  traces[nextGroup] = first;
   traces[traceCount] = 0;
+  // Rare, and one more property would exceed the inline ones.
+  if (first) traces[nextGroup] = first;
   reactivityMap.set(owner, traces);
   return traces;
 }
-function addTrace(
-  traces: TraceGroup,
-  hydroKey: string,
-  node: Text | Element,
-  change: nodeChange,
-) {
-  const entry = traces[hydroKey];
+function addTrace(traces: TraceGroup, change: nodeChange) {
+  const { key, node } = change;
+  const entry = traces[key];
   if (entry === undefined) {
-    traces[hydroKey] = { node, changes: change };
+    traces[key] = change;
     traces[traceCount]++;
-  } else if (entry instanceof Map) {
-    const keyChanges = entry.get(node);
-    entry.set(node, keyChanges ? addNodeChange(keyChanges, change) : change);
-  } else if (entry.node === node) {
-    entry.changes = addNodeChange(entry.changes, change);
-  } else {
-    traces[hydroKey] = new Map([
-      [entry.node, entry.changes],
-      [node, change],
-    ]);
+    return;
   }
+  let nodes = entry;
+  if (!(nodes instanceof Map))
+    traces[key] = nodes = new Map([[nodes.node, nodes]]);
+  nodes.set(node, addToOneOrMany(nodes.get(node), change));
 }
 function traceIndex(position?: PropertyKey) {
   if (typeof position === "string") {
@@ -1833,23 +1884,20 @@ function takeTraces(
   for (const hydroKey in from) {
     const entry = from[hydroKey];
     if (!entry) continue;
-    const nodes =
-      entry instanceof Map
-        ? [...entry]
-        : [[entry.node, entry.changes] as const];
+    const nodes: Array<[Element | Text, nodeChanges]> =
+      entry instanceof Map ? [...entry] : [[entry.node, entry]];
     let left = nodes.length;
     for (const [node, changes] of nodes) {
       const kept: nodeChange[] = [];
-      for (const change of changeList(changes)) {
-        if (source === undefined || change[5] === source)
-          addTrace(to, hydroKey, node, change);
+      for (const change of listOf(changes)) {
+        if (source === undefined || change.source === source)
+          addTrace(to, change);
         else kept.push(change);
       }
       if (!kept.length) {
         left--;
         if (entry instanceof Map) entry.delete(node);
       } else if (entry instanceof Map) entry.set(node, kept);
-      else entry.changes = kept;
     }
     if (!left) deleteTrace(from, hydroKey);
   }
@@ -1885,14 +1933,12 @@ function moveTraces(
   group[nextGroup] = first;
   reactivityMap.set(next, group);
   const retarget = (changes: nodeChanges) => {
-    if (isNodeChangeList(changes)) {
-      for (const change of changes) change[3] = next;
-    } else changes[3] = next;
+    for (const change of listOf(changes)) change.owner = next;
   };
   for (const key in group) {
     const entry = group[key];
     if (entry instanceof Map) entry.forEach(retarget);
-    else if (entry) retarget(entry.changes);
+    else if (entry) entry.owner = next;
   }
 }
 
@@ -1903,7 +1949,11 @@ function compareEvents(
   onlyTextChildren?: boolean,
   updates?: listenerUpdates,
 ): boolean {
-  if (keyedClasses && keyedClasses.get(elem) !== keyedClasses.get(where))
+  if (
+    usesKeyedClass &&
+    (elem as ownedElement)[keyedBinding] !==
+      (where as ownedElement)[keyedBinding]
+  )
     return false;
   if (
     !isTextNode(elem) &&
@@ -1944,6 +1994,7 @@ function sameTrackedEvents(
   where: Element,
   updates?: listenerUpdates,
 ) {
+  if (!elemEventFunctions) return true;
   const first = elemEventFunctions.get(elem);
   const second = elemEventFunctions.get(where);
   if (first === second) return true;
@@ -2041,6 +2092,20 @@ function compare(
   return true;
 }
 
+/**
+ * Mounts a node and returns its unmount function.
+ *
+ * - `where` (selector or node) is replaced, not filled. Without `where`, the node
+ *   is appended to `<body>`. To fill a container, append a placeholder to it and
+ *   render over that.
+ * - Rendering is scheduled by default. Pass `false` as the third argument to
+ *   mount synchronously, or call `setGlobalSchedule(false)`.
+ * - Call the returned function to unmount. Removing the node natively leaves its
+ *   bindings, listeners, and cleanup hooks behind.
+ *
+ * @example
+ * const unmount = render(html`<main id="app">${count}</main>`, "#app");
+ */
 function render(
   elem: ReturnType<typeof html> | reactiveObject<any>,
   where: ReturnType<typeof html> | string = "",
@@ -2135,6 +2200,7 @@ function canDiscard(elem: ReturnType<typeof html>) {
     !parent || (id !== undefined && (elem as parsedNode)[parsedRootId] === id)
   );
 }
+/** Releases a detached tree that will never be mounted. For mounted trees, call the function `render()` returned. */
 function discardRenderCandidate(elem: ReturnType<typeof html>) {
   if (!canDiscard(elem)) return;
 
@@ -2586,6 +2652,7 @@ function unmount(elem: ReturnType<typeof html> | ChildNode[]) {
   return remove;
 }
 
+/** Runs the cleanup of every server render of this module instance. Call it after serializing. */
 function disposeServerRenders() {
   const errors: unknown[] = [];
   for (const remove of [...serverRenderUnmounts]) attempt(errors, remove);
@@ -2614,10 +2681,10 @@ function purgeReactivity(target: Node, nativeEvents?: boolean) {
   const node = target as Element | Text;
 
   if (type === 1) {
-    const elem = node as jsxEventElement;
-    const binding = keyedClasses?.get(elem);
+    const elem = node as jsxEventElement & ownedElement;
+    const binding = usesKeyedClass && elem[keyedBinding];
     if (binding) {
-      keyedClasses!.delete(elem);
+      elem[keyedBinding] = undefined;
       binding.detach(binding.key, elem);
     }
     // Failed compiled setup and released roots clear native handlers; view
@@ -2628,19 +2695,17 @@ function purgeReactivity(target: Node, nativeEvents?: boolean) {
       delete elem[nativeEventNames];
     }
     purgeTrackedEventListeners(elem);
-    const proxies = boundElemProxies.get(elem);
-    if (proxies) {
-      for (const proxy of proxies) untrackBoundElement(proxy, elem);
-      boundElemProxies.delete(elem);
+    const owners = elem[boundOwners];
+    if (owners) {
+      for (const proxy of listOf(owners)) untrackElement(bindMap, proxy, elem);
+      elem[boundOwners] = undefined;
     }
   }
 
   const changes = allNodeChanges.get(node);
   if (!changes) return;
 
-  for (const change of changeList(changes)) {
-    const proxy = change[3];
-    const hydroKey = change[4];
+  for (const { owner: proxy, key: hydroKey } of listOf(changes)) {
     let head = reactivityMap.get(proxy);
     for (let group = head; group; group = group[nextGroup]) {
       const entry = group[hydroKey];
@@ -2721,6 +2786,10 @@ function formatReactiveMarker(keys: PropertyKey[]) {
     ? `${Placeholder.reactiveKey}${keys.join(".")}:`
     : `{{${keys.join(".")}}}`;
 }
+/**
+ * Dispatches a bubbling `CustomEvent` from `who` with `data` as `event.detail`.
+ * Listen with `html`: `<div onsave=${(event) => event.detail}>`.
+ */
 function emit(
   eventName: string,
   data: any,
@@ -2738,6 +2807,7 @@ function addLifecycle(
 ) {
   lifecycleMap.set(elem, addToOneOrMany(lifecycleMap.get(elem), fn));
 }
+/** Calls `fn(...args)` after `render()` inserts `elem`. Register it before rendering. */
 function onRender(
   fn: Function,
   elem: ReturnType<typeof html>,
@@ -2746,6 +2816,12 @@ function onRender(
   calledOnRender = true;
   addLifecycle(onRenderMap, elem, args.length ? fn.bind(fn, ...args) : fn);
 }
+/**
+ * Calls `fn(...args)` when Hydro removes `elem` or discards it unmounted.
+ *
+ * @example
+ * onCleanup(unset, element, signal);
+ */
 function onCleanup(
   fn: Function,
   elem: ReturnType<typeof html>,
@@ -2761,6 +2837,17 @@ type elementMount = {
   started?: true;
   cleanup?: Function | Function[];
 };
+/**
+ * Runs `setup(element)` once the element is in the browser DOM. The returned
+ * function runs on unmount. Register it before rendering. It does not run on the
+ * server, which includes jsdom and happy-dom, so test it in a real browser.
+ *
+ * @example
+ * onMount((input) => {
+ *   input.focus();
+ *   return effect(() => console.log(getValue(query)));
+ * }, input);
+ */
 function onMount<ElementType extends Element>(
   setup: (element: ElementType) => void | (() => void),
   element: ElementType,
@@ -2808,10 +2895,12 @@ function runElementMount(
   }
 }
 
+/** Calls `fn(parent)` after Hydro inserts, replaces, or removes a node below `root`. Returns a stop function. */
 function onTreeChange(fn: treeChangeHandler, root: Node) {
   return subscribe((treeChangeHandlers ??= new WeakMap()), root, fn);
 }
 
+/** Calls `fn(name)` after Hydro writes an attribute of exactly `element`. Returns a stop function. */
 function onAttributeChange(fn: attributeChangeHandler, element: Element) {
   return subscribe((attributeChangeHandlers ??= new WeakMap()), element, fn);
 }
@@ -2854,13 +2943,12 @@ function swapBoundNodes(
   value: any,
   previous: any,
 ) {
-  if (!Array.isArray(owner) || !bindMap.has(value) || !bindMap.has(previous)) {
-    return false;
-  }
-  const swapIndex = owner.indexOf(value);
-  if (swapIndex === -1) return false;
+  if (!Array.isArray(owner)) return false;
   const elem = firstBoundElement(value);
   const oldElem = firstBoundElement(previous);
+  if (!elem || !oldElem) return false;
+  const swapIndex = owner.indexOf(value);
+  if (swapIndex === -1) return false;
 
   owner[Number(key)] = value;
   owner[swapIndex] = previous;
@@ -2920,8 +3008,9 @@ function transferBoundNodes(
     bindMap.delete(previous);
     bindMap.set(next, elements);
     for (const elem of listOf(elements)) {
-      const proxies = boundElemProxies.get(elem)!;
-      proxies[proxies.indexOf(previous)] = next;
+      const owners = (elem as ownedElement)[boundOwners];
+      if (Array.isArray(owners)) owners[owners.indexOf(previous)] = next;
+      else (elem as ownedElement)[boundOwners] = next;
     }
   }
 }
@@ -3000,107 +3089,123 @@ function updateDOM(
   val: any,
   oldVal: any,
 ) {
-  // Nodes that a Node value pushed out of the DOM. They are purged only after
-  // the key is re-mapped: purging earlier would still see them as this key's
-  // mapping and drop the replacement's trace. Without the purge, any long-lived
-  // key bound inside a replaced subtree keeps it alive until that key updates.
-  const replaced: Array<Element | Text> | undefined = isNode(val)
-    ? []
-    : undefined;
-  const errors: unknown[] | undefined = replaced && [];
+  const incomingNode = isNode(val);
+  if (
+    !incomingNode &&
+    !(entry instanceof Map) &&
+    entry.end === undefined &&
+    (ignoreIsConnected || entry.node.isConnected)
+  ) {
+    entry.node.nodeValue = textOf(val);
+    return;
+  }
 
+  const errors: unknown[] = [];
   if (entry instanceof Map) {
     // Collect first: re-keying inside forEach would make the iteration visit
     // the replacement Node again.
-    const rekeyed: Array<[Element | Text, Element | Text | null, nodeChanges]> =
-      [];
+    const rekeyed: Array<
+      [Element | Text, Element | Text | null | undefined, nodeChanges]
+    > = [];
     entry.forEach((changes, node) => {
       const mapped = applyNodeChanges(
         node,
         changes,
         val,
         oldVal,
+        incomingNode,
         errors,
-        replaced,
       );
       if (mapped !== node) rekeyed.push([node, mapped, changes]);
     });
 
     for (const [node, mapped, changes] of rekeyed) {
       entry.delete(node);
-      if (mapped) entry.set(mapped, changes);
+      if (mapped) {
+        // Previously separate slots can now share a single DOM node.
+        const existing = entry.get(mapped);
+        entry.set(mapped, existing ? listOf(existing).concat(changes) : changes);
+      }
     }
     if (entry.size === 0) deleteTrace(keyToNodeMap, hydroKey, entry);
+    // Purging before re-keying would delete the replacement's trace.
+    for (const [node, mapped] of rekeyed)
+      if (mapped !== undefined) purgeDetached(node);
   } else {
+    const node = entry.node;
     const mapped = applyNodeChanges(
-      entry.node,
-      entry.changes,
+      node,
+      entry,
       val,
       oldVal,
+      incomingNode,
       errors,
-      replaced,
     );
-    if (mapped !== entry.node) {
-      if (mapped) entry.node = mapped;
-      else deleteTrace(keyToNodeMap, hydroKey, entry);
-    }
+    if (!mapped) deleteTrace(keyToNodeMap, hydroKey, entry);
+    if (mapped !== node && mapped !== undefined) purgeDetached(node);
   }
 
-  if (replaced) for (const node of replaced) purgeDetached(node);
-  if (errors) reportErrors(errors);
+  if (errors.length) reportErrors(errors);
 }
 
-// Applies every tracked change of one Node. Returns the Node the changes belong
-// to afterwards: the same Node, a replacement Node, or null when the mapping is
-// gone (detached Node or replaced by a DocumentFragment). `replaced` is only
-// passed for a Node value and collects the Nodes it replaced.
+function untrackNodeChanges(node: Element | Text, changes: nodeChanges) {
+  const all = allNodeChanges.get(node);
+  if (!all) return;
+  if (all !== changes) {
+    const dropped = listOf(changes);
+    const rest = listOf(all).filter((change) => !dropped.includes(change));
+    if (rest.length) {
+      allNodeChanges.set(node, rest);
+      return;
+    }
+  }
+  allNodeChanges.delete(node);
+}
+
+// Returns the current binding target, null for a consumed fragment, or
+// undefined for a detached node whose other bindings must stay intact.
 function applyNodeChanges(
   node: Element | Text,
   changes: nodeChanges,
   val: any,
   oldVal: any,
-  errors?: unknown[],
-  replaced?: Array<Element | Text>,
-): Element | Text | null {
-  /* c8 ignore next 10 */
+  incomingNode: boolean,
+  errors: unknown[],
+): Element | Text | null | undefined {
   if (!ignoreIsConnected && !node.isConnected) {
-    // Changes of other keys stay: purgeReactivity finds their traces by them.
-    const dropped = changeList(changes);
-    const rest = changeList(allNodeChanges.get(node) ?? changes).filter(
-      (change) => !dropped.includes(change),
-    );
-    if (rest.length) allNodeChanges.set(node, rest);
-    else allNodeChanges.delete(node);
-    return null;
+    untrackNodeChanges(node, changes);
+    return;
   }
 
-  if (!replaced && changes[1] === -1) {
-    node.nodeValue = textOf(val);
-    return node;
+  const bindings = listOf(changes);
+  // Hydration and pending promises can make oldVal differ from the mounted node.
+  if (bindings[0].end === NODE_SLOT || (incomingNode && !bindings[0].compiled)) {
+    const next = incomingNode ? val : document.createTextNode(textOf(val));
+    if (next === node) return node;
+    replaceElement(next, node, errors);
+    untrackNodeChanges(node, changes);
+    if (isDocumentFragment(next)) return null;
+    for (const change of bindings) {
+      change.node = next;
+      change.start = undefined;
+      change.end = incomingNode ? NODE_SLOT : undefined;
+      trackNodeChange(change);
+    }
+    return next;
   }
 
-  let mapped: Element | Text | null = node;
   let valString: string | undefined;
-
   // For each change of the node update either attribute or textContent
-  for (const change of changeList(changes)) {
-    const [start, end, key] = change;
+  for (const change of bindings) {
+    const { start = 0, end, attr: key } = change;
     let length: number | undefined;
-    node = (mapped ?? node) as Element | Text;
 
-    if (change[6] && (isObject(val) || isFunction(val))) {
+    if (change.compiled && (isObject(val) || isFunction(val))) {
       setAttribute(node as Element, key!, null);
       length = 0;
-    } else if (replaced && (!isServerSideCached || val !== node)) {
-      replaceElement(val as Element, node, errors!);
-      // Given the guard above, this is the original "server || val !== node".
-      if (val !== node) {
-        replaced.push(node);
-        mapped = isDocumentFragment(val) ? null : (val as Element);
-      }
     } else if (isTextNode(node)) {
       valString ??= textOf(val);
-      if (end === -1) {
+      if (end === undefined) {
         node.nodeValue = valString;
       } else {
         const text = node.nodeValue!;
@@ -3128,7 +3233,7 @@ function applyNodeChanges(
         const attr = node.getAttribute(key!);
         valString ??= String(val);
         const next = attr
-          ? attr.substring(0, start) + valString + attr.substring(end)
+          ? attr.substring(0, start) + valString + attr.substring(end ?? 0)
           : valString;
         const written = next === valString ? val : next;
         const applied = setAttribute(node, key!, written);
@@ -3136,32 +3241,30 @@ function applyNodeChanges(
       }
     }
 
-    if (length !== undefined) {
-      // Update end
-      const nextEnd = start + length;
-      change[1] = nextEnd;
+    if (length === undefined || end === undefined) continue;
+    const delta = start + length - end;
+    if (!delta) continue;
+    change.end = end + delta;
 
-      // Because we updated the end, we also have to update the start and end for every other reactive change in the node, for the same key
-      const changesForNode = allNodeChanges.get(node);
-      if (changesForNode) {
-        let passedNode: boolean = false;
-        const difference = end - nextEnd;
-        for (const nodeChange of changeList(changesForNode)) {
-          if (nodeChange === change) {
-            passedNode = true;
-            continue;
-          }
-
-          if (passedNode && (isTextNode(node) || key === nodeChange[2])) {
-            nodeChange[0] -= difference;
-            nodeChange[1] -= difference;
-          }
-        }
+    // Only later markers in the same text or attribute need to shift.
+    const siblings = allNodeChanges.get(node);
+    if (!Array.isArray(siblings)) continue;
+    let passed = false;
+    for (const next of siblings) {
+      if (next === change) passed = true;
+      else if (
+        passed &&
+        next.start !== undefined &&
+        next.end !== undefined &&
+        (isTextNode(node) || key === next.attr)
+      ) {
+        next.start += delta;
+        next.end += delta;
       }
     }
   }
 
-  return mapped;
+  return node;
 }
 
 const pendingCleanupRows: Array<Array<ChildNode>> = [];
@@ -3303,7 +3406,7 @@ function rowsToKeep(oldIndices: number[]) {
 }
 function keyedView(
   root: Element,
-  data: reactiveObject<any[]>,
+  data: ReadableSignal<any[]>,
   renderRow: (item: any, index: number) => Node,
   keyOf: (item: any) => PropertyKey,
 ) {
@@ -3395,7 +3498,7 @@ function keyedView(
     reportErrors(errors);
   }
 
-  function update(items: unknown[] | null) {
+  function update(items: unknown[] | null | undefined) {
     if (!root.isConnected) return;
     pending = items;
     if (updating) return;
@@ -3463,9 +3566,27 @@ function dropFields(row: Record<PropertyKey, any>, replacement: object) {
   }
   return dropped;
 }
+/**
+ * Renders a live list into `root`. Prefer the keyed form: a row is kept while
+ * its key and item reference are unchanged.
+ *
+ * - Write a new array (`list((items) => [...items, item])`) and a new object for
+ *   a changed item. Mutating in place does not update a keyed list.
+ * - `data` is a signal, a nested path (`state.items`), or a `computed()` array,
+ *   for example a filtered list. Do not pass a plain array or `getValue(data)`.
+ * - Return one fresh element per item, built from `item`.
+ * - `html` parses item strings as markup. Use `h()` for untrusted text.
+ * - Without `{ key }`, rows are positional and unmounting `root` also unsets
+ *   `data`.
+ *
+ * @example
+ * const list = html<HTMLUListElement>`<ul></ul>`;
+ * view(list, todos, (todo) => h("li", null, todo.text), { key: (todo) => todo.id });
+ * render(list, "#todos");
+ */
 function view<Item>(
   root: string | Element,
-  data: reactiveObject<Item[]>,
+  data: ReadableSignal<Item[]>,
   renderFunction: (value: Item) => Node,
   options: { key: (value: Item) => PropertyKey },
 ): void;
@@ -3476,7 +3597,7 @@ function view(
 ): void;
 function view(
   root: string | Element,
-  data: reactiveObject<Array<any>>,
+  data: ReadableSignal<any[]>,
   renderFunction: (value: any, index: number) => Node,
   options?: { key: (value: any) => PropertyKey },
 ) {
@@ -3487,7 +3608,7 @@ function view(
     keyedView(rootElem, data, renderFunction, options.key);
     return;
   }
-  const update = (items: any[] | null, previous?: any[]) => {
+  const update = (items: any[] | null | undefined, previous?: any[]) => {
     const outer = viewEvents;
     const errors: unknown[] = [];
     viewEvents = new Map();
@@ -3640,20 +3761,19 @@ function moveOwnership<Key extends object, Value>(
 function adoptNode(from: Element | Text, to: Element | Text) {
   const changes = allNodeChanges.get(from);
   if (changes) {
-    for (const change of changeList(changes)) {
+    for (const change of listOf(changes)) {
+      change.node = to;
       for (
-        let group = reactivityMap.get(change[3]);
+        let group = reactivityMap.get(change.owner);
         group;
         group = group[nextGroup]
       ) {
-        const entry = group[change[4]];
-        if (entry instanceof Map) {
-          const owned = entry.get(from);
-          if (owned) {
-            entry.delete(from);
-            entry.set(to, owned);
-          }
-        } else if (entry?.node === from) entry.node = to;
+        const entry = group[change.key];
+        const owned = entry instanceof Map && entry.get(from);
+        if (owned) {
+          entry.delete(from);
+          entry.set(to, owned);
+        }
       }
     }
     moveOwnership(allNodeChanges, from, to);
@@ -3661,24 +3781,25 @@ function adoptNode(from: Element | Text, to: Element | Text) {
   moveOwnership(onRenderMap, from, to);
   moveOwnership(onCleanupMap, from, to);
   if (isTextNode(from) || isTextNode(to)) return;
-  const binding = keyedClasses?.get(from);
+  const binding = usesKeyedClass && (from as ownedElement)[keyedBinding];
   if (binding) {
     binding.detach(binding.key, from);
     binding.attach(binding.key, to);
-    moveOwnership(keyedClasses, from, to);
+    (from as ownedElement)[keyedBinding] = undefined;
+    (to as ownedElement)[keyedBinding] = binding;
   }
   moveOwnership(elementMounts, from, to);
   moveOwnership(treeChangeHandlers, from, to);
   moveOwnership(attributeChangeHandlers, from, to);
-  const owners = boundElemProxies.get(from);
+  const owners = (from as ownedElement)[boundOwners];
   if (owners) {
-    for (const owner of owners) {
-      untrackBoundElement(owner, from);
+    for (const owner of listOf(owners)) {
+      untrackElement(bindMap, owner, from);
       trackBoundElement(owner, to);
     }
-    boundElemProxies.delete(from);
+    (from as ownedElement)[boundOwners] = undefined;
   }
-  const events = elemEventFunctions.get(from);
+  const events = elemEventFunctions?.get(from);
   if (events) {
     removeRegistrations(from, events);
     for (const entry of listOf(events))
@@ -3782,7 +3903,7 @@ const internals = {
     canWriteReactiveValue,
     bindings(node: Element | Text) {
       const changes = allNodeChanges.get(node);
-      return changes ? changeList(changes) : [];
+      return changes ? listOf(changes) : [];
     },
     canAdopt(node: Element | Text) {
       return (
@@ -3795,11 +3916,11 @@ const internals = {
         allNodeChanges.has(node) ||
         onRenderMap.has(node) ||
         onCleanupMap.has(node) ||
-        keyedClasses?.has(node) ||
+        (node as ownedElement)[keyedBinding] !== undefined ||
         elementMounts?.has(node as Element) ||
-        elemEventFunctions.has(node as Element) ||
+        !!elemEventFunctions?.has(node as Element) ||
         twoWayBindings?.has(node as Element) ||
-        boundElemProxies.has(node as Element) ||
+        (node as ownedElement)[boundOwners] !== undefined ||
         treeChangeHandlers?.has(node) ||
         attributeChangeHandlers?.has(node as Element) ||
         (node as jsxEventElement)[nativeEventNames] !== undefined
