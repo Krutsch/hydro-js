@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.4.0 2026-12-27
+## 2.4.0 2026-12-28
 
 ### Added
 
@@ -21,6 +21,18 @@
 - Stopping observers releases their callbacks, disposing computed values releases their last value (including `null`), and effects clean up when their initial flush fails.
 - Disposing resources releases their loaders and request state. Aborted requests no longer apply late results or errors.
 - `html` renders nullish slots as empty, preserves caller-owned child arrays, and handles empty attribute spreads. It also preserves literal text and slot values that look like internal markers, such as `__hydro1__`.
+- Rows stay bound when they are replaced after array methods, a removed (`null`) item, a filtered copy, or a move to another list.
+- Reordering or inserting existing items in a positional `view()` no longer overwrites their data; the rows are rendered again.
+- Replacing class instances, `Date`, `Map`, and other built-in objects in a positional `view()` renders the new rows instead of keeping old values. Only arrays and plain objects are updated in place.
+- A scheduled update for a removed node no longer drops newer bindings to the same signal, and binding another node during a `batch()` no longer skips the first one.
+- An object that arrives through a promise takes over the bindings and observers of the object it replaced. Overwriting a pending assignment releases its receiver even if the promise never settles.
+- Unsetting a nested reference keeps the object bound while another signal holds it. Replacing a nested object no longer writes its fields to parent bindings with the same name.
+- Handlers inside a spread object can be replaced individually.
+- A throwing lifecycle callback no longer stops the remaining ones or leaks cleared rows, replaced roots, partly built `view()` rows, or server renders. Errors are thrown once the work is done, and a scheduled render can still be unmounted after its `onMount` failed.
+- `unset()` on a `keyedClass()` selection releases its elements.
+- Methods of a row that a positional `view()` updates in place use the data of that row instead of the replaced object.
+- With `setInsertDiffing(true)`, rendering an element over its own parent keeps the element's children.
+- A duplicate key in a keyed `view()` releases the rows that were already built for that update.
 
 ### Performance
 
@@ -28,6 +40,11 @@
 - Fill empty view roots (`div`, `ol`, `section`, `table`, `tbody`, `ul`) while briefly detached and omit the `class` attribute for empty `keyedClass()` values. Together these cut 10,000-row creation time by 20 ms (4.7%) in js-framework-benchmark.
 - Store event listeners in one flat record per element, saving about 180 B per row with two `html` event handlers.
 - Split each `html` template once instead of rescanning it for every slot. Templates with several slots in the same text or attribute are 12 to 14% faster, and bundles that use `html` are about 220 B smaller (Brotli).
+
+- Effects and computed values keep their subscriptions between runs. Reruns take 60 to 75% less time, and each effect or computed value uses 120 to 270 B less memory, or about 500 B less with five dependencies.
+- Writes to top-level signals take about half the time, and bound text and attributes update 14 to 20% faster.
+- `asyncUpdate` is no longer stored on every reactive object, which makes assigning arrays of objects about 30% faster. `setGlobalSchedule()` no longer walks all reactive data.
+- Diffing a mostly unchanged tree skips fingerprints for elements that match in order, which makes it 10 to 25% faster.
 
 ### Build and Tests
 

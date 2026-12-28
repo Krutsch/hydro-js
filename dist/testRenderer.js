@@ -74,10 +74,15 @@ test("shares read-only composition with a DOM-free renderer", async () => {
     const count = reactive(0);
     const doubled = computed(() => getValue(count) * 2);
     const values = [];
-    const stop = effect(() => { values.push(getValue(doubled)); });
+    const stop = effect(() => {
+        values.push(getValue(doubled));
+    });
     const unmount = ui.mount(root, () => ui.bind(doubled));
     try {
-        batch(() => { count(1); count(2); });
+        batch(() => {
+            count(1);
+            count(2);
+        });
         assert.deepEqual(values, [0, 4]);
         await Promise.resolve();
         const text = root.children[0];

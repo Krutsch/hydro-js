@@ -1,21 +1,11 @@
-import { getValue as readValue, isPromise, readRendererSignal, rendererSignalKey, subscribeRendererSignal, } from "./reactivity.js";
+import { attempt, combineErrors, getValue as readValue, isPromise, readRendererSignal, rendererSignalKey, subscribeRendererSignal, } from "./reactivity.js";
 export { reactive, unset } from "./reactivity.js";
 export const getValue = readValue;
 const bindingKind = Symbol("renderer binding");
 const blockKind = Symbol("renderer block");
-function attempt(errors, action) {
-    try {
-        action();
-    }
-    catch (error) {
-        errors.push(error);
-    }
-}
 function reportErrors(errors, message) {
-    if (errors.length === 1)
-        throw errors[0];
-    if (errors.length > 1)
-        throw new AggregateError(errors, message);
+    if (errors.length)
+        throw combineErrors(errors, message);
 }
 function textValue(value) {
     if (value == null)
@@ -315,9 +305,7 @@ export function createRenderer(host) {
     function abort(scope, cause) {
         const errors = [cause];
         release(scope, errors);
-        if (errors.length === 1)
-            throw cause;
-        throw new AggregateError(errors, "Renderer build and cleanup failed");
+        throw combineErrors(errors, "Renderer build and cleanup failed");
     }
     function mount(root, build) {
         if (ownership.has(root)) {

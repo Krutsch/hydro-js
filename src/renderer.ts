@@ -1,4 +1,6 @@
 import {
+  attempt,
+  combineErrors,
   getValue as readValue,
   isPromise,
   type ReadableSignal,
@@ -74,17 +76,8 @@ export type RendererChild<Element extends object> =
   | RendererBlock<Element>
   | readonly RendererChild<Element>[];
 
-function attempt(errors: unknown[], action: Dispose) {
-  try {
-    action();
-  } catch (error) {
-    errors.push(error);
-  }
-}
-
 function reportErrors(errors: unknown[], message: string) {
-  if (errors.length === 1) throw errors[0];
-  if (errors.length > 1) throw new AggregateError(errors, message);
+  if (errors.length) throw combineErrors(errors, message);
 }
 
 function textValue(value: unknown): string {
@@ -453,8 +446,7 @@ export function createRenderer<
   function abort(scope: Scope, cause: unknown): never {
     const errors = [cause];
     release(scope, errors);
-    if (errors.length === 1) throw cause;
-    throw new AggregateError(errors, "Renderer build and cleanup failed");
+    throw combineErrors(errors, "Renderer build and cleanup failed");
   }
 
   function mount(root: Root, build: () => Child): Dispose {

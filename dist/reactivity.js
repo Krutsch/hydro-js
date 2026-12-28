@@ -22,12 +22,9 @@ export function installCompositionRuntime(runtime) {
     notifyObservers = runtime.notify;
     cancelNotification = runtime.cancel;
 }
+let trackRead;
 export function installReadTracking(read) {
-    const get = proxyHandler.get;
-    proxyHandler.get = (target, key, receiver) => {
-        read(receiver, key);
-        return get(target, key, receiver);
-    };
+    trackRead = read;
 }
 // A list, because several library copies may share this module.
 const nodeBindings = [];
@@ -35,12 +32,16 @@ export function registerNodeBindings(bindings) {
     nodeBindings.push(bindings);
 }
 export let globalSchedule = true;
+// Targets whose own setting overrides globalSchedule.
+let asyncUpdates;
 export let reuseElements = true;
 let reactiveKeyCounter = 0;
 export const hydroToReactive = new WeakMap();
 export let reactiveAliases;
 const stoppedTernary = () => { };
 let rendererSubscribers;
+// A new write cancels the continuation and recovers any displaced bindings.
+let pendingWrites;
 // Declared before its first use so bundlers can fold it away in apps that never track dependencies.
 let currentTracker;
 export function isObject(value) {
@@ -52,27 +53,27 @@ export function isFunction(value) {
 export function isPromise(value) {
     return isObject(value) && isFunction(value.then);
 }
-export function isProxy(value) {
-    const previousTracker = currentTracker;
-    if (previousTracker)
-        currentTracker = undefined;
+export function attempt(errors, action, ...args) {
     try {
-        return value["isProxy" /* ProxyProperty.isProxy */];
+        return action(...args);
     }
-    finally {
-        currentTracker = previousTracker;
+    catch (error) {
+        errors.push(error);
     }
+}
+export function combineErrors(errors, message) {
+    return errors.length === 1 ? errors[0] : new AggregateError(errors, message);
+}
+// Assigning a raw object again stores it without a Proxy.
+export function rawOf(value) {
+    return value?.[rawTarget] ?? value;
+}
+export function isProxy(value) {
+    return value["isProxy" /* ProxyProperty.isProxy */];
 }
 export function setGlobalSchedule(willSchedule) {
     globalSchedule = willSchedule;
-    const pending = new Set([hydro]);
-    for (const owner of pending) {
-        Reflect.set(owner, "asyncUpdate" /* ProxyProperty.asyncUpdate */, willSchedule);
-        for (const value of Object.values(owner)) {
-            if (isObject(value) && isProxy(value))
-                pending.add(value);
-        }
-    }
+    asyncUpdates = undefined;
 }
 export function setReuseElements(willReuse) {
     reuseElements = willReuse;
@@ -91,36 +92,43 @@ function storeSignal(initial) {
         hydroTarget[key] = initial;
     }
     else {
-        Reflect.set(hydro, key, initial);
+        writeTop(key, initial);
     }
     return key;
 }
 function signalAt(key, initial) {
     const chainKeysProxy = chainKeys([key]);
-    if (isObject(initial)) {
-        const owner = hydro[key];
-        const previous = hydroToReactive.get(owner);
-        if (previous) {
-            const byOwner = (reactiveAliases ??= new WeakMap());
-            let aliases = byOwner.get(owner);
-            if (!aliases) {
-                aliases = new Map([[keysOf(previous)[0], previous]]);
-                byOwner.set(owner, aliases);
-            }
-            aliases.set(key, chainKeysProxy);
-        }
-        else {
-            hydroToReactive.set(owner, chainKeysProxy);
-        }
-    }
+    if (isObject(initial))
+        linkSource(hydro[key], key, chainKeysProxy);
     return chainKeysProxy;
+}
+function linkSource(owner, key, source, primary) {
+    const previous = hydroToReactive.get(owner);
+    if (previous) {
+        const byOwner = (reactiveAliases ??= new WeakMap());
+        let aliases = byOwner.get(owner);
+        if (!aliases) {
+            aliases = new Map([[keysOf(previous)[0], previous]]);
+            byOwner.set(owner, aliases);
+        }
+        aliases.set(key, source);
+    }
+    if (!previous || primary)
+        hydroToReactive.set(owner, source);
+}
+// Top-level signals call the traps directly, which skips the engine's Proxy path.
+function readTop(key) {
+    return proxyHandler.get(hydroTarget, key, hydro);
+}
+function writeTop(key, value) {
+    proxyHandler.set(hydroTarget, key, value, hydro);
 }
 function writeSignal(keys, val) {
     if (readonlyKeys?.has(keys[0])) {
         throw new TypeError("Derived signals are read-only");
     }
     if (keys.length === 1 && !isFunction(val)) {
-        Reflect.set(hydro, keys[0], val);
+        writeTop(keys[0], val);
         return;
     }
     const [resolvedValue, resolvedObj] = resolveObject(keys);
@@ -136,9 +144,8 @@ function writeSignal(keys, val) {
     }
 }
 export function createReadonlyValue(initial, onDispose) {
-    const source = reactive(undefined);
-    const key = keysOf(source)[0];
-    Reflect.set(hydroTarget, key, initial);
+    const key = storeSignal(undefined);
+    hydroTarget[key] = initial;
     (readonlyKeys ??= new Set()).add(key);
     const signal = Object.assign(() => {
         throw new TypeError("Derived signals are read-only");
@@ -146,7 +153,7 @@ export function createReadonlyValue(initial, onDispose) {
         [reactiveSymbol]: true,
         [readonlySignal]: true,
         keys: [key],
-        [Symbol.toPrimitive]: () => String(source),
+        [Symbol.toPrimitive]: formatSignal,
         dispose() {
             if (!readonlyKeys?.delete(key))
                 return;
@@ -157,7 +164,7 @@ export function createReadonlyValue(initial, onDispose) {
             }
             finally {
                 onDispose = undefined;
-                unset(source);
+                unsetKey(hydro, key);
             }
         },
     });
@@ -168,10 +175,10 @@ export function createReadonlyValue(initial, onDispose) {
                 throw new Error("Cannot publish a disposed derived signal");
             }
             const publish = () => {
-                const previous = Reflect.get(hydroTarget, key);
+                const previous = hydroTarget[key];
                 if (Object.is(previous, value))
                     return;
-                Reflect.set(hydroTarget, key, value);
+                hydroTarget[key] = value;
                 if (rendererSubscribers)
                     notifyRendererSubscribers(hydroTarget, key);
                 for (const bindings of nodeBindings) {
@@ -199,20 +206,20 @@ class ChainHandler {
     // A row builder often reads the same path several times.
     #cachedKey;
     #cachedProxy;
-    #toPrimitive;
     #keys;
-    #setterKeys;
     // Set by ternary(): a list creates one per row, so no WeakMap entry.
     stopTernary;
-    constructor(keys, setterKeys) {
+    constructor(keys) {
         this.#keys = keys;
-        this.#setterKeys = setterKeys;
     }
     apply(_target, _receiver, [val]) {
+        let keys = this.#keys;
+        if (keys[keys.length - 1] === "setter")
+            keys = keys.slice(0, -1);
         if (runReactiveWrite)
-            runReactiveWrite(writeSignal, this.#setterKeys, val);
+            runReactiveWrite(writeSignal, keys, val);
         else
-            writeSignal(this.#setterKeys, val);
+            writeSignal(keys, val);
     }
     get(_target, subKey) {
         const keys = this.#keys;
@@ -222,20 +229,20 @@ class ChainHandler {
             return keys;
         if (subKey === chainHandler)
             return this;
-        if (subKey === Symbol.toPrimitive) {
-            return (this.#toPrimitive ??= () => nodeBindings.at(-1)?.formatMarker(keys) ?? `{{${keys.join(".")}}}`);
-        }
+        if (subKey === Symbol.toPrimitive)
+            return formatSignal;
         if (subKey === this.#cachedKey)
             return this.#cachedProxy;
-        const childKeys = [...keys, subKey];
-        const chained = chainKeys(childKeys, subKey === "setter" ? keys : childKeys);
         this.#cachedKey = subKey;
-        this.#cachedProxy = chained;
-        return chained;
+        return (this.#cachedProxy = chainKeys([...keys, subKey]));
     }
 }
-function chainKeys(keys, setterKeys = keys) {
-    return new Proxy(signalTarget, new ChainHandler(keys, setterKeys));
+function chainKeys(keys) {
+    return new Proxy(signalTarget, new ChainHandler(keys));
+}
+function formatSignal() {
+    const keys = keysOf(this);
+    return nodeBindings.at(-1)?.formatMarker(keys) ?? `{{${keys.join(".")}}}`;
 }
 export function keysOf(value) {
     return value.keys;
@@ -243,9 +250,11 @@ export function keysOf(value) {
 export function resolveObject(propertyArray) {
     let value, prev;
     value = prev = hydro;
-    for (const prop of propertyArray) {
+    for (let index = 0; index < propertyArray.length; index++) {
         prev = value;
-        value = Reflect.get(prev, prop);
+        value = index
+            ? Reflect.get(prev, propertyArray[index])
+            : readTop(propertyArray[0]);
     }
     return [value, prev];
 }
@@ -269,11 +278,22 @@ export function unset(signal) {
         handler.stopTernary = stoppedTernary;
     }
     const [lastProp, parent] = reactiveParent(signal);
-    Reflect.set(parent, lastProp, null);
+    unsetKey(parent, lastProp);
+}
+function unsetKey(parent, key) {
+    if (rendererSubscribers && parent === hydro)
+        notifyRendererSubscribers(hydroTarget, key, true);
+    Reflect.set(parent, key, null);
 }
 export function setAsyncUpdate(signal, asyncUpdate) {
-    const [, parent] = reactiveParent(signal);
-    parent.asyncUpdate = asyncUpdate;
+    overrideAsync(rawOf(reactiveParent(signal)[1]), asyncUpdate);
+}
+// Virtual: an own property would cost time and memory on every object.
+function overrideAsync(target, asyncUpdate) {
+    (asyncUpdates ??= new WeakMap()).set(target, asyncUpdate);
+}
+export function isAsync(owner) {
+    return asyncUpdates?.get(rawOf(owner)) ?? globalSchedule;
 }
 export function observe(signal, fn) {
     if (signal === undefined)
@@ -326,7 +346,7 @@ export function getValue(signal) {
     if (signal === undefined)
         return signal;
     const keys = keysOf(signal);
-    return keys.length === 1 ? hydro[keys[0]] : resolveObject(keys)[0];
+    return keys.length === 1 ? readTop(keys[0]) : resolveObject(keys)[0];
 }
 export function rendererSignalKey(signal) {
     if (typeof signal === "function" && reactiveSymbol in signal) {
@@ -346,15 +366,12 @@ export function readRendererSignal(key) {
 export function subscribeRendererSignal(key, notify) {
     return subscribe((rendererSubscribers ??= new Map()), key, notify);
 }
-function trackDependency(receiver, key) {
-    const tracker = currentTracker;
-    if (!tracker)
-        return;
-    const keys = tracker.get(receiver);
+function trackDependency(tracker, target, key) {
+    const keys = tracker.get(target);
     if (keys)
         keys.add(key);
     else
-        tracker.set(receiver, new Set([key]));
+        tracker.set(target, new Set([key]));
 }
 export function watchEffect(fn) {
     const tracker = new Map();
@@ -373,9 +390,10 @@ export function watchEffect(fn) {
     };
     // Unsubscribe functions hold the handler Map even after object replacement.
     const stops = [];
-    for (const [proxy, trackedKeys] of tracker) {
+    for (const [target, trackedKeys] of tracker) {
+        const handlers = ensureHandlers(target);
         for (const key of trackedKeys)
-            stops.push(proxy.observe(key, reRun));
+            stops.push(subscribe(handlers, key, reRun));
     }
     return () => {
         for (const stop of stops)
@@ -407,7 +425,7 @@ export const rawTarget = Symbol();
 function getHandlers(obj) {
     return obj[sharedHandlers];
 }
-function ensureHandlers(obj) {
+export function ensureHandlers(obj) {
     return getHandlers(obj) ?? setHandlers(obj, new Map());
 }
 function setHandlers(obj, value) {
@@ -446,18 +464,20 @@ function unobserveMethod(key, handler) {
         map.clear();
     }
 }
+function observerMethod(key) {
+    return key === "observe" /* ProxyProperty.observe */
+        ? observeMethod
+        : key === "getObservers" /* ProxyProperty.getObservers */
+            ? getObserversMethod
+            : key === "unobserve" /* ProxyProperty.unobserve */
+                ? unobserveMethod
+                : undefined;
+}
 const isProxyDescriptor = { value: true };
-const asyncUpdateDescriptor = {
-    value: true,
-    writable: true,
-};
-function generateProxy(obj) {
-    const target = obj ?? {};
-    asyncUpdateDescriptor.value = globalSchedule;
-    // Two defineProperty calls skip defineProperties' descriptor-map walk, which
-    // costs about twice as much for every row object a list creates.
+// The marker is an own property, so that a raw object is recognized when it is
+// assigned again.
+function generateProxy(target) {
     Object.defineProperty(target, "isProxy" /* ProxyProperty.isProxy */, isProxyDescriptor);
-    Object.defineProperty(target, "asyncUpdate" /* ProxyProperty.asyncUpdate */, asyncUpdateDescriptor);
     return new Proxy(target, proxyHandler);
 }
 const proxyBoundFunctions = new WeakMap();
@@ -504,19 +524,40 @@ function takeReactiveSource(owner, key) {
     }
     return source;
 }
-function notifyRendererSubscribers(target, key) {
+function notifyRendererSubscribers(target, key, released) {
     if (target !== hydroTarget)
         return;
     const handlers = rendererSubscribers?.get(key);
     if (handlers) {
         for (const notify of handlers)
-            notify();
+            notify(released);
     }
 }
+function followPromise(receiver, key, promise) {
+    const current = () => receiver && receiver[key] === promise;
+    Promise.resolve(promise)
+        .then((value) => {
+        if (current())
+            receiver[key] = value;
+    }, (error) => {
+        if (!current())
+            return;
+        console.error(error);
+        receiver[key] = null;
+    })
+        .catch((error) => console.error(error));
+    // An externally held Promise keeps its callbacks even after cancellation.
+    return () => {
+        receiver = undefined;
+    };
+}
 function releaseProxy(proxy, target, key) {
-    const primary = target === hydroTarget ? hydroToReactive.get(proxy) : undefined;
+    const primary = hydroToReactive.get(proxy);
     // Another signal still holds the object, so keep its observers and views.
-    const held = primary && (reactiveAliases?.has(proxy) || keysOf(primary)[0] !== key);
+    const held = primary &&
+        (target !== hydroTarget ||
+            reactiveAliases?.has(proxy) ||
+            keysOf(primary)[0] !== key);
     if (!held)
         unobserveMethod.call(proxy);
     for (const bindings of nodeBindings) {
@@ -530,11 +571,17 @@ const proxyHandler = {
         if (target === hydroTarget && readonlyKeys?.has(key)) {
             throw new TypeError("Derived signals are read-only");
         }
+        if (key === "asyncUpdate" /* ProxyProperty.asyncUpdate */) {
+            overrideAsync(target, val);
+            return true;
+        }
         if (currentTracker)
-            trackDependency(receiver, key);
-        const oldVal = proxyValue(target, Reflect.get(target, key, receiver));
+            trackDependency(currentTracker, target, key);
+        let oldVal = proxyValue(target, Reflect.get(target, key, receiver));
         if (oldVal === val && (val !== null || target !== hydroTarget))
             return true;
+        if (pendingWrites && isObject(oldVal))
+            oldVal = pendingWrites.get(target)?.get(key)?.(oldVal) ?? oldVal;
         if (val === null) {
             for (const bindings of nodeBindings)
                 bindings.clearTrace(receiver, key);
@@ -570,33 +617,39 @@ const proxyHandler = {
             : receiver;
         if (isPromise(val)) {
             const didSet = Reflect.set(target, key, val, writeTo);
-            const isCurrent = () => didSet && Reflect.get(target, key, receiver) === val;
-            if (target === hydroTarget && isObject(oldVal) && isCurrent()) {
-                takeReactiveSource(oldVal, key);
+            if (didSet && Reflect.get(target, key, receiver) === val) {
+                const stop = followPromise(receiver, key, val);
+                const object = isObject(oldVal) && isProxy(oldVal) ? oldVal : undefined;
+                const primary = object && hydroToReactive.get(object);
+                const source = target === hydroTarget && isObject(oldVal)
+                    ? takeReactiveSource(oldVal, key)
+                    : undefined;
+                const registry = (pendingWrites ??= new WeakMap());
+                let writes = registry.get(target);
+                if (!writes)
+                    registry.set(target, (writes = new Map()));
+                writes.set(key, (stored) => {
+                    writes.delete(key);
+                    stop();
+                    // Array methods can move the Promise to another index.
+                    if (stored !== val)
+                        return;
+                    if (object && source)
+                        linkSource(object, key, source, source === primary);
+                    return object;
+                });
             }
+            else
+                Promise.resolve(val).catch(() => { });
             if (didSet && rendererSubscribers)
                 notifyRendererSubscribers(target, key);
-            Promise.resolve(val)
-                .then((value) => {
-                if (isCurrent())
-                    receiver[key] = value;
-            }, (error) => {
-                if (!isCurrent())
-                    return;
-                console.error(error);
-                receiver[key] = null;
-            })
-                .catch((error) => console.error(error));
             return didSet;
         }
         let didSet;
-        let freshObject = false;
-        if (isObject(val) &&
-            nodeBindings.some((bindings) => bindings.isNode(val))) {
-            didSet = Reflect.set(target, key, val, writeTo);
-        }
-        else if (isObject(val) && !isProxy(val)) {
-            freshObject = true;
+        const freshObject = isObject(val) &&
+            !isProxy(val) &&
+            !nodeBindings.some((bindings) => bindings.isNode(val));
+        if (freshObject) {
             didSet = Reflect.set(target, key, generateProxy(val), writeTo);
             const subKeys = Object.keys(val);
             for (let index = 0; index < subKeys.length; index++) {
@@ -646,44 +699,39 @@ const proxyHandler = {
             if (changedObservers?.length)
                 notifyChanged(changedObservers, handlers);
         }
-        if (!reuseElements && isObject(oldVal) && isProxy(oldVal))
+        if (!reuseElements &&
+            newVal !== oldVal &&
+            isObject(oldVal) &&
+            isProxy(oldVal))
             releaseProxy(oldVal, target, key);
         return didSet;
     },
     has(target, prop) {
-        if (prop === "observe" /* ProxyProperty.observe */ ||
-            prop === "getObservers" /* ProxyProperty.getObservers */ ||
-            prop === "unobserve" /* ProxyProperty.unobserve */)
-            return true;
-        return prop in target;
+        return (prop in target ||
+            prop === "asyncUpdate" /* ProxyProperty.asyncUpdate */ ||
+            !!observerMethod(prop));
     },
     getOwnPropertyDescriptor(target, prop) {
-        const method = prop === "observe" /* ProxyProperty.observe */
-            ? observeMethod
-            : prop === "getObservers" /* ProxyProperty.getObservers */
-                ? getObserversMethod
-                : prop === "unobserve" /* ProxyProperty.unobserve */
-                    ? unobserveMethod
-                    : undefined;
-        return method
-            ? { value: method, configurable: true }
+        const value = observerMethod(prop);
+        return value
+            ? { value, configurable: true }
             : Reflect.getOwnPropertyDescriptor(target, prop);
     },
     // Fix Proxy access to Map and other built-in methods.
     get(target, prop, receiver) {
         if (prop === rawTarget)
             return target;
+        if (prop === "isProxy" /* ProxyProperty.isProxy */)
+            return true;
+        if (prop === "asyncUpdate" /* ProxyProperty.asyncUpdate */)
+            return isAsync(target);
+        const method = observerMethod(prop);
+        if (method)
+            return bindToTarget(target, method);
         if (currentTracker)
-            trackDependency(receiver, prop);
-        if (prop === "observe" /* ProxyProperty.observe */) {
-            return bindToTarget(target, observeMethod);
-        }
-        if (prop === "getObservers" /* ProxyProperty.getObservers */) {
-            return bindToTarget(target, getObserversMethod);
-        }
-        if (prop === "unobserve" /* ProxyProperty.unobserve */) {
-            return bindToTarget(target, unobserveMethod);
-        }
+            trackDependency(currentTracker, target, prop);
+        if (trackRead)
+            trackRead(target, prop);
         return proxyValue(target, Reflect.get(target, prop, receiver));
     },
 };
@@ -698,6 +746,7 @@ function adoptBindings(previous, next, key, parent, changed, raw, source) {
     for (const bindings of nodeBindings)
         bindings.transferNodes(previous, next, key, parent);
     // The Map itself moves because observe()'s unsubscribe functions hold it.
+    // Not rawOf(): an object that inherits from a Proxy would yield its target.
     const handlers = ownValue(previous, sharedHandlers);
     if (handlers?.size && !ownValue(next, sharedHandlers)) {
         Reflect.deleteProperty(previous, sharedHandlers);
@@ -713,9 +762,10 @@ function adoptBindings(previous, next, key, parent, changed, raw, source) {
     if (raw) {
         for (const subKey of Object.keys(raw)) {
             const nextSub = raw[subKey];
+            if (!isObject(nextSub))
+                continue;
             const previousSub = previous[subKey];
-            if (isObject(nextSub) &&
-                isProxy(nextSub) &&
+            if (isProxy(nextSub) &&
                 previousSub !== nextSub &&
                 isAdoptable(previousSub, nextSub)) {
                 for (const bindings of nodeBindings) {

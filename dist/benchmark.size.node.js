@@ -155,7 +155,13 @@ async function measureTarget(target) {
             minifiedBytes: total.minifiedBytes + module.minifiedBytes,
             gzipBytes: total.gzipBytes + module.gzipBytes,
             brotliBytes: total.brotliBytes + module.brotliBytes,
-        }), { name: target.name, rawBytes: 0, minifiedBytes: 0, gzipBytes: 0, brotliBytes: 0 });
+        }), {
+            name: target.name,
+            rawBytes: 0,
+            minifiedBytes: 0,
+            gzipBytes: 0,
+            brotliBytes: 0,
+        });
     }
     const rawCode = target.type === "source"
         ? await readFile(target.path, "utf8")

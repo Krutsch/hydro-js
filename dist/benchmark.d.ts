@@ -6,6 +6,7 @@ export interface BenchDeps {
 export interface ScenarioResult {
     name: string;
     n: number;
+    samples: number;
     alive: number;
     limit: number;
     leaked: boolean;

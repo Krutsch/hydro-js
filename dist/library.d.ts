@@ -95,7 +95,7 @@ declare function onCleanup(fn: Function, elem: ReturnType<typeof html>, ...args:
 declare function onMount<ElementType extends Element>(setup: (element: ElementType) => void | (() => void), element: ElementType): void;
 declare function onTreeChange(fn: treeChangeHandler, root: Node): () => void;
 declare function onAttributeChange(fn: attributeChangeHandler, element: Element): () => void;
-declare function notifyTreeChange(parent: Node): void;
+declare function notifyTreeChange(parent: Node, errors?: unknown[]): void;
 declare function view<Item>(root: string | Element, data: reactiveObject<Item[]>, renderFunction: (value: Item) => Node, options: {
     key: (value: Item) => PropertyKey;
 }): void;

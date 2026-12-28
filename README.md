@@ -833,7 +833,11 @@ const tabClass = keyedClass(selected, "tab active", "tab");
 const tabs = reactive([{ id: "inbox" }, { id: "archive" }]);
 
 view("#tabs", tabs, (tab) =>
-  h("button", { class: tabClass(tab.id), onclick: () => selected(tab.id) }, tab.id),
+  h(
+    "button",
+    { class: tabClass(tab.id), onclick: () => selected(tab.id) },
+    tab.id,
+  ),
 );
 ```
 

@@ -45,6 +45,7 @@ export async function runScenarios(deps) {
         results.push({
             name,
             n: N,
+            samples: refs.length,
             alive,
             limit,
             leaked: alive > limit,
@@ -255,6 +256,32 @@ export async function runScenarios(deps) {
             render(fragment)();
             retained.push(fragment);
         }
+    });
+    retained.length = 0;
+    await scenario("superseded promises release receivers", false, (refs) => {
+        const pending = new Promise(() => { });
+        retained.push(pending);
+        for (let index = 0; index < N; index++) {
+            const state = reactive({
+                child: { index },
+            });
+            const receiver = getValue(state);
+            refs.push(new WeakRef(receiver));
+            receiver.child = pending;
+            receiver.child = { index: -1 };
+            unset(state);
+        }
+    });
+    retained.length = 0;
+    await scenario("unset releases keyedClass nodes", false, (refs) => {
+        const selection = reactive(0);
+        const rowClass = lib.keyedClass(selection, "selected");
+        retained.push(rowClass);
+        for (let index = 0; index < N; index++) {
+            const row = lib.h("li", { class: rowClass(index) });
+            refs.push(new WeakRef(row));
+        }
+        unset(selection);
     });
     retained.length = 0;
     await scenario("retained watch stops release callbacks", false, (refs) => {
