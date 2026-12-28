@@ -1,9 +1,5 @@
 use super::*;
-use std::{
-    cell::RefCell,
-    hash::Hash,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-};
+use std::hash::Hash;
 
 const PENDING_CLEANUP_LIMIT: usize = 2000;
 
@@ -17,15 +13,6 @@ struct KeyedState<Key> {
     rows: Vec<Rc<KeyedRow<Key>>>,
     pending: Option<Value>,
     updating: bool,
-}
-
-fn same_item(previous: &Value, next: &Value) -> bool {
-    match (previous, next) {
-        (Value::Number(previous), Value::Number(next)) => {
-            previous.to_bits() == next.to_bits() || previous.is_nan() && next.is_nan()
-        }
-        _ => previous == next,
-    }
 }
 
 fn rows_to_keep(old_indices: &[Option<usize>]) -> Vec<bool> {
@@ -61,6 +48,7 @@ impl Hydro {
         key_of: impl Fn(&mut Self, &Value) -> Key + 'static,
         render_row: impl Fn(&mut Self, Value, usize) -> Node + 'static,
     ) {
+        self.nodes.get_mut(&root).unwrap().is_view = true;
         let mut captures = captures.into();
         captures.push(Root::Node(root));
         let key_of = Rc::new(key_of);
@@ -139,11 +127,13 @@ impl Hydro {
             hydro.stop_observing(&subscription);
             let rows = std::mem::take(&mut state.borrow_mut().rows);
             let mut pending = Vec::new();
+            let mut errors = Vec::new();
             for row in rows {
                 if hydro.parent(row.node).is_none() {
-                    hydro.purge_subtree_with_stack(row.node, true, &mut pending);
+                    hydro.purge_subtree_with(row.node, Some(&mut errors), &mut pending, false);
                 }
             }
+            report(errors);
         };
         if self.is_connected(root) {
             let stop = self.handler(
@@ -208,11 +198,10 @@ impl Hydro {
         render_row: &impl Fn(&mut Self, Value, usize) -> Node,
     ) {
         let keys: Vec<_> = items.iter().map(|item| key_of(self, item)).collect();
-        assert_eq!(
-            keys.iter().collect::<HashSet<_>>().len(),
-            keys.len(),
-            "keyed view requires unique keys"
-        );
+        let duplicate = {
+            let mut seen = HashSet::with_capacity(keys.len());
+            keys.iter().position(|key| !seen.insert(key))
+        };
         let previous = state.borrow().rows.clone();
         let by_key: HashMap<_, _> = previous
             .iter()
@@ -226,9 +215,10 @@ impl Hydro {
         let mut fresh = HashSet::new();
         let built = catch_unwind(AssertUnwindSafe(|| {
             for (index, (key, value)) in keys.into_iter().zip(items).enumerate() {
+                assert!(duplicate != Some(index), "keyed view requires unique keys");
                 let existing = by_key.get(&key).copied().filter(|&old_index| {
                     let row = &previous[old_index];
-                    self.parent(row.node) == Some(root) && same_item(&row.value, &value)
+                    self.parent(row.node) == Some(root) && row.value.same(&value)
                 });
                 old_indices.push(existing);
                 if let Some(old_index) = existing {
@@ -248,12 +238,10 @@ impl Hydro {
             }
         }));
         if let Err(payload) = built {
-            for node in created {
-                self.discard_render_candidate(node);
-            }
-            resume_unwind(payload);
+            self.discard_rows(created, payload);
         }
 
+        let mut errors = Vec::new();
         let mut removed = Vec::new();
         let mut changed = false;
         for (row, retained) in previous.iter().zip(retained) {
@@ -276,7 +264,7 @@ impl Hydro {
                 self.append(root, node);
             }
             if !created.is_empty() {
-                self.notify_tree_change(root);
+                self.notify_tree_change(root, Some(&mut errors));
             }
         } else {
             let keep = rows_to_keep(&old_indices);
@@ -291,13 +279,23 @@ impl Hydro {
                 anchor = Some(row.node);
             }
             if changed {
-                self.notify_tree_change(root);
+                self.notify_tree_change(root, Some(&mut errors));
             }
         }
-        self.cleanup_detached_rows(removed);
+        self.cleanup_detached_rows(removed, &mut errors);
         for node in created {
-            self.run_lifecycle(node, false);
+            self.run_lifecycle(node, false, &mut errors);
         }
+        report(errors);
+    }
+
+    fn discard_rows(&mut self, rows: Vec<Node>, error: Box<dyn Any + Send>) -> ! {
+        let mut errors = vec![error];
+        for row in rows {
+            self.attempt(&mut errors, |hydro| hydro.discard_render_candidate(row));
+        }
+        report(errors);
+        unreachable!()
     }
 
     pub fn view(
@@ -307,33 +305,21 @@ impl Hydro {
         captures: impl Into<Vec<Root>>,
         render_row: impl Fn(&mut Hydro, Value, usize) -> Node + 'static,
     ) {
-        self.in_view(|hydro| {
-            let Value::Object(data) = hydro.get_value(signal) else {
-                panic!("view data must be an array");
-            };
-            let data = hydro
-                .array_values(data)
-                .expect("view data must be an array");
-            let rows = data
-                .into_iter()
-                .enumerate()
-                .map(|(index, value)| render_row(hydro, value, index))
-                .collect();
-            hydro.append_view_rows(root, rows, true);
-
-            let data = signal.clone();
-            let roots = data.root().into_iter().collect::<Vec<_>>();
-            let unset = hydro.handler("unset(view data)", roots, move |hydro, _| {
-                hydro.unset(&data)
-            });
-            hydro.on_cleanup(root, unset);
+        self.nodes.get_mut(&root).unwrap().is_view = true;
+        let initial = self.get_value(signal);
+        self.update_view(root, initial, Value::Undefined, &render_row);
+        let data = signal.clone();
+        let roots = data.root().into_iter().collect::<Vec<_>>();
+        let unset = self.handler("unset(view data)", roots, move |hydro, _| {
+            hydro.unset(&data)
         });
+        self.on_cleanup(root, unset);
 
         let mut captures = captures.into();
         captures.push(Root::Node(root));
         let observer = self.handler("view observer", captures, move |hydro, call| {
             if let Call::Change { new, old } = call {
-                hydro.in_view(|hydro| hydro.update_view(root, new, old, &render_row));
+                hydro.update_view(root, new, old, &render_row);
             }
         });
         let subscription = self.observe(signal, observer);
@@ -352,102 +338,143 @@ impl Hydro {
         old: Value,
         render_row: &impl Fn(&mut Hydro, Value, usize) -> Node,
     ) {
-        let old_values = match old {
-            Value::Object(proxy) => self.array_values(proxy),
+        let outer = self.view_events.replace(HashMap::new());
+        let mut errors = Vec::new();
+        let result =
+            self.catch(|hydro| hydro.update_view_rows(root, new, old, render_row, &mut errors));
+        self.view_events = outer;
+        errors.extend(result.err());
+        report(errors);
+    }
+
+    fn update_view_rows(
+        &mut self,
+        root: Node,
+        new: Value,
+        old: Value,
+        render_row: &impl Fn(&mut Hydro, Value, usize) -> Node,
+        errors: &mut Errors,
+    ) {
+        let array = match new {
+            Value::Object(array) => Some(array),
             _ => None,
         };
-        let old_len = old_values.as_ref().map(Vec::len);
-        let mut new_values = match new {
-            Value::Object(proxy) => self.array_values(proxy).unwrap_or_default(),
+        let mut items = array
+            .and_then(|array| self.array_values(array))
+            .unwrap_or_default();
+        let previous = match old {
+            Value::Object(array) => self.array_values(array).unwrap_or_default(),
             _ => Vec::new(),
         };
-        if new_values.is_empty() || !self.reuse_elements && Some(new_values.len()) == old_len {
-            self.reset_view_rows(root);
-            if new == Value::Null {
+        if items.is_empty() {
+            if !old.is_nullish() {
+                self.reset_view_rows(root, errors);
+            }
+            return;
+        }
+        let mut start = 0;
+        if !previous.is_empty() {
+            // Merging into rows that also moved would overwrite data that is still to be read.
+            let moved = !items.starts_with(&previous)
+                && items.iter().enumerate().any(|(index, item)| {
+                    previous.get(index) != Some(item) && previous.contains(item)
+                });
+            let mut reused = self.reuse_elements && items.len() >= previous.len() && !moved;
+            let mut dropped = false;
+            for (index, row) in previous.iter().enumerate() {
+                if !reused {
+                    break;
+                }
+                if *row == items[index] {
+                    continue;
+                }
+                reused = self.can_reuse_row(row, &items[index]);
+                if let (true, Value::Object(row), Value::Object(next)) =
+                    (reused, row, items[index].clone())
+                {
+                    dropped |= self.assign_row(*row, next);
+                    self.set_key(array.unwrap(), &index.to_string(), *row);
+                    items[index] = (*row).into();
+                }
+            }
+            if reused && !dropped && items.len() == previous.len() {
                 return;
             }
-        } else if self.reuse_elements
-            && let (Some(old_values), Value::Object(array)) = (&old_values, new)
-        {
-            for (index, (old, next)) in old_values.iter().zip(&mut new_values).enumerate() {
-                if let (Value::Object(old), Value::Object(next)) = (old, &*next) {
-                    for (key, value) in self.proxies[next].values.clone() {
-                        self.set_key(*old, &key, value);
-                    }
-                }
-                self.set_key(array, &index.to_string(), old.clone());
-                *next = old.clone();
-            }
-        }
-
-        let start = if let Some(old) = &old_values
-            && !old.is_empty()
-            && new_values.len() > old.len()
-            && new_values[0] == old[0]
-        {
-            old.len()
-        } else if old_len == Some(0) || !self.reuse_elements && !new_values.is_empty() {
-            if !self.reuse_elements
-                && old_len.unwrap_or_default() > 0
-                && !self.children(root).is_empty()
+            if !dropped && items.len() > previous.len() && (reused || items.starts_with(&previous))
             {
-                self.reset_view_rows(root);
+                start = previous.len();
+            } else {
+                self.reset_view_rows(root, errors);
             }
-            0
-        } else {
-            return;
-        };
-        let rows = new_values
-            .into_iter()
-            .enumerate()
-            .skip(start)
-            .map(|(index, value)| render_row(self, value, index))
-            .collect();
-        self.append_view_rows(root, rows, false);
-    }
-
-    fn in_view(&mut self, run: impl FnOnce(&mut Hydro)) {
-        self.view_elements = true;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
-        self.view_elements = false;
-        self.view_events.clear();
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
         }
+        let mut rows = Vec::new();
+        let built = self.catch(|hydro| {
+            for (index, value) in items.into_iter().enumerate().skip(start) {
+                rows.push(render_row(hydro, value, index));
+            }
+        });
+        if let Err(payload) = built {
+            self.discard_rows(rows, payload);
+        }
+        self.mount_view_rows(root, rows, errors);
     }
 
-    fn append_view_rows(&mut self, root: Node, rows: Vec<Node>, initial: bool) {
-        let prewired =
-            self.view_events.is_empty() && rows.iter().all(|row| self.nodes[row].prewired);
-        for &row in &rows {
+    fn can_reuse_row(&self, row: &Value, replacement: &Value) -> bool {
+        let (Value::Object(row), Value::Object(replacement)) = (row, replacement) else {
+            return false;
+        };
+        self.proxies[row].array_len == self.proxies[replacement].array_len
+    }
+
+    /// Returns whether the row had fields that its replacement lacks.
+    fn assign_row(&mut self, row: Proxy, replacement: Proxy) -> bool {
+        let next = self.proxies[&replacement].values.clone();
+        let missing: Vec<_> = self.proxies[&row]
+            .values
+            .keys()
+            .filter(|key| !next.contains_key(*key))
+            .cloned()
+            .collect();
+        for key in &missing {
+            self.drop_field(row, key);
+        }
+        for (key, value) in next {
+            self.set_key(row, &key, value);
+        }
+        !missing.is_empty()
+    }
+
+    fn mount_view_rows(&mut self, root: Node, elements: Vec<Node>, errors: &mut Errors) {
+        let wired = self.view_events.as_ref().unwrap().is_empty()
+            && elements.iter().all(|row| self.nodes[row].prewired);
+        // Inserting empties a fragment row, so list its children up front.
+        let rows: Vec<_> = elements
+            .iter()
+            .flat_map(|&row| {
+                let children = if self.nodes[&row].kind == NodeKind::Fragment {
+                    self.children(row)
+                } else {
+                    &[]
+                };
+                std::iter::once(row).chain(children.iter().copied())
+            })
+            .collect();
+        for &row in &elements {
             self.append(root, row);
         }
-        if !rows.is_empty() {
-            self.notify_tree_change(root);
+        if !elements.is_empty() {
+            self.notify_tree_change(root, Some(errors));
         }
         for &row in &rows {
-            self.run_lifecycle(row, false);
+            self.run_lifecycle(row, false, errors);
         }
-        if !prewired {
-            let events = self.view_events.clone();
-            if initial && !self.children(root).is_empty() {
-                self.set_reactivity_with_events(root, &events);
-            } else if !initial {
-                for row in rows {
-                    if self.nodes[&row].kind == NodeKind::Fragment {
-                        for child in self.children(row).to_vec() {
-                            self.set_reactivity_with_events(child, &events);
-                        }
-                    } else {
-                        self.set_reactivity_with_events(row, &events);
-                    }
-                }
-            }
-            self.view_events.clear();
+        if !wired {
+            let events = self.view_events.clone().unwrap();
+            self.wire_new_rows(&rows, &events);
         }
     }
 
-    fn reset_view_rows(&mut self, root: Node) {
+    fn reset_view_rows(&mut self, root: Node, errors: &mut Errors) {
         let rows = std::mem::take(&mut self.nodes.get_mut(&root).unwrap().children);
         if rows.is_empty() {
             return;
@@ -455,32 +482,33 @@ impl Hydro {
         for row in &rows {
             self.nodes.get_mut(row).unwrap().parent = None;
         }
-        self.notify_tree_change(root);
+        self.notify_tree_change(root, Some(errors));
         self.pending_row_count += rows.len();
         self.pending_rows.push(rows);
         if self.pending_row_count >= PENDING_CLEANUP_LIMIT {
-            self.flush_cleanup_queue();
+            self.flush_cleanup_queue(errors);
         } else if !self.cleanup_scheduled {
             self.cleanup_scheduled = true;
-            self.schedule_background(Self::flush_cleanup_queue);
+            self.schedule_background(|hydro| {
+                let mut errors = Vec::new();
+                hydro.flush_cleanup_queue(&mut errors);
+                report(errors);
+            });
         }
     }
 
-    fn flush_cleanup_queue(&mut self) {
+    fn flush_cleanup_queue(&mut self, errors: &mut Errors) {
         self.cleanup_scheduled = false;
         self.pending_row_count = 0;
         let rows = std::mem::take(&mut self.pending_rows);
-        self.cleanup_detached_rows(rows.into_iter().flatten());
+        self.cleanup_detached_rows(rows.into_iter().flatten(), errors);
     }
 
-    fn cleanup_detached_rows(&mut self, rows: impl IntoIterator<Item = Node>) {
+    fn cleanup_detached_rows(&mut self, rows: impl IntoIterator<Item = Node>, errors: &mut Errors) {
         let mut pending = Vec::new();
         for row in rows {
-            self.purge_subtree_with_stack(
-                row,
-                self.has_cleanup_hooks || self.has_mount_setups,
-                &mut pending,
-            );
+            let cleanup = self.has_cleanup_hooks || self.has_mount_setups;
+            self.purge_subtree_with(row, cleanup.then_some(&mut *errors), &mut pending, false);
         }
     }
 }
@@ -697,6 +725,46 @@ mod tests {
             hydro.unmount(unmount_other);
             assert_eq!(disposals.get(), 2);
         }
+    }
+
+    #[test]
+    fn duplicate_keys_discard_only_the_new_rows_built_so_far() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let root = hydro.element("ul");
+        hydro.render(root, None);
+        let values = hydro.array(["kept".into()]);
+        let signal = hydro.reactive(values);
+        let released = Rc::new(Cell::new(0));
+        let cleanup = hydro.handler("row cleanup", [], {
+            let released = released.clone();
+            move |_, _| released.set(released.get() + 1)
+        });
+        hydro.keyed_view(
+            root,
+            &signal,
+            [Root::Handler(cleanup)],
+            |_, value| {
+                let Value::String(key) = value else {
+                    unreachable!()
+                };
+                key.clone()
+            },
+            move |hydro, _, _| {
+                let row = hydro.element("li");
+                hydro.on_cleanup(row, cleanup);
+                row
+            },
+        );
+        let kept = hydro.children(root)[0];
+        let result = hydro.catch(|hydro| {
+            hydro.set_array(&signal, ["a".into(), "kept".into(), "b".into(), "a".into()]);
+        });
+        assert!(result.is_err());
+        assert_eq!(released.get(), 2);
+        assert_eq!(hydro.children(root), &[kept]);
+        hydro.set_array(&signal, ["new".into()]);
+        assert_eq!(released.get(), 3);
     }
 
     #[test]

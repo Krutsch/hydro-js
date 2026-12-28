@@ -1,10 +1,10 @@
-use super::*;
-use std::cell::RefCell;
+use super::{dom::is_boolean, promise::Replaced, *};
 
 pub(super) type Tracker = HashMap<Proxy, BTreeSet<String>>;
 pub(super) type Trace = Rc<RefCell<Change>>;
-pub(super) type TraceMap = Rc<RefCell<BTreeMap<String, Entry>>>;
-type Entry = Rc<RefCell<ByNode>>;
+pub(super) type Traces = Rc<TraceGroup>;
+pub(super) type Changes = Vec<Trace>;
+pub(super) type Entry = Rc<RefCell<ByNode>>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttributeBinding {
@@ -15,110 +15,151 @@ pub struct AttributeBinding {
 pub(super) struct Change {
     pub owner: Proxy,
     pub key: String,
-    attribute: Option<String>,
+    pub attribute: Option<String>,
     start: usize,
-    end: usize,
+    /// `None` covers the whole text node.
+    end: Option<usize>,
+    source: Option<String>,
+    compiled: bool,
 }
 
-#[derive(Clone)]
-pub(super) enum Changes {
-    One(Trace),
-    Many(Vec<Trace>),
-}
-
-impl Changes {
-    pub(super) fn as_slice(&self) -> &[Trace] {
-        match self {
-            Self::One(trace) => std::slice::from_ref(trace),
-            Self::Many(traces) => traces,
-        }
-    }
-
-    fn push(&mut self, trace: Trace) {
-        match self {
-            Self::One(previous) => *self = Self::Many(vec![previous.clone(), trace]),
-            Self::Many(traces) => traces.push(trace),
-        }
-    }
-}
-
-pub(super) enum ByNode {
-    One(Node, Changes),
-    Many(BTreeMap<Node, Changes>),
+#[derive(Default)]
+pub(super) struct ByNode {
+    // Adding a second node replaces a single-node entry instead of growing it.
+    many: bool,
+    nodes: BTreeMap<Node, Changes>,
 }
 
 impl ByNode {
-    fn retarget(&self, owner: Proxy) {
-        let retarget = |changes: &Changes| {
-            for trace in changes.as_slice() {
-                trace.borrow_mut().owner = owner;
-            }
-        };
-        match self {
-            Self::One(_, changes) => retarget(changes),
-            Self::Many(nodes) => nodes.values().for_each(retarget),
-        }
+    /// Another node bound during a batch turns a single-node entry into a map.
+    pub(super) fn grew_into(&self, current: &Self) -> bool {
+        !self.many
+            && current.many
+            && self
+                .nodes
+                .keys()
+                .all(|node| current.nodes.contains_key(node))
     }
 
-    fn roots(&self) -> Vec<Root> {
-        let mut roots = Vec::new();
-        let mut add = |node, changes: &Changes| {
-            roots.push(Root::Node(node));
-            roots.extend(
-                changes
-                    .as_slice()
-                    .iter()
-                    .map(|trace| Root::Proxy(trace.borrow().owner)),
-            );
-        };
-        match self {
-            Self::One(node, changes) => add(*node, changes),
-            Self::Many(nodes) => nodes.iter().for_each(|(&node, changes)| add(node, changes)),
-        }
-        roots
+    pub(super) fn roots(&self) -> Vec<Root> {
+        self.nodes
+            .iter()
+            .flat_map(|(&node, changes)| {
+                std::iter::once(Root::Node(node)).chain(
+                    changes
+                        .iter()
+                        .map(|trace| Root::Proxy(trace.borrow().owner)),
+                )
+            })
+            .collect()
     }
 
-    fn insert(&mut self, node: Node, trace: Trace) {
-        match self {
-            Self::One(old, changes) if *old == node => changes.push(trace),
-            Self::One(old, changes) => {
-                *self = Self::Many(BTreeMap::from([
-                    (*old, changes.clone()),
-                    (node, Changes::One(trace)),
-                ]));
-            }
-            Self::Many(nodes) => {
-                nodes
-                    .entry(node)
-                    .and_modify(|changes| changes.push(trace.clone()))
-                    .or_insert(Changes::One(trace));
-            }
+    pub(super) fn move_node(&mut self, from: Node, to: Node) {
+        if let Some(changes) = self.nodes.remove(&from) {
+            self.nodes.insert(to, changes);
         }
     }
 }
 
-pub(super) fn map_roots(map: &TraceMap) -> Vec<Root> {
-    map.borrow()
-        .values()
-        .flat_map(|entry| entry.borrow().roots())
-        .collect()
+/// The traces of one proxy as seen from one position in its parent.
+#[derive(Default)]
+pub(super) struct TraceGroup {
+    position: RefCell<Option<String>>,
+    parent: Cell<Option<Proxy>>,
+    /// Path of the array that a numeric position belongs to.
+    list: RefCell<Option<Vec<String>>>,
+    entries: RefCell<BTreeMap<String, Entry>>,
+}
+
+impl TraceGroup {
+    fn new(position: Option<&str>) -> Traces {
+        Rc::new(Self {
+            position: RefCell::new(position.map(str::to_owned)),
+            ..Self::default()
+        })
+    }
+
+    fn is_at(&self, position: Option<&str>) -> bool {
+        self.position.borrow().as_deref() == position
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.borrow().is_empty()
+    }
+
+    pub(super) fn entry(&self, key: &str) -> Option<Entry> {
+        self.entries.borrow().get(key).cloned()
+    }
+
+    fn add(&self, key: &str, node: Node, trace: Trace) {
+        let mut entries = self.entries.borrow_mut();
+        let entry = entries.entry(key.into()).or_default();
+        let grows = {
+            let entry = entry.borrow();
+            !entry.many && !entry.nodes.is_empty() && !entry.nodes.contains_key(&node)
+        };
+        if grows {
+            let nodes = entry.borrow().nodes.clone();
+            *entry = Rc::new(RefCell::new(ByNode { many: true, nodes }));
+        }
+        let mut entry = entry.borrow_mut();
+        entry.nodes.entry(node).or_default().push(trace);
+    }
+
+    fn remove_node(&self, key: &str, node: Node) {
+        let mut entries = self.entries.borrow_mut();
+        let emptied = entries.get(key).is_some_and(|entry| {
+            let mut entry = entry.borrow_mut();
+            if entry.many {
+                entry.nodes.remove(&node).is_some() && entry.nodes.is_empty()
+            } else {
+                // A queued update can still hold a single-node entry and its node.
+                entry.nodes.contains_key(&node)
+            }
+        });
+        if emptied {
+            entries.remove(key);
+        }
+    }
+
+    fn retarget(&self, owner: Proxy) {
+        for entry in self.entries.borrow().values() {
+            for trace in entry.borrow().nodes.values().flatten() {
+                trace.borrow_mut().owner = owner;
+            }
+        }
+    }
+
+    pub(super) fn roots(&self) -> Vec<Root> {
+        self.entries
+            .borrow()
+            .values()
+            .flat_map(|entry| entry.borrow().roots())
+            .chain(self.parent.get().map(Root::Proxy))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Subscription(usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ObserverMapId(usize);
+pub struct ObserverMapId(pub(super) usize);
 
-type ObserverBucket = Rc<RefCell<Vec<(usize, Handler)>>>;
+pub(super) type ObserverBucket = Rc<RefCell<Vec<(usize, Handler)>>>;
 type ObserverChange = (ObserverBucket, Value, Value);
 pub(super) type ObserverMap = BTreeMap<String, ObserverBucket>;
 
-#[derive(Clone)]
 pub(super) enum Stop {
     Observer {
         map: ObserverMapId,
+        bucket: ObserverBucket,
         key: String,
+        handler: Handler,
+    },
+    Dom {
+        node: Node,
+        handlers: Rc<RefCell<Vec<Handler>>>,
         handler: Handler,
     },
     Effect(Vec<Subscription>),
@@ -154,6 +195,27 @@ impl Value {
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
             _ => true,
+        }
+    }
+
+    pub(super) fn is_nullish(&self) -> bool {
+        matches!(self, Self::Undefined | Self::Null)
+    }
+
+    pub(super) fn is_object(&self) -> bool {
+        matches!(
+            self,
+            Self::Object(_) | Self::Node(_) | Self::Promise(_) | Self::Event(_)
+        )
+    }
+
+    /// `Object.is()`.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Number(left), Self::Number(right)) => {
+                left.to_bits() == right.to_bits() || left.is_nan() && right.is_nan()
+            }
+            _ => self == other,
         }
     }
 }
@@ -193,7 +255,6 @@ impl Hydro {
             ProxyRecord {
                 values,
                 array_len,
-                async_update: self.global_schedule,
                 ..ProxyRecord::default()
             },
         );
@@ -201,6 +262,7 @@ impl Hydro {
     }
 
     pub fn reactive(&mut self, value: impl Into<Value>) -> Reactive {
+        let value = value.into();
         let key = loop {
             let key = format!("hydror{}", self.next_slot);
             self.next_slot += 1;
@@ -208,27 +270,84 @@ impl Hydro {
                 break key;
             }
         };
-        let value = value.into();
-        let object = matches!(value, Value::Object(_) | Value::Node(_) | Value::Promise(_));
-        if self.tracker.is_none() && !object && !matches!(value, Value::Null | Value::Undefined) {
-            self.write_key(self.root, &key, value);
+        let object = value.is_object();
+        if self.tracker.is_none() && !object && !value.is_nullish() {
+            self.write_key(self.root, &key, value.clone());
         } else {
-            self.set_key(self.root, &key, value);
+            self.set_key(self.root, &key, value.clone());
         }
         let id = ReactiveId(self.id());
-        self.reactive_handles.insert(
-            id,
-            ReactiveRecord {
-                base: id,
-                cached: None,
-                disposer: None,
-            },
-        );
-        let signal = Reactive(vec![key], Some(id), false);
-        if object && let Some(root) = self.get_key(self.root, &signal.0[0]).root() {
-            self.hydro_to_reactive.insert(root, signal.clone());
+        self.reactive_handles
+            .insert(id, ReactiveRecord::new(id, None));
+        let signal = Reactive(vec![key.clone()], Some(id), false);
+        if object && let Some(owner) = value.root() {
+            self.link_source(owner, &key, signal.clone(), false);
         }
         signal
+    }
+
+    fn link_source(&mut self, owner: Root, key: &str, source: Reactive, primary: bool) {
+        let previous = self.hydro_to_reactive.get(&owner).cloned();
+        if let Some(previous) = &previous {
+            self.reactive_aliases
+                .entry(owner)
+                .or_insert_with(|| vec![(previous.0[0].clone(), previous.clone())])
+                .push((key.into(), source.clone()));
+        }
+        if previous.is_none() || primary {
+            self.hydro_to_reactive.insert(owner, source);
+        }
+    }
+
+    pub(super) fn readonly_signal(&mut self, value: Value, owner: Root) -> Reactive {
+        let signal = self.reactive(Value::Undefined);
+        self.write_key(self.root, &signal.0[0], value);
+        self.readonly_keys.insert(signal.0[0].clone(), owner);
+        let record = self.reactive_handles.get_mut(&signal.1.unwrap()).unwrap();
+        record.readonly = true;
+        record.owner = Some(owner);
+        signal
+    }
+
+    pub(super) fn publish_readonly(&mut self, signal: &Reactive, value: Value) {
+        let key = signal.0[0].clone();
+        assert!(
+            self.readonly_keys.contains_key(&key),
+            "cannot publish a disposed derived signal"
+        );
+        self.reactive_write(|hydro| {
+            let previous = hydro.peek(hydro.root, &key);
+            if previous.same(&value) {
+                return;
+            }
+            hydro.write_key(hydro.root, &key, value.clone());
+            hydro.notify_renderer(hydro.root, &key);
+            hydro.update_bound_nodes(hydro.root, &key, &value, &previous, false, None);
+            hydro.notify_observers(hydro.root, &key, &value, &previous);
+        });
+    }
+
+    fn dispose_readonly(&mut self, signal: &Reactive) {
+        let Some(owner) = self.readonly_keys.remove(&signal.0[0]) else {
+            return;
+        };
+        if let Some(record) = signal.1.and_then(|id| self.reactive_handles.get_mut(&id)) {
+            record.owner = None;
+        }
+        let mut errors = Vec::new();
+        self.attempt(&mut errors, |hydro| match owner {
+            Root::Computation(id) => {
+                hydro.composition.computed.remove(&signal.0[0]);
+                hydro.stop_computation(id);
+            }
+            Root::Resource(id) => hydro.dispose_resource(id),
+            _ => unreachable!("derived signals belong to a computation or resource"),
+        });
+        self.attempt(&mut errors, |hydro| {
+            hydro.release_renderer(hydro.root, &signal.0[0]);
+            hydro.set_key(hydro.root, &signal.0[0], Value::Null)
+        });
+        report(errors);
     }
 
     pub fn chain(&mut self, signal: &Reactive, key: impl ToString) -> Reactive {
@@ -244,14 +363,8 @@ impl Hydro {
             } else {
                 let base = record.base;
                 let child = ReactiveId(self.id());
-                self.reactive_handles.insert(
-                    child,
-                    ReactiveRecord {
-                        base,
-                        cached: None,
-                        disposer: None,
-                    },
-                );
+                self.reactive_handles
+                    .insert(child, ReactiveRecord::new(base, None));
                 self.reactive_handles.get_mut(&id).unwrap().cached = Some((key, child));
                 next.1 = Some(child);
             }
@@ -260,7 +373,13 @@ impl Hydro {
     }
 
     pub fn get_key(&mut self, owner: Proxy, key: &str) -> Value {
+        self.track_computation(owner, key);
         self.track(owner, key);
+        self.read(owner, key)
+    }
+
+    /// Reads without tracking. Functions stay bound to their owner.
+    pub(super) fn read(&mut self, owner: Proxy, key: &str) -> Value {
         self.proxy_value(owner, self.peek(owner, key))
     }
 
@@ -286,7 +405,7 @@ impl Hydro {
         bound.into()
     }
 
-    fn peek(&self, owner: Proxy, key: &str) -> Value {
+    pub(super) fn peek(&self, owner: Proxy, key: &str) -> Value {
         let record = &self.proxies[&owner];
         if key == "length"
             && let Some(length) = record.array_len
@@ -329,8 +448,11 @@ impl Hydro {
     }
 
     pub fn set(&mut self, signal: &Reactive, value: impl Into<Value>) {
-        let (owner, key) = self.setter_parent(signal);
-        self.set_key(owner, &key, value);
+        let value = value.into();
+        self.reactive_write(|hydro| {
+            let (owner, key) = hydro.setter_parent(signal);
+            hydro.assign_key(owner, &key, value, false);
+        });
     }
 
     pub fn set_object(
@@ -338,14 +460,20 @@ impl Hydro {
         signal: &Reactive,
         values: impl IntoIterator<Item = (impl Into<String>, Value)>,
     ) {
-        let (owner, key) = self.setter_parent(signal);
         let value = self.object(values);
-        self.assign_key(owner, &key, value.into(), true);
+        self.set_fresh(signal, value);
     }
 
     pub fn set_array(&mut self, signal: &Reactive, values: impl IntoIterator<Item = Value>) {
-        let (owner, key) = self.setter_parent(signal);
-        self.set_array_key(owner, &key, values);
+        let value = self.array(values);
+        self.set_fresh(signal, value);
+    }
+
+    fn set_fresh(&mut self, signal: &Reactive, value: Proxy) {
+        self.reactive_write(|hydro| {
+            let (owner, key) = hydro.setter_parent(signal);
+            hydro.assign_key(owner, &key, value.into(), true);
+        });
     }
 
     pub(super) fn set_array_key(
@@ -355,135 +483,165 @@ impl Hydro {
         values: impl IntoIterator<Item = Value>,
     ) {
         let value = self.array(values);
-        self.assign_key(owner, key, value.into(), true);
+        self.reactive_write(|hydro| hydro.assign_key(owner, key, value.into(), true));
     }
 
     pub fn update(&mut self, signal: &Reactive, f: impl FnOnce(Value) -> Value) {
-        let (owner, key) = self.setter_parent(signal);
-        let previous = self.get_key(owner, &key);
-        let next = f(previous);
-        if !matches!(next, Value::Null | Value::Undefined) {
-            self.set_key(owner, &key, next);
-        }
+        self.reactive_write(|hydro| {
+            let (owner, key) = hydro.setter_parent(signal);
+            let previous = hydro.get_key(owner, &key);
+            let next = f(previous.clone());
+            if next != previous && !next.is_nullish() {
+                hydro.assign_key(owner, &key, next, false);
+            }
+        });
     }
 
     pub fn unset(&mut self, signal: &Reactive) {
-        if let Some(id) = signal.1
-            && let Some((subscription, done)) = self
-                .reactive_handles
-                .get_mut(&id)
-                .and_then(|record| record.disposer.as_mut())
-        {
-            if *done {
+        if let Some(record) = signal.1.and_then(|id| self.reactive_handles.get_mut(&id)) {
+            if record.readonly {
+                self.dispose_readonly(signal);
                 return;
             }
-            let subscription = *subscription;
-            *done = true;
-            self.stop_observing(&subscription);
+            if let Some((subscription, done)) = &mut record.disposer {
+                if *done {
+                    return;
+                }
+                let subscription = *subscription;
+                *done = true;
+                self.stop_observing(&subscription);
+            }
         }
         let (owner, key) = self.reactive_parent(signal);
-        let previous = self.get_key(owner, &key);
+        self.release_renderer(owner, &key);
         self.set_key(owner, &key, Value::Null);
-        if owner == self.root
-            && let Some(previous) = previous.root()
-        {
-            self.hydro_to_reactive.remove(&previous);
-        }
     }
 
     pub fn set_async_update(&mut self, signal: &Reactive, enabled: bool) {
         let (owner, _) = self.reactive_parent(signal);
-        self.proxies.get_mut(&owner).unwrap().async_update = enabled;
+        self.async_updates.insert(owner, enabled);
+    }
+
+    fn is_async(&self, owner: Proxy) -> bool {
+        self.async_updates
+            .get(&owner)
+            .copied()
+            .unwrap_or(self.global_schedule)
     }
 
     pub fn set_global_schedule(&mut self, enabled: bool) {
         self.global_schedule = enabled;
-        let mut pending = vec![self.root];
-        let mut seen = HashSet::new();
-        while let Some(proxy) = pending.pop() {
-            if seen.insert(proxy) {
-                let record = self.proxies.get_mut(&proxy).unwrap();
-                record.async_update = enabled;
-                pending.extend(record.values.values().filter_map(|value| match value {
-                    Value::Object(proxy) => Some(*proxy),
-                    _ => None,
-                }));
-            }
-        }
+        self.async_updates = HashMap::new();
     }
 
     pub fn set_key(&mut self, owner: Proxy, key: &str, value: impl Into<Value>) {
-        self.assign_key(owner, key, value.into(), false);
+        let value = value.into();
+        self.reactive_write(|hydro| hydro.assign_key(owner, key, value, false));
     }
 
-    fn assign_key(&mut self, owner: Proxy, key: &str, value: Value, fresh: bool) {
-        let old = self.get_key(owner, key);
-        if old == value {
+    pub(super) fn assign_key(&mut self, owner: Proxy, key: &str, value: Value, fresh: bool) {
+        let is_root = owner == self.root;
+        assert!(
+            !is_root || !self.readonly_keys.contains_key(key),
+            "derived signals are read-only"
+        );
+        self.track(owner, key);
+        let mut old = self.read(owner, key);
+        if old == value && (value != Value::Null || !is_root) {
             return;
+        }
+        if let Value::Promise(promise) = old
+            && let Some(replaced) = self.take_replaced(promise, owner, key)
+        {
+            if let Some(source) = replaced.source {
+                let object = Root::Proxy(replaced.object);
+                self.link_source(object, key, source, replaced.primary);
+            }
+            old = replaced.object.into();
         }
         if value == Value::Null {
             self.delete_key(owner, key, old);
             return;
         }
         if let Value::Promise(promise) = value {
-            self.assign_promise(owner, key, promise);
+            self.write_key(owner, key, value);
+            let primary = old
+                .root()
+                .and_then(|object| self.hydro_to_reactive.get(&object))
+                .cloned();
+            let source = is_root
+                .then(|| self.take_reactive_source(&old, key))
+                .flatten();
+            if let Value::Object(object) = old {
+                let replaced = Replaced {
+                    owner,
+                    key: key.into(),
+                    object,
+                    primary: source == primary,
+                    source,
+                };
+                self.record_replaced(promise, replaced);
+            }
+            self.notify_renderer(owner, key);
+            self.follow_promise(owner, key, promise);
             return;
         }
-        if !self.reuse_elements && self.swap_bound_rows(owner, key, &old, &value) {
+        if !fresh && !self.reuse_elements && self.swap_bound_rows(owner, key, &old, &value) {
             return;
         }
         self.write_key(owner, key, value.clone());
+        self.notify_renderer(owner, key);
+
         let old_proxy = match old {
             Value::Object(proxy) => Some(proxy),
             _ => None,
         };
-        let old_map = old_proxy.and_then(|proxy| self.proxies[&proxy].traces.clone());
-        if old_map.is_some() || self.proxies[&owner].traces.is_some() {
-            let dom_value = self.proxy_value(owner, value.clone());
-            self.check_reactivity_map(
-                if old_map.is_some() {
-                    old_proxy.unwrap()
-                } else {
-                    owner
-                },
-                key,
-                &dom_value,
-                &old,
-            );
-        }
-        let mut changed = Vec::new();
-        if fresh
-            && self.reuse_elements
-            && let (Some(previous), Value::Object(next)) = (old_proxy, &value)
-            && self.is_adoptable(previous, *next)
-        {
-            let old_root = Root::Proxy(previous);
-            if owner == self.root
-                && self
-                    .hydro_to_reactive
-                    .get(&old_root)
-                    .is_some_and(|source| source.0[0] == key)
-                && let Some(source) = self.hydro_to_reactive.remove(&old_root)
+        let adopted = match (old_proxy, &value) {
+            (Some(previous), Value::Object(next))
+                if fresh && self.reuse_elements && self.is_adoptable(previous, *next) =>
             {
-                self.hydro_to_reactive.insert(Root::Proxy(*next), source);
+                Some((previous, *next))
             }
-            self.adopt_bindings(previous, *next, true, &mut changed);
-        } else if let (Some(previous), Some(map), Value::Object(next)) =
-            (old_proxy, old_map, &value)
-        {
-            if self.reuse_elements {
-                self.proxies.get_mut(&previous).unwrap().swap = Some(map);
+            _ => None,
+        };
+        let aliases = adopted.filter(|_| is_root).and_then(|(previous, _)| {
+            let aliases = self.reactive_aliases.get(&Root::Proxy(previous))?;
+            Some(
+                aliases
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let is_primary = aliases.is_some()
+            && self.hydro_to_reactive[&Root::Proxy(old_proxy.unwrap())].0[0] == key;
+        let alias = (!is_primary
+            && aliases
+                .as_ref()
+                .is_some_and(|aliases| aliases.iter().any(|alias| alias == key)))
+        .then_some(key);
+        self.update_bound_nodes(
+            owner,
+            key,
+            &value,
+            &old,
+            fresh,
+            aliases.as_deref().filter(|_| is_primary),
+        );
+        // A promise can resolve to the object it replaced.
+        let replaced = old != value;
+        let source = (is_root && replaced)
+            .then(|| self.take_reactive_source(&old, key))
+            .flatten();
+
+        let mut changed = Vec::new();
+        if let Some((previous, next)) = adopted {
+            if let Some(source) = source {
+                self.hydro_to_reactive.insert(Root::Proxy(next), source);
             }
-            let replacement = self
-                .proxies
-                .get_mut(next)
-                .unwrap()
-                .swap
-                .take()
-                .or_else(|| self.proxies[next].traces.clone());
-            self.proxies.get_mut(&previous).unwrap().traces = replacement;
+            self.adopt_bindings(previous, next, key, owner, &mut changed, true, alias);
         }
-        self.notify_observers(owner, key, value, old.clone());
+        self.notify_observers(owner, key, &value, &old);
         if !changed.is_empty() {
             let mut called = self
                 .observer_bucket(owner, key)
@@ -495,14 +653,35 @@ impl Hydro {
                         .collect()
                 });
             for (bucket, after, before) in changed {
-                self.notify_bucket(&bucket, &after, &before, |handler| called.insert(handler));
+                self.notify_bucket(&bucket, &after, &before, Some(&mut called));
             }
         }
         if !self.reuse_elements
+            && replaced
             && let Some(proxy) = old_proxy
         {
-            self.clean_proxy(proxy);
+            self.release_proxy(proxy, owner, key);
         }
+    }
+
+    fn take_reactive_source(&mut self, owner: &Value, key: &str) -> Option<Reactive> {
+        let owner = owner.root()?;
+        let primary = self.hydro_to_reactive.get(&owner)?.clone();
+        let Some(aliases) = self.reactive_aliases.get_mut(&owner) else {
+            return (primary.0[0] == key)
+                .then(|| self.hydro_to_reactive.remove(&owner))
+                .flatten();
+        };
+        let index = aliases.iter().position(|(alias, _)| alias == key)?;
+        let (_, source) = aliases.remove(index);
+        let next = aliases[0].1.clone();
+        if aliases.len() == 1 {
+            self.reactive_aliases.remove(&owner);
+        }
+        if source == primary {
+            self.hydro_to_reactive.insert(owner, next);
+        }
+        Some(source)
     }
 
     fn is_adoptable(&self, previous: Proxy, next: Proxy) -> bool {
@@ -511,24 +690,25 @@ impl Hydro {
                 == self.proxies[&next].array_len.is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn adopt_bindings(
         &mut self,
         previous: Proxy,
         next: Proxy,
-        include_children: bool,
+        key: &str,
+        parent: Proxy,
         changed: &mut Vec<ObserverChange>,
+        include_children: bool,
+        source: Option<&str>,
     ) {
-        if self.proxies[&next].traces.is_some() || !self.proxies[&next].bound.is_empty() {
+        let target = &self.proxies[&next];
+        if !target.traces.is_empty() || !target.bound.is_empty() {
             return;
         }
-        let before = self.proxies.get_mut(&previous).unwrap();
-        let traces = before.traces.take();
-        let bound = std::mem::take(&mut before.bound);
-        if let Some(traces) = &traces {
-            for entry in traces.borrow().values() {
-                entry.borrow().retarget(next);
-            }
+        if let Some(group) = self.traces_at(previous, key, Some(parent)) {
+            self.move_traces(previous, next, &group, parent);
         }
+        let bound = std::mem::take(&mut self.proxies.get_mut(&previous).unwrap().bound);
         for node in &bound {
             for proxy in &mut self.nodes.get_mut(node).unwrap().bound {
                 if *proxy == previous {
@@ -536,9 +716,7 @@ impl Hydro {
                 }
             }
         }
-        let replacement = self.proxies.get_mut(&next).unwrap();
-        replacement.traces = traces;
-        replacement.bound = bound;
+        self.proxies.get_mut(&next).unwrap().bound = bound;
 
         if self.proxies[&next].observers.is_none()
             && let Some(map) = self.proxies[&previous].observers
@@ -562,10 +740,202 @@ impl Hydro {
                     (&previous_child, &next_child)
                     && self.is_adoptable(*before, *after)
                 {
-                    self.check_reactivity_map(*before, &key, &next_child, &previous_child);
-                    self.adopt_bindings(*before, *after, false, changed);
+                    self.update_child(*before, &key, &next_child, previous, source);
+                    self.adopt_bindings(*before, *after, &key, previous, changed, false, None);
                 }
             }
+        }
+    }
+
+    fn update_child(
+        &mut self,
+        owner: Proxy,
+        key: &str,
+        value: &Value,
+        parent: Proxy,
+        source: Option<&str>,
+    ) {
+        let Some(mut group) = self.traces_at(owner, key, Some(parent)) else {
+            return;
+        };
+        if source.is_some() {
+            // The other signals still hold this child.
+            let own = self.create_group(owner, Some(key));
+            own.parent.set(Some(parent));
+            self.take_traces(owner, &group, &own, source);
+            group = own;
+        }
+        self.check_reactivity_map(owner, &group, key, value, &owner.into());
+    }
+
+    fn create_group(&mut self, owner: Proxy, position: Option<&str>) -> Traces {
+        let group = TraceGroup::new(position);
+        self.proxies
+            .get_mut(&owner)
+            .unwrap()
+            .traces
+            .insert(0, group.clone());
+        group
+    }
+
+    fn unlink_group(&mut self, owner: Proxy, group: &Traces) {
+        self.proxies
+            .get_mut(&owner)
+            .unwrap()
+            .traces
+            .retain(|current| !Rc::ptr_eq(current, group));
+    }
+
+    fn traces_at(&mut self, owner: Proxy, position: &str, parent: Option<Proxy>) -> Option<Traces> {
+        let groups = self.proxies[&owner].traces.clone();
+        let mut matched: Option<Traces> = None;
+        for group in &groups {
+            if !group.is_at(Some(position)) {
+                continue;
+            }
+            if parent.is_some() && group.parent.get() == parent {
+                matched = Some(group.clone());
+                break;
+            }
+            if matched.as_ref().is_none_or(|matched| {
+                matched.parent.get().is_some() && group.parent.get().is_none()
+            }) {
+                matched = Some(group.clone());
+            }
+        }
+        let Some(parent) = parent else {
+            return matched;
+        };
+
+        // Array methods and new arrays move an object without telling its groups.
+        for group in &groups {
+            let Some(path) = group.list.borrow().clone() else {
+                continue;
+            };
+            let Some(list) = self
+                .peek_proxy(&path)
+                .filter(|list| self.proxies[list].array_len.is_some())
+            else {
+                continue;
+            };
+            let index = group.position.borrow().clone().unwrap();
+            if matched
+                .as_ref()
+                .is_some_and(|matched| Rc::ptr_eq(matched, group))
+                || self.peek(list, &index) == owner.into()
+                || (matched.is_some() || list != parent)
+                    && self
+                        .array_values(list)
+                        .is_some_and(|values| values.contains(&owner.into()))
+            {
+                continue;
+            }
+            if let Some(matched) = &matched {
+                self.take_traces(owner, group, matched, None);
+            } else {
+                *group.position.borrow_mut() = Some(position.into());
+                if list != parent {
+                    *group.list.borrow_mut() = self
+                        .hydro_to_reactive
+                        .get(&Root::Proxy(parent))
+                        .map(|source| source.0.clone());
+                }
+                matched = Some(group.clone());
+            }
+        }
+        matched
+    }
+
+    fn peek_proxy(&self, path: &[String]) -> Option<Proxy> {
+        path.iter().try_fold(self.root, |owner, key| {
+            match self.proxies.get(&owner)?.values.get(key) {
+                Some(Value::Object(proxy)) => Some(*proxy),
+                _ => None,
+            }
+        })
+    }
+
+    fn take_traces(&mut self, owner: Proxy, from: &Traces, to: &Traces, source: Option<&str>) {
+        from.entries.borrow_mut().retain(|key, entry| {
+            let mut entry = entry.borrow_mut();
+            entry.nodes.retain(|&node, changes| {
+                changes.retain(|trace| {
+                    let taken = source.is_none() || trace.borrow().source.as_deref() == source;
+                    if taken {
+                        to.add(key, node, trace.clone());
+                    }
+                    !taken
+                });
+                !changes.is_empty()
+            });
+            !entry.nodes.is_empty()
+        });
+        if from.is_empty() {
+            self.unlink_group(owner, from);
+        }
+    }
+
+    fn follow_primary(&mut self, owner: Proxy, key: &str, aliases: &[String]) {
+        let mut traces = self.traces_at(owner, key, None);
+        for alias in aliases.iter().filter(|alias| *alias != key) {
+            let Some(group) = self.traces_at(owner, alias, None) else {
+                continue;
+            };
+            if let Some(traces) = &traces {
+                self.take_traces(owner, &group, traces, None);
+            } else {
+                *group.position.borrow_mut() = Some(key.into());
+                traces = Some(group);
+            }
+        }
+    }
+
+    fn move_traces(&mut self, previous: Proxy, next: Proxy, group: &Traces, parent: Proxy) {
+        self.unlink_group(previous, group);
+        let position = group.position.borrow().clone();
+        let groups = &mut self.proxies.get_mut(&next).unwrap().traces;
+        let shared = groups
+            .iter()
+            .any(|current| current.is_at(position.as_deref()));
+        group.parent.set(shared.then_some(parent));
+        groups.insert(0, group.clone());
+        group.retarget(next);
+    }
+
+    fn update_bound_nodes(
+        &mut self,
+        owner: Proxy,
+        key: &str,
+        value: &Value,
+        previous: &Value,
+        fresh: bool,
+        followers: Option<&[String]>,
+    ) {
+        let mut group = None;
+        if let Value::Object(previous_owner) = *previous {
+            if let Some(followers) = followers {
+                self.follow_primary(previous_owner, key, followers);
+            }
+            group = self.traces_at(previous_owner, key, Some(owner));
+            if let Some(group) = &group {
+                let dom_value = self.proxy_value(owner, value.clone());
+                self.check_reactivity_map(previous_owner, group, key, &dom_value, previous);
+                if let Value::Object(next) = *value
+                    && !fresh
+                {
+                    self.move_traces(previous_owner, next, group, owner);
+                }
+            }
+        }
+        let mut groups = self.proxies[&owner].traces.clone();
+        groups.retain(|own| group.as_ref().is_none_or(|group| !Rc::ptr_eq(group, own)));
+        if groups.is_empty() {
+            return;
+        }
+        let dom_value = self.proxy_value(owner, value.clone());
+        for group in groups {
+            let deferred = self.is_async(owner);
+            self.queue_dom_update(deferred, &group, key, &dom_value, previous);
         }
     }
 
@@ -579,46 +949,71 @@ impl Hydro {
         record.values.insert(key.into(), value);
     }
 
+    /// Writes `undefined` first so observers and bindings see the removal.
+    pub(super) fn drop_field(&mut self, owner: Proxy, key: &str) {
+        self.set_key(owner, key, Value::Undefined);
+        self.proxies.get_mut(&owner).unwrap().values.remove(key);
+    }
+
     fn delete_key(&mut self, owner: Proxy, key: &str, old: Value) {
-        let record = self.proxies.get_mut(&owner).unwrap();
-        if let Some(map) = &record.traces {
-            map.borrow_mut().remove(key);
-            if map.borrow().is_empty() {
-                record.traces = None;
-            }
+        self.proxies
+            .get_mut(&owner)
+            .unwrap()
+            .traces
+            .retain(|group| {
+                group.entries.borrow_mut().remove(key);
+                !group.is_empty()
+            });
+        if let Some(bucket) = self.observer_bucket(owner, key) {
+            self.notify_bucket(&bucket, &Value::Null, &old, None);
+            bucket.borrow_mut().clear();
+            let map = self.proxies[&owner].observers.unwrap();
+            self.observer_maps.get_mut(&map).unwrap().remove(key);
         }
-        self.notify_observers(owner, key, Value::Null, old.clone());
-        self.remove_observer_key(owner, key);
         if let Value::Object(proxy) = old {
-            self.clean_proxy(proxy);
+            self.release_proxy(proxy, owner, key);
         } else {
             self.remove_bound(owner);
         }
         let record = self.proxies.get_mut(&owner).unwrap();
-        if let Some(length) = &mut record.array_len
-            && let Ok(index) = key.parse::<usize>()
-            && index < *length
-        {
-            for source in index + 1..*length {
-                if let Some(value) = record.values.remove(&source.to_string()) {
-                    record.values.insert((source - 1).to_string(), value);
-                } else {
-                    record.values.remove(&(source - 1).to_string());
+        if let Some(length) = &mut record.array_len {
+            if let Ok(index) = key.parse::<usize>()
+                && index < *length
+            {
+                for source in index + 1..*length {
+                    if let Some(value) = record.values.remove(&source.to_string()) {
+                        record.values.insert((source - 1).to_string(), value);
+                    } else {
+                        record.values.remove(&(source - 1).to_string());
+                    }
                 }
+                *length -= 1;
+                record.values.remove(&length.to_string());
             }
-            *length -= 1;
-            record.values.remove(&length.to_string());
-        } else {
-            record.values.remove(key);
+            return;
+        }
+        record.values.remove(key);
+        if owner == self.root {
+            self.take_reactive_source(&old, key);
+            self.notify_renderer(owner, key);
         }
     }
 
-    fn clean_proxy(&mut self, proxy: Proxy) {
-        let record = self.proxies.get_mut(&proxy).unwrap();
-        if let Some(map) = record.observers {
-            self.observer_maps.get_mut(&map).unwrap().clear();
+    fn release_proxy(&mut self, proxy: Proxy, owner: Proxy, key: &str) {
+        let object = Root::Proxy(proxy);
+        // Another signal still holds the object, so keep its observers and views.
+        let held = self.hydro_to_reactive.get(&object).is_some_and(|primary| {
+            owner != self.root || self.reactive_aliases.contains_key(&object) || primary.0[0] != key
+        });
+        if !held {
+            if let Some(map) = self.proxies[&proxy].observers {
+                let buckets = std::mem::take(self.observer_maps.get_mut(&map).unwrap());
+                for bucket in buckets.values() {
+                    self.cancel_notifications(bucket, None);
+                }
+            }
+            self.proxies.get_mut(&proxy).unwrap().traces.clear();
         }
-        record.traces = None;
         self.remove_bound(proxy);
     }
 
@@ -648,23 +1043,23 @@ impl Hydro {
         };
         self.write_key(owner, key, (*new).into());
         self.write_key(owner, &index.to_string(), (*old).into());
-        self.swap_nodes(old_node, new_node);
+        if old_node != new_node {
+            self.swap_nodes(old_node, new_node);
+        }
         true
     }
 
     pub fn observe(&mut self, signal: &Reactive, handler: Handler) -> Subscription {
         let (owner, key) = self.reactive_parent(signal);
-        let map = self.register_observer(owner, &key, handler);
-        self.subscription(Stop::Observer { map, key, handler })
+        self.observe_key(owner, &key, handler)
     }
 
-    fn subscription(&mut self, stop: Stop) -> Subscription {
-        let subscription = Subscription(self.id());
-        self.subscriptions.insert(subscription, stop);
-        subscription
-    }
-
-    fn register_observer(&mut self, owner: Proxy, key: &str, handler: Handler) -> ObserverMapId {
+    pub(super) fn observe_key(
+        &mut self,
+        owner: Proxy,
+        key: &str,
+        handler: Handler,
+    ) -> Subscription {
         let map = if let Some(map) = self.proxies[&owner].observers {
             map
         } else {
@@ -673,27 +1068,40 @@ impl Hydro {
             self.observer_maps.insert(map, BTreeMap::new());
             map
         };
+        self.subscribe(map, key, handler)
+    }
+
+    pub(super) fn subscribe_renderer(&mut self, key: &str, handler: Handler) -> Subscription {
+        self.subscribe(RENDERER_SUBSCRIBERS, key, handler)
+    }
+
+    fn subscribe(&mut self, map: ObserverMapId, key: &str, handler: Handler) -> Subscription {
         let insertion = self.id();
-        let handlers = self
+        let bucket = self
             .observer_maps
             .get_mut(&map)
             .unwrap()
             .entry(key.into())
-            .or_default();
-        let mut handlers = handlers.borrow_mut();
-        if !handlers.iter().any(|(_, saved)| *saved == handler) {
-            handlers.push((insertion, handler));
+            .or_default()
+            .clone();
+        if !bucket.borrow().iter().any(|(_, saved)| *saved == handler) {
+            bucket.borrow_mut().push((insertion, handler));
         }
-        map
+        self.subscription(Stop::Observer {
+            map,
+            bucket,
+            key: key.into(),
+            handler,
+        })
     }
 
-    fn remove_observer_key(&mut self, owner: Proxy, key: &str) {
-        if let Some(map) = self.proxies[&owner].observers {
-            self.observer_maps.get_mut(&map).unwrap().remove(key);
-        }
+    pub(super) fn subscription(&mut self, stop: Stop) -> Subscription {
+        let subscription = Subscription(self.id());
+        self.subscriptions.insert(subscription, stop);
+        subscription
     }
 
-    fn observer_bucket(&self, owner: Proxy, key: &str) -> Option<ObserverBucket> {
+    pub(super) fn observer_bucket(&self, owner: Proxy, key: &str) -> Option<ObserverBucket> {
         self.proxies[&owner]
             .observers
             .and_then(|map| self.observer_maps[&map].get(key))
@@ -705,7 +1113,7 @@ impl Hydro {
         handlers: &ObserverBucket,
         new: &Value,
         old: &Value,
-        mut should_notify: impl FnMut(Handler) -> bool,
+        mut called: Option<&mut HashSet<Handler>>,
     ) {
         let mut cursor = 0;
         loop {
@@ -718,35 +1126,86 @@ impl Hydro {
                 break;
             };
             cursor = insertion;
-            if should_notify(handler) {
-                self.invoke(
-                    handler,
-                    Call::Change {
-                        new: new.clone(),
-                        old: old.clone(),
-                    },
-                );
+            if let Some(id) = self.handlers[&handler].invalidator {
+                if self.computations[&id].accepts_write(handlers) {
+                    self.invoke(handler, Call::Lifecycle);
+                }
+                continue;
             }
+            if called
+                .as_mut()
+                .is_some_and(|called| !called.insert(handler))
+                || self.defer_notification(handlers, handler, new, old)
+            {
+                continue;
+            }
+            self.invoke(
+                handler,
+                Call::Change {
+                    new: new.clone(),
+                    old: old.clone(),
+                },
+            );
         }
     }
 
-    fn notify_observers(&mut self, owner: Proxy, key: &str, new: Value, old: Value) {
+    fn notify_observers(&mut self, owner: Proxy, key: &str, new: &Value, old: &Value) {
         if let Some(handlers) = self.observer_bucket(owner, key) {
-            self.notify_bucket(&handlers, &new, &old, |_| true);
-            if new == Value::Null {
-                handlers.borrow_mut().clear();
+            self.notify_bucket(&handlers, new, old, None);
+        }
+    }
+
+    fn notify_renderer(&mut self, owner: Proxy, key: &str) {
+        self.call_renderer(owner, key, &Call::Lifecycle);
+    }
+
+    /// Unlike a reset to `null`, `unset()` ends the subscription.
+    fn release_renderer(&mut self, owner: Proxy, key: &str) {
+        self.call_renderer(owner, key, &Call::Released);
+    }
+
+    fn call_renderer(&mut self, owner: Proxy, key: &str, call: &Call) {
+        if owner != self.root {
+            return;
+        }
+        let Some(bucket) = self.observer_maps[&RENDERER_SUBSCRIBERS].get(key).cloned() else {
+            return;
+        };
+        let handlers = bucket.borrow().clone();
+        for (insertion, handler) in handlers {
+            if bucket.borrow().contains(&(insertion, handler)) {
+                self.invoke(handler, call.clone());
             }
         }
     }
 
+    /// The stop function drops everything it captured, so holding it is free.
     pub fn stop_observing(&mut self, subscription: &Subscription) {
-        match self.subscriptions.get_mut(subscription) {
-            Some(Stop::Observer { map, key, handler }) => {
-                let (map, key, handler) = (*map, key.clone(), *handler);
-                self.remove_observer(map, &key, handler);
+        match self.subscriptions.remove(subscription) {
+            Some(Stop::Observer {
+                map,
+                bucket,
+                key,
+                handler,
+            }) => {
+                self.cancel_notifications(&bucket, Some(handler));
+                bucket.borrow_mut().retain(|(_, saved)| *saved != handler);
+                if bucket.borrow().is_empty()
+                    && let Some(map) = self.observer_maps.get_mut(&map)
+                    && map
+                        .get(&key)
+                        .is_some_and(|current| Rc::ptr_eq(current, &bucket))
+                {
+                    map.remove(&key);
+                }
+            }
+            Some(Stop::Dom {
+                handlers, handler, ..
+            }) => {
+                handlers.borrow_mut().retain(|&saved| saved != handler);
             }
             Some(Stop::Effect(stops)) => {
-                for stop in std::mem::take(stops) {
+                for stop in stops {
                     self.stop_observing(&stop);
                 }
             }
@@ -754,29 +1213,21 @@ impl Hydro {
         }
     }
 
-    fn remove_observer(&mut self, map: ObserverMapId, key: &str, handler: Handler) {
-        let map = self.observer_maps.get_mut(&map).unwrap();
-        if let Some(handlers) = map.get(key) {
-            handlers.borrow_mut().retain(|(_, saved)| *saved != handler);
-            if handlers.borrow().is_empty() {
-                map.remove(key);
-            }
-        }
-    }
-
     pub fn unobserve(&mut self, signal: &Reactive) {
         let (owner, key) = self.reactive_parent(signal);
-        self.remove_observer_key(owner, &key);
+        if let Some(bucket) = self.observer_bucket(owner, &key) {
+            self.cancel_notifications(&bucket, None);
+            let map = self.proxies[&owner].observers.unwrap();
+            self.observer_maps.get_mut(&map).unwrap().remove(&key);
+        }
     }
 
     pub fn watch_effect(&mut self, handler: Handler) -> Subscription {
         let previous = self.tracker.replace(HashMap::new());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.invoke(handler, Call::Lifecycle)
-        }));
+        let result = self.catch(|hydro| hydro.invoke(handler, Call::Lifecycle));
         let tracked = std::mem::replace(&mut self.tracker, previous).unwrap();
         if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
+            resume_unwind(payload);
         }
         let rerun = self.handler(
             "watchEffect",
@@ -792,12 +1243,7 @@ impl Hydro {
         let mut stops = Vec::new();
         for (proxy, keys) in tracked {
             for key in keys {
-                let map = self.register_observer(proxy, &key, rerun);
-                stops.push(self.subscription(Stop::Observer {
-                    map,
-                    key,
-                    handler: rerun,
-                }));
+                stops.push(self.observe_key(proxy, &key, rerun));
             }
         }
         self.subscription(Stop::Effect(stops))
@@ -855,94 +1301,98 @@ impl Hydro {
     }
 
     pub fn get_attribute_bindings(&self, element: Node) -> Vec<AttributeBinding> {
-        let Some(changes) = self
-            .nodes
+        self.nodes
             .get(&element)
             .and_then(|record| record.traces.as_ref())
-        else {
-            return Vec::new();
-        };
-        changes
-            .as_slice()
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|trace| {
                 let change = trace.borrow();
+                let owner = Root::Proxy(change.owner);
+                let alias = change.source.as_ref().and_then(|source| {
+                    let aliases = self.reactive_aliases.get(&owner)?;
+                    aliases.iter().find(|(key, _)| key == source)
+                });
                 AttributeBinding {
                     attribute: change.attribute.clone(),
-                    source: self
-                        .hydro_to_reactive
-                        .get(&Root::Proxy(change.owner))
+                    source: alias
+                        .map(|(_, signal)| signal)
+                        .or_else(|| self.hydro_to_reactive.get(&owner))
                         .cloned(),
                 }
             })
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn set_trace(
         &mut self,
         node: Node,
+        path: &[String],
         owner: Proxy,
-        key: &str,
         attribute: Option<&str>,
         start: usize,
-        end: usize,
+        end: Option<usize>,
+        compiled: bool,
     ) -> Trace {
+        let (key, parents) = path.split_last().unwrap();
+        let source = parents.first().filter(|root| {
+            self.peek(self.root, root)
+                .root()
+                .is_some_and(|owner| self.reactive_aliases.contains_key(&owner))
+        });
         let trace = Rc::new(RefCell::new(Change {
             owner,
-            key: key.into(),
+            key: key.clone(),
             attribute: attribute.map(str::to_owned),
             start,
             end,
+            source: source.cloned(),
+            compiled,
         }));
-        let traces = &mut self.nodes.get_mut(&node).unwrap().traces;
-        match traces {
-            Some(changes) => changes.push(trace.clone()),
-            None => *traces = Some(Changes::One(trace.clone())),
-        }
-        let map = self
-            .proxies
-            .get_mut(&owner)
+        self.nodes
+            .get_mut(&node)
             .unwrap()
             .traces
-            .get_or_insert_with(Default::default);
-        map.borrow_mut()
-            .entry(key.into())
-            .and_modify(|entry| entry.borrow_mut().insert(node, trace.clone()))
-            .or_insert_with(|| {
-                Rc::new(RefCell::new(ByNode::One(node, Changes::One(trace.clone()))))
+            .get_or_insert_default()
+            .push(trace.clone());
+        let position = parents.last().map(String::as_str);
+        let group = self.proxies[&owner]
+            .traces
+            .iter()
+            .find(|group| group.is_at(position))
+            .cloned()
+            .unwrap_or_else(|| {
+                let group = self.create_group(owner, position);
+                if parents.len() > 1 && position.is_some_and(is_index) {
+                    *group.list.borrow_mut() = Some(parents[..parents.len() - 1].to_vec());
+                }
+                group
             });
+        group.add(key, node, trace.clone());
         trace
     }
 
     pub(super) fn remove_trace(&mut self, node: Node, owner: Proxy, key: &str) {
-        let record = self.proxies.get_mut(&owner).unwrap();
-        if let Some(map) = &record.traces {
-            let remove =
-                map.borrow()
-                    .get(key)
-                    .is_some_and(|entry| match &mut *entry.borrow_mut() {
-                        ByNode::One(saved, _) => *saved == node,
-                        ByNode::Many(nodes) => nodes.remove(&node).is_some() && nodes.is_empty(),
-                    });
-            if remove {
-                map.borrow_mut().remove(key);
-            }
-            if map.borrow().is_empty() {
-                record.traces = None;
-            }
-        }
+        self.proxies
+            .get_mut(&owner)
+            .unwrap()
+            .traces
+            .retain(|group| {
+                group.remove_node(key, node);
+                !group.is_empty()
+            });
     }
 
     pub fn bound_text(&mut self, signal: &Reactive) -> Node {
         let (owner, key) = self.reactive_parent(signal);
         let value = self.get_key(owner, &key);
-        if let Value::Node(node) = value {
-            self.set_trace(node, owner, &key, None, 0, self.stringify(&value).len());
-            return node;
-        }
-        let text = self.initial_text_value(&value);
-        let node = self.text(&text);
-        self.set_trace(node, owner, &key, None, 0, self.stringify(&value).len());
+        let (node, end) = if let Value::Node(node) = value {
+            (node, Some(self.stringify(&value).len()))
+        } else {
+            (self.text(&self.text_of(&value)), None)
+        };
+        self.set_trace(node, &signal.0, owner, None, 0, end, false);
         node
     }
 
@@ -971,15 +1421,15 @@ impl Hydro {
     }
 
     pub(super) fn text_value(&self, value: &Value) -> String {
-        if matches!(value, Value::Null | Value::Undefined) {
+        if value.is_nullish() {
             String::new()
         } else {
             self.stringify(value)
         }
     }
 
-    pub(super) fn initial_text_value(&self, value: &Value) -> String {
-        if matches!(value, Value::Object(_) | Value::Promise(_)) {
+    pub(super) fn text_of(&self, value: &Value) -> String {
+        if value.is_object() {
             self.json_value(value, &mut HashSet::new()).to_string()
         } else {
             self.text_value(value)
@@ -1022,7 +1472,9 @@ impl Hydro {
                 Json::from(*value as i64)
             }
             Value::Number(value) => Json::from(*value),
-            Value::Node(_) | Value::Promise(_) => Json::Object(Default::default()),
+            Value::Node(_) | Value::Promise(_) | Value::Event(_) => {
+                Json::Object(Default::default())
+            }
             _ => Json::Null,
         }
     }
@@ -1033,93 +1485,116 @@ impl Hydro {
             .collect()
     }
 
-    fn check_reactivity_map(&mut self, owner: Proxy, key: &str, value: &Value, old: &Value) {
-        let Some(map) = self.proxies[&owner].traces.clone() else {
-            return;
-        };
-        self.update_key(owner, &map, key, value, old);
-        if let Value::Object(next) = value {
-            let values = self.proxies[next].values.clone();
-            for (key, value) in values {
-                let old_value = match old {
-                    Value::Object(proxy) => self.peek(*proxy, &key),
+    fn check_reactivity_map(
+        &mut self,
+        owner: Proxy,
+        group: &Traces,
+        key: &str,
+        value: &Value,
+        old: &Value,
+    ) {
+        let deferred = self.is_async(owner);
+        self.queue_dom_update(deferred, group, key, value, old);
+        if let Value::Object(next) = *value {
+            let keys: Vec<_> = {
+                let values = &self.proxies[&next].values;
+                let entries = group.entries.borrow();
+                entries
+                    .keys()
+                    .filter(|key| values.contains_key(*key))
+                    .cloned()
+                    .collect()
+            };
+            for key in keys {
+                let value = self.read(next, &key);
+                let old_value = match *old {
+                    Value::Object(proxy) => self.read(proxy, &key),
                     _ => Value::Undefined,
                 };
-                self.update_key(
-                    owner,
-                    &map,
-                    &key,
-                    &value,
-                    if old_value.truthy() { &old_value } else { old },
-                );
+                let old = if old_value.truthy() { &old_value } else { old };
+                self.queue_dom_update(deferred, group, &key, &value, old);
             }
         }
     }
 
-    fn update_key(&mut self, owner: Proxy, map: &TraceMap, key: &str, value: &Value, old: &Value) {
-        let Some(entry) = map.borrow().get(key).cloned() else {
+    fn queue_dom_update(
+        &mut self,
+        deferred: bool,
+        group: &Traces,
+        key: &str,
+        value: &Value,
+        old: &Value,
+    ) {
+        let Some(entry) = group.entry(key) else {
             return;
         };
-        if self.proxies[&owner].async_update {
-            let (map, captures_map) = (map.clone(), map.clone());
-            let captured_entry = entry.clone();
-            let roots = [value.root(), old.root()];
-            let (key, value, old) = (key.to_owned(), value.clone(), old.clone());
-            self.schedule_with(
-                move || {
-                    let mut captures = map_roots(&captures_map);
-                    captures.extend(captured_entry.borrow().roots());
-                    captures.extend(roots.into_iter().flatten());
-                    captures
-                },
-                move |hydro| hydro.update_dom(&map, &key, &entry, &value, &old),
-            );
-        } else {
-            self.update_dom(map, key, &entry, value, old);
+        let update = DomUpdate {
+            deferred,
+            group: group.clone(),
+            key: key.into(),
+            entry,
+            value: value.clone(),
+            old: old.clone(),
+        };
+        if let Some(update) = self.defer_publication(update) {
+            self.publish_dom_update(update);
         }
     }
 
-    fn update_dom(&mut self, map: &TraceMap, key: &str, entry: &Entry, value: &Value, old: &Value) {
-        let mut single = None;
-        let snapshot = match &*entry.borrow() {
-            ByNode::One(node, changes) => {
-                single = Some(*node);
-                BTreeMap::from([(*node, changes.clone())])
-            }
-            ByNode::Many(nodes) => nodes.clone(),
-        };
+    pub(super) fn publish_dom_update(&mut self, update: DomUpdate) {
+        if update.deferred {
+            let update = Rc::new(update);
+            let captured = update.clone();
+            self.schedule_with(
+                move || captured.roots(),
+                move |hydro| hydro.update_dom(&update),
+            );
+        } else {
+            self.update_dom(&update);
+        }
+    }
+
+    fn update_dom(&mut self, update: &DomUpdate) {
+        let DomUpdate {
+            group,
+            key,
+            entry,
+            value,
+            old,
+            ..
+        } = update;
+        let snapshot = entry.borrow().nodes.clone();
+        let mut errors = Vec::new();
         let mut rekeyed = Vec::new();
         let mut replaced = Vec::new();
         for (node, changes) in snapshot {
-            let next = self.apply_node_changes(node, &changes, value, old, &mut replaced);
+            let next =
+                self.apply_node_changes(node, &changes, value, old, &mut replaced, &mut errors);
             if next != Some(node) {
                 rekeyed.push((node, next, changes));
             }
         }
-        let mut index = entry.borrow_mut();
-        if single.is_some() {
-            if let Some((_, next, changes)) = rekeyed.pop() {
-                if let Some(node) = next {
-                    *index = ByNode::One(node, changes);
-                } else {
-                    map.borrow_mut().remove(key);
-                }
-            }
-        } else if let ByNode::Many(nodes) = &mut *index {
+        {
+            let mut nodes = entry.borrow_mut();
             for (previous, next, changes) in rekeyed {
-                nodes.remove(&previous);
+                nodes.nodes.remove(&previous);
                 if let Some(node) = next {
-                    nodes.insert(node, changes);
+                    nodes.nodes.insert(node, changes);
                 }
             }
-            if nodes.is_empty() {
-                map.borrow_mut().remove(key);
+            // A node bound since the update was queued may own the key by now.
+            if nodes.nodes.is_empty()
+                && group
+                    .entry(key)
+                    .is_some_and(|current| Rc::ptr_eq(&current, entry))
+            {
+                group.entries.borrow_mut().remove(key);
             }
         }
-        drop(index);
         for node in replaced {
             self.purge_detached(node);
         }
+        report(errors);
     }
 
     fn apply_node_changes(
@@ -1129,85 +1604,149 @@ impl Hydro {
         value: &Value,
         old: &Value,
         replaced: &mut Vec<Node>,
+        errors: &mut Errors,
     ) -> Option<Node> {
         if !self.ignore_is_connected && !self.is_connected(node) {
-            self.nodes.get_mut(&node).unwrap().traces = None;
+            // Changes of other keys stay: purging finds their traces by them.
+            let traces = &mut self.nodes.get_mut(&node).unwrap().traces;
+            if let Some(all) = traces {
+                all.retain(|trace| !changes.iter().any(|dropped| Rc::ptr_eq(dropped, trace)));
+                if all.is_empty() {
+                    *traces = None;
+                }
+            }
             return None;
         }
         let mut mapped = Some(node);
-        for trace in changes.as_slice() {
+        for trace in changes {
             node = mapped.unwrap_or(node);
-            if let Value::Node(next) = value
-                && (!self.server_side || *next != node)
+            let (start, end, attribute, compiled) = {
+                let change = trace.borrow();
+                (
+                    change.start,
+                    change.end,
+                    change.attribute.clone(),
+                    change.compiled,
+                )
+            };
+            let text_node = matches!(self.nodes[&node].kind, NodeKind::Text(_));
+            let length = if compiled && (value.is_object() || matches!(value, Value::Function(_))) {
+                self.set_attribute(node, attribute.as_deref().unwrap(), None);
+                0
+            } else if let Value::Node(next) = *value
+                && (!self.server_side || next != node)
             {
-                self.replace_element(*next, node);
-                if *next != node {
+                self.replace_element(next, node, errors);
+                if next != node {
                     replaced.push(node);
-                    mapped = (self.nodes[next].kind != NodeKind::Fragment).then_some(*next);
+                    mapped = (self.nodes[&next].kind != NodeKind::Fragment).then_some(next);
                 }
                 continue;
-            }
-            let change = trace.borrow();
-            let (start, end, attribute) = (change.start, change.end, change.attribute.clone());
-            drop(change);
-            let text_node = matches!(self.nodes[&node].kind, NodeKind::Text(_));
-            if text_node {
-                let next = self.stringify(value);
-                if let NodeKind::Text(text) = &mut self.nodes.get_mut(&node).unwrap().kind {
-                    replace_range(text, start, end, &next);
-                }
-            } else if let Some(key) = &attribute {
-                if key == "two-way" {
-                    self.write_two_way(node, value, false);
+            } else if text_node {
+                let next = self.text_of(value);
+                let NodeKind::Text(text) = &mut self.nodes.get_mut(&node).unwrap().kind else {
+                    unreachable!()
+                };
+                let Some(end) = end else {
+                    *text = next;
                     continue;
-                }
-                if let Value::Object(proxy) = value {
-                    for (name, value) in self.proxies[proxy].values.clone() {
-                        let before = match old {
-                            Value::Object(proxy) => self.peek(*proxy, &name),
-                            _ => Value::Undefined,
-                        };
-                        self.apply_attribute(node, &name, &value, &before);
+                };
+                replace_range(text, start, end, &next);
+                next.len()
+            } else {
+                let Some(key) = attribute.as_deref() else {
+                    continue;
+                };
+                if key == "two-way" {
+                    if self.is_form_field(node) {
+                        self.write_two_way(node, value, false);
                     }
                     continue;
                 }
                 if value.listener().is_some() {
-                    self.apply_attribute(node, key, value, old);
+                    self.bind_event(node, key, value, old, true);
                     continue;
                 }
-                let next = self.stringify(value);
+                if let Value::Object(proxy) = *value {
+                    let names: Vec<_> = self.proxies[&proxy].values.keys().cloned().collect();
+                    for name in names {
+                        let next = self.read(proxy, &name);
+                        if next.listener().is_some() {
+                            let before = match *old {
+                                Value::Object(old) => self.read(old, &name),
+                                _ => Value::Undefined,
+                            };
+                            self.bind_event(node, &name, &next, &before, false);
+                        } else {
+                            self.write_attribute(node, &name, &next);
+                        }
+                    }
+                    continue;
+                }
+                let printed = self.stringify(value);
                 let mut attr = self.attribute(node, key).unwrap_or_default().to_owned();
-                if !attr.is_empty() {
-                    replace_range(&mut attr, start, end, &next);
-                }
-                if attr.is_empty() || attr == next {
-                    self.apply_attribute(node, key, value, old);
+                if attr.is_empty() {
+                    attr.clone_from(&printed);
                 } else {
-                    self.apply_attribute(node, key, &Value::String(attr), old);
+                    replace_range(&mut attr, start, end.unwrap_or(usize::MAX), &printed);
                 }
-            }
-            let length = self.stringify(value).len();
-            trace.borrow_mut().end = start + length;
-            let difference = length as isize - self.stringify(old).len() as isize;
+                let written = if attr == printed {
+                    value.clone()
+                } else {
+                    attr.into()
+                };
+                if self.write_attribute(node, key, &written) && !is_boolean(key, &written) {
+                    printed.len()
+                } else {
+                    0
+                }
+            };
+
+            let next_end = start + length;
+            trace.borrow_mut().end = Some(next_end);
+            let difference = next_end as isize - end.unwrap_or(next_end) as isize;
             if difference != 0
                 && let Some(all) = &self.nodes[&node].traces
             {
-                let mut passed = false;
-                for later in all.as_slice() {
-                    if Rc::ptr_eq(trace, later) {
-                        passed = true;
-                    } else if passed {
-                        let mut later = later.borrow_mut();
-                        if text_node || later.attribute == attribute {
-                            later.start = later.start.saturating_add_signed(difference);
-                            later.end = later.end.saturating_add_signed(difference);
-                        }
+                for later in all
+                    .iter()
+                    .skip_while(|current| !Rc::ptr_eq(trace, current))
+                    .skip(1)
+                {
+                    let mut later = later.borrow_mut();
+                    if text_node || later.attribute == attribute {
+                        later.start = later.start.saturating_add_signed(difference);
+                        later.end = later.end.map(|end| end.saturating_add_signed(difference));
                     }
                 }
             }
         }
         mapped
     }
+}
+
+pub(super) struct DomUpdate {
+    pub deferred: bool,
+    pub group: Traces,
+    pub key: String,
+    pub entry: Entry,
+    pub value: Value,
+    pub old: Value,
+}
+
+impl DomUpdate {
+    pub(super) fn roots(&self) -> Vec<Root> {
+        let mut roots = self.group.roots();
+        roots.extend(self.entry.borrow().roots());
+        roots.extend([&self.value, &self.old].into_iter().filter_map(Value::root));
+        roots
+    }
+}
+
+fn is_index(position: &str) -> bool {
+    position
+        .parse::<u32>()
+        .is_ok_and(|index| index.to_string() == position)
 }
 
 fn replace_range(value: &mut String, start: usize, end: usize, next: &str) {

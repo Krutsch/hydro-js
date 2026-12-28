@@ -1,20 +1,48 @@
 //! An executable ownership model of hydro-js, using an in-memory DOM.
 
+mod composition;
 mod dom;
+mod hydrate;
+mod keyed_class;
 mod promise;
 mod reactive;
+mod renderer;
 mod template;
 mod view;
 #[cfg(all(feature = "web-dom-audit", target_arch = "wasm32"))]
 mod web_dom_audit;
 
+pub use composition::{AbortSignal, Computation, Resource};
+use composition::{Composition, ComputationRecord, ResourceRecord};
+pub use hydrate::HydrationMismatch;
+use keyed_class::KeyedClassRecord;
+pub use keyed_class::{KeyedClass, KeyedClassBinding};
 pub use promise::Promise;
 pub use reactive::{AttributeBinding, ObserverMapId, Subscription};
-use reactive::{Changes, TraceMap, Tracker};
+use reactive::{Changes, Traces, Tracker};
+pub use renderer::{Child, HostNode, Mount, Renderer, RendererHost};
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
-use template::TemplateRecord;
-pub use template::{HtmlTagOptions, Slot, Template};
+pub use template::{CompiledTemplate, HtmlTagOptions, Slot, Template};
+use template::{CompiledTemplateRecord, TemplateRecord};
+
+const RENDERER_SUBSCRIBERS: ObserverMapId = ObserverMapId(0);
+
+type Errors = Vec<Box<dyn Any + Send>>;
+
+/// Panic payload that stands in for a JavaScript `AggregateError`.
+pub struct AggregateError(pub Vec<Box<dyn Any + Send>>);
+
+fn report(mut errors: Errors) {
+    match errors.len() {
+        0 => {}
+        1 => resume_unwind(errors.pop().unwrap()),
+        _ => resume_unwind(Box::new(AggregateError(errors))),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Node(usize);
@@ -45,8 +73,9 @@ impl From<Handler> for Listener {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
+    #[default]
     Undefined,
     Null,
     Bool(bool),
@@ -133,6 +162,10 @@ pub enum Root {
     Reactive(ReactiveId),
     ObserverMap(ObserverMapId),
     Subscription(Subscription),
+    Computation(Computation),
+    Resource(Resource),
+    KeyedClass(KeyedClass),
+    CompiledTemplate(CompiledTemplate),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -145,11 +178,27 @@ struct ReactiveRecord {
     base: ReactiveId,
     cached: Option<(String, ReactiveId)>,
     disposer: Option<(Subscription, bool)>,
+    readonly: bool,
+    owner: Option<Root>,
+}
+
+impl ReactiveRecord {
+    fn new(base: ReactiveId, owner: Option<Root>) -> Self {
+        Self {
+            base,
+            cached: None,
+            disposer: None,
+            readonly: false,
+            owner,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     Lifecycle,
+    /// The signal behind a renderer subscription was unset.
+    Released,
     Change {
         new: Value,
         old: Value,
@@ -171,10 +220,12 @@ pub enum Call {
 
 type CallbackAction = Rc<dyn Fn(&mut Hydro, Call)>;
 type MountAction = Rc<dyn Fn(&mut Hydro, Node) -> Option<Handler>>;
+type GetterAction = Rc<dyn Fn(&mut Hydro, Value, &AbortSignal) -> Value>;
 
 enum Action {
     Callback(CallbackAction),
     Mount(MountAction),
+    Getter(GetterAction),
 }
 
 struct HandlerRecord {
@@ -182,6 +233,7 @@ struct HandlerRecord {
     captures: Vec<Root>,
     trace_capture: Option<reactive::Trace>,
     state_captures: Option<Box<dyn Fn() -> Vec<Root>>>,
+    invalidator: Option<Computation>,
     action: Action,
 }
 
@@ -193,7 +245,20 @@ struct Job {
 enum UnmountRecord {
     Pending,
     Committed(Unmount),
-    Targets(Vec<(Node, bool)>),
+    /// The node list is shared with `fragmentToElements` for fragments.
+    Targets(RenderedNodes, Vec<bool>),
+    Hydrated {
+        container: Node,
+        roots: Vec<Node>,
+        cleanup: Vec<Handler>,
+    },
+}
+
+type RenderedNodes = Rc<RefCell<Vec<Node>>>;
+
+struct TwoWayBinding {
+    listener: Handler,
+    node: Rc<Cell<Node>>,
 }
 
 #[derive(Clone)]
@@ -220,6 +285,8 @@ struct ElementMount {
     cleanups: Vec<Handler>,
 }
 
+type DomHandlers = Option<Rc<RefCell<Vec<Handler>>>>;
+
 struct NodeRecord {
     kind: NodeKind,
     #[cfg(all(feature = "web-dom-audit", target_arch = "wasm32"))]
@@ -227,30 +294,34 @@ struct NodeRecord {
     parent: Option<Node>,
     parsed_root_id: Option<usize>,
     children: Vec<Node>,
-    rendered: Vec<Node>,
+    rendered: RenderedNodes,
     attrs: BTreeMap<String, String>,
     traces: Option<Changes>,
     bound: Vec<Proxy>,
     events: Vec<EventRecord>,
+    native_events: Vec<String>,
+    two_way: Vec<TwoWayBinding>,
+    keyed_class: Option<KeyedClassBinding>,
     on_render: Vec<Handler>,
     on_cleanup: Vec<Handler>,
     mount: Option<Box<ElementMount>>,
-    tree_change: Vec<Handler>,
-    attribute_change: Vec<Handler>,
+    tree_change: DomHandlers,
+    attribute_change: DomHandlers,
     form_value: Option<String>,
-    checked: bool,
+    checked: Option<bool>,
     selected: Option<bool>,
     prewired: bool,
+    is_view: bool,
+    hydrated: bool,
+    island: Option<Unmount>,
 }
 
 #[derive(Default)]
 struct ProxyRecord {
     values: BTreeMap<String, Value>,
-    traces: Option<TraceMap>,
-    swap: Option<TraceMap>,
+    traces: Vec<Traces>,
     bound: Vec<Node>,
     observers: Option<ObserverMapId>,
-    async_update: bool,
     array_len: Option<usize>,
     bound_functions: HashMap<Handler, Handler>,
 }
@@ -261,7 +332,9 @@ pub struct Hydro {
     pub insert_before_diffing: bool,
     pub ignore_is_connected: bool,
     pub should_set_reactivity: bool,
+    pub track_native_events: bool,
     global_schedule: bool,
+    async_updates: HashMap<Proxy, bool>,
     server_side: bool,
     root: Proxy,
     next_id: usize,
@@ -280,6 +353,12 @@ pub struct Hydro {
     tracker: Option<Tracker>,
     reactive_handles: HashMap<ReactiveId, ReactiveRecord>,
     hydro_to_reactive: HashMap<Root, Reactive>,
+    reactive_aliases: HashMap<Root, Vec<(String, Reactive)>>,
+    readonly_keys: HashMap<String, Root>,
+    composition: Composition,
+    computations: HashMap<Computation, ComputationRecord>,
+    resources: HashMap<Resource, ResourceRecord>,
+    keyed_classes: HashMap<KeyedClass, KeyedClassRecord>,
     observer_maps: HashMap<ObserverMapId, reactive::ObserverMap>,
     subscriptions: HashMap<Subscription, reactive::Stop>,
     pending_rows: Vec<Vec<Node>>,
@@ -289,8 +368,10 @@ pub struct Hydro {
     has_cleanup_hooks: bool,
     has_mount_setups: bool,
     templates: HashMap<Template, TemplateRecord>,
-    view_elements: bool,
-    view_events: HashMap<String, Listener>,
+    compiled_templates: HashMap<CompiledTemplate, CompiledTemplateRecord>,
+    compiled_selects: Option<Vec<(Node, String)>>,
+    /// Set while a positional view builds its rows.
+    view_events: Option<HashMap<String, Listener>>,
     next_event: usize,
     #[cfg(test)]
     diff_comparisons: usize,
@@ -325,7 +406,9 @@ impl Hydro {
             insert_before_diffing: false,
             ignore_is_connected: false,
             should_set_reactivity: true,
+            track_native_events: true,
             global_schedule: true,
+            async_updates: HashMap::new(),
             server_side,
             root: Proxy(0),
             next_id: 1,
@@ -333,13 +416,7 @@ impl Hydro {
             nodes: HashMap::new(),
             #[cfg(all(feature = "web-dom-audit", target_arch = "wasm32"))]
             web_document: None,
-            proxies: HashMap::from([(
-                Proxy(0),
-                ProxyRecord {
-                    async_update: true,
-                    ..ProxyRecord::default()
-                },
-            )]),
+            proxies: HashMap::from([(Proxy(0), ProxyRecord::default())]),
             handlers: HashMap::new(),
             unmounts: HashMap::new(),
             server_unmounts: BTreeSet::new(),
@@ -350,7 +427,13 @@ impl Hydro {
             tracker: None,
             reactive_handles: HashMap::new(),
             hydro_to_reactive: HashMap::new(),
-            observer_maps: HashMap::new(),
+            reactive_aliases: HashMap::new(),
+            readonly_keys: HashMap::new(),
+            composition: Composition::default(),
+            computations: HashMap::new(),
+            resources: HashMap::new(),
+            keyed_classes: HashMap::new(),
+            observer_maps: HashMap::from([(RENDERER_SUBSCRIBERS, BTreeMap::new())]),
             subscriptions: HashMap::new(),
             pending_rows: Vec::new(),
             pending_row_count: 0,
@@ -359,8 +442,9 @@ impl Hydro {
             has_cleanup_hooks: false,
             has_mount_setups: false,
             templates: HashMap::new(),
-            view_elements: false,
-            view_events: HashMap::new(),
+            compiled_templates: HashMap::new(),
+            compiled_selects: None,
+            view_events: None,
             next_event: 0,
             #[cfg(test)]
             diff_comparisons: 0,
@@ -388,20 +472,26 @@ impl Hydro {
                 parent: None,
                 parsed_root_id: None,
                 children: Vec::new(),
-                rendered: Vec::new(),
+                rendered: RenderedNodes::default(),
                 attrs: BTreeMap::new(),
                 traces: None,
                 bound: Vec::new(),
                 events: Vec::new(),
+                native_events: Vec::new(),
+                two_way: Vec::new(),
+                keyed_class: None,
                 on_render: Vec::new(),
                 on_cleanup: Vec::new(),
                 mount: None,
-                tree_change: Vec::new(),
-                attribute_change: Vec::new(),
+                tree_change: None,
+                attribute_change: None,
                 form_value: None,
-                checked: false,
+                checked: None,
                 selected: None,
                 prewired: false,
+                is_view: false,
+                hydrated: false,
+                island: None,
             },
         );
         node
@@ -441,10 +531,28 @@ impl Hydro {
                 captures,
                 trace_capture: None,
                 state_captures: None,
+                invalidator: None,
                 action,
             },
         );
         handler
+    }
+
+    /// A callback that returns a value: a computed getter, or a resource source or loader.
+    pub fn getter(
+        &mut self,
+        captures: impl Into<Vec<Root>>,
+        action: impl Fn(&mut Hydro, Value, &AbortSignal) -> Value + 'static,
+    ) -> Handler {
+        self.add_handler("getter", captures.into(), Action::Getter(Rc::new(action)))
+    }
+
+    fn evaluate(&mut self, getter: Handler, input: Value, signal: &AbortSignal) -> Value {
+        let Action::Getter(action) = &self.handlers[&getter].action else {
+            panic!("expected a getter");
+        };
+        let action = action.clone();
+        action(self, input, signal)
     }
 
     fn invoke(&mut self, handler: Handler, call: Call) {
@@ -453,6 +561,25 @@ impl Hydro {
         };
         let action = action.clone();
         action(self, call);
+    }
+
+    fn catch<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, Box<dyn Any + Send>> {
+        catch_unwind(AssertUnwindSafe(|| run(self)))
+    }
+
+    fn attempt(&mut self, errors: &mut Errors, run: impl FnOnce(&mut Self)) {
+        if let Err(payload) = self.catch(run) {
+            errors.push(payload);
+        }
+    }
+
+    /// Runs every handler even if an earlier one fails.
+    fn invoke_all(&mut self, handlers: impl IntoIterator<Item = Handler>) {
+        let mut errors = Vec::new();
+        for handler in handlers {
+            self.attempt(&mut errors, |hydro| hydro.invoke(handler, Call::Lifecycle));
+        }
+        report(errors);
     }
 
     fn schedule(&mut self, captures: Vec<Root>, run: impl FnOnce(&mut Hydro) + 'static) {
@@ -517,7 +644,7 @@ impl Hydro {
                 .nodes
                 .values()
                 .filter_map(|record| record.traces.as_ref())
-                .map(|traces| traces.as_slice().len())
+                .map(Vec::len)
                 .sum(),
             observers: self
                 .observer_maps
@@ -563,12 +690,17 @@ impl Hydro {
                 .flat_map(|job| (job.captures)())
                 .map(|root| ("promise reaction", root)),
         );
-        roots.extend(self.view_events.values().map(|listener| {
-            (
-                "viewElementsEventFunctions",
-                Root::Handler(listener.handler),
-            )
-        }));
+        roots.extend(
+            self.view_events
+                .iter()
+                .flat_map(HashMap::values)
+                .map(|listener| ("viewEvents", Root::Handler(listener.handler))),
+        );
+        roots.push((
+            "rendererSubscribers",
+            Root::ObserverMap(RENDERER_SUBSCRIBERS),
+        ));
+        roots.extend(self.composition.roots());
         roots
     }
 
@@ -591,6 +723,7 @@ impl Hydro {
                     edges.extend(
                         record
                             .rendered
+                            .borrow()
                             .iter()
                             .map(|child| ("fragmentToElements", Root::Node(*child))),
                     );
@@ -618,17 +751,45 @@ impl Hydro {
                             Root::Handler(event.listener.handler),
                         )
                     }));
+                    edges.extend(
+                        record
+                            .two_way
+                            .iter()
+                            .map(|binding| ("twoWayBindings", Root::Handler(binding.listener))),
+                    );
+                    edges.extend(
+                        record
+                            .keyed_class
+                            .as_ref()
+                            .map(|binding| ("keyedClasses", Root::KeyedClass(binding.class))),
+                    );
+                    edges.extend(
+                        record
+                            .island
+                            .map(|dispose| ("activeIslands", Root::Unmount(dispose))),
+                    );
                     for (name, handlers) in [
                         ("onRenderMap", &record.on_render),
                         ("onCleanupMap", &record.on_cleanup),
-                        ("treeChangeHandlers", &record.tree_change),
-                        ("attributeChangeHandlers", &record.attribute_change),
                     ] {
                         edges.extend(
                             handlers
                                 .iter()
                                 .map(|handler| (name, Root::Handler(*handler))),
                         );
+                    }
+                    for (name, handlers) in [
+                        ("treeChangeHandlers", &record.tree_change),
+                        ("attributeChangeHandlers", &record.attribute_change),
+                    ] {
+                        if let Some(handlers) = handlers {
+                            edges.extend(
+                                handlers
+                                    .borrow()
+                                    .iter()
+                                    .map(|&handler| (name, Root::Handler(handler))),
+                            );
+                        }
                     }
                     if let Some(mount) = &record.mount {
                         for (name, handlers) in [
@@ -653,17 +814,13 @@ impl Hydro {
                             .filter_map(Value::root)
                             .map(|root| ("property", root)),
                     );
-                    for (name, map) in
-                        [("reactivityMap", &record.traces), ("tmpSwap", &record.swap)]
-                    {
-                        if let Some(map) = map {
-                            edges.extend(
-                                reactive::map_roots(map)
-                                    .into_iter()
-                                    .map(|root| (name, root)),
-                            );
-                        }
-                    }
+                    edges.extend(
+                        record
+                            .traces
+                            .iter()
+                            .flat_map(|group| group.roots())
+                            .map(|root| ("reactivityMap", root)),
+                    );
                     edges.extend(
                         record
                             .bound
@@ -694,11 +851,28 @@ impl Hydro {
                 }
             }
             Root::Unmount(handle) => match self.unmounts.get(&handle) {
-                Some(UnmountRecord::Targets(nodes)) => {
+                Some(UnmountRecord::Targets(nodes, _)) => {
                     edges.extend(
                         nodes
+                            .borrow()
                             .iter()
-                            .map(|&(node, _)| ("unmount closure", Root::Node(node))),
+                            .map(|&node| ("unmount closure", Root::Node(node))),
+                    );
+                }
+                Some(UnmountRecord::Hydrated {
+                    container,
+                    roots,
+                    cleanup,
+                }) => {
+                    edges.extend(
+                        std::iter::once(container)
+                            .chain(roots)
+                            .map(|&node| ("hydration disposer", Root::Node(node))),
+                    );
+                    edges.extend(
+                        cleanup
+                            .iter()
+                            .map(|&handler| ("hydration cleanup", Root::Handler(handler))),
                     );
                 }
                 Some(UnmountRecord::Committed(handle)) => {
@@ -729,6 +903,7 @@ impl Hydro {
                             .as_ref()
                             .map(|(_, cached)| ("chainKeys cache", Root::Reactive(*cached))),
                     );
+                    edges.extend(record.owner.map(|owner| ("derived signal", owner)));
                     if let Some((subscription, _)) = record.disposer {
                         edges.push(("ternaryDisposers", Root::Subscription(subscription)));
                     }
@@ -748,9 +923,31 @@ impl Hydro {
             Root::Subscription(subscription) => {
                 if let Some(stop) = self.subscriptions.get(&subscription) {
                     match stop {
-                        reactive::Stop::Observer { map, handler, .. } => {
+                        reactive::Stop::Observer {
+                            map,
+                            bucket,
+                            handler,
+                            ..
+                        } => {
                             edges.push(("observer stop map", Root::ObserverMap(*map)));
                             edges.push(("observer stop callback", Root::Handler(*handler)));
+                            edges.extend(bucket.borrow().iter().map(|&(_, handler)| {
+                                ("observer stop set", Root::Handler(handler))
+                            }));
+                        }
+                        reactive::Stop::Dom {
+                            node,
+                            handlers,
+                            handler,
+                        } => {
+                            edges.push(("DOM stop key", Root::Node(*node)));
+                            edges.push(("DOM stop callback", Root::Handler(*handler)));
+                            edges.extend(
+                                handlers
+                                    .borrow()
+                                    .iter()
+                                    .map(|&handler| ("DOM stop set", Root::Handler(handler))),
+                            );
                         }
                         reactive::Stop::Effect(stops) => {
                             edges.extend(
@@ -762,10 +959,35 @@ impl Hydro {
                     }
                 }
             }
+            Root::Computation(id) => {
+                edges.extend(self.computations.get(&id).iter().flat_map(|it| it.edges()));
+            }
+            Root::Resource(id) => {
+                edges.extend(self.resources.get(&id).iter().flat_map(|it| it.edges()));
+            }
+            Root::KeyedClass(id) => {
+                edges.extend(self.keyed_classes.get(&id).iter().flat_map(|it| it.edges()));
+            }
+            Root::CompiledTemplate(id) => {
+                edges.extend(
+                    self.compiled_templates
+                        .get(&id)
+                        .iter()
+                        .flat_map(|it| it.edges()),
+                );
+            }
         }
         if let Some(source) = self.hydro_to_reactive.get(&root).and_then(Reactive::root) {
             edges.push(("hydroToReactive", source));
         }
+        edges.extend(
+            self.reactive_aliases
+                .get(&root)
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, signal)| signal.root())
+                .map(|source| ("reactiveAliases", source)),
+        );
         edges
     }
 
@@ -809,6 +1031,15 @@ impl Hydro {
         reached
     }
 
+    /// Mark once for a batch of weak probes, without making the probes roots.
+    pub fn count_reachable(&self, probes: &[Root], external: &[Root]) -> usize {
+        let reached = self.reachable(external);
+        probes
+            .iter()
+            .filter(|probe| reached.contains_key(probe))
+            .count()
+    }
+
     pub fn retainer_path(
         &self,
         target: Root,
@@ -836,6 +1067,8 @@ impl Hydro {
             .retain(|node, _| reached.contains_key(&Root::Node(*node)));
         self.proxies
             .retain(|proxy, _| reached.contains_key(&Root::Proxy(*proxy)));
+        self.async_updates
+            .retain(|proxy, _| self.proxies.contains_key(proxy));
         for record in self.proxies.values_mut() {
             record
                 .bound_functions
@@ -847,6 +1080,16 @@ impl Hydro {
             .retain(|signal, _| reached.contains_key(&Root::Reactive(*signal)));
         self.hydro_to_reactive
             .retain(|root, _| reached.contains_key(root));
+        self.reactive_aliases
+            .retain(|root, _| reached.contains_key(root));
+        self.computations
+            .retain(|id, _| reached.contains_key(&Root::Computation(*id)));
+        self.resources
+            .retain(|id, _| reached.contains_key(&Root::Resource(*id)));
+        self.keyed_classes
+            .retain(|id, _| reached.contains_key(&Root::KeyedClass(*id)));
+        self.compiled_templates
+            .retain(|id, _| reached.contains_key(&Root::CompiledTemplate(*id)));
         self.observer_maps
             .retain(|map, _| reached.contains_key(&Root::ObserverMap(*map)));
         self.subscriptions
@@ -904,9 +1147,12 @@ mod tests {
         hydro.unmount(unmount);
         assert!(calls.borrow().is_empty());
         hydro.flush();
-        let expected = [false, true]
+        // Unmount purges each node right after its hook, in document order.
+        let cleanup = ["root", "leading", "nested", "nested text", "trailing"];
+        let expected = order
+            .map(|(_, name)| (false, name))
             .into_iter()
-            .flat_map(|cleanup| order.map(|(_, name)| (cleanup, name)))
+            .chain(cleanup.map(|name| (true, name)))
             .collect::<Vec<_>>();
         assert_eq!(*calls.borrow(), expected);
     }
@@ -1148,6 +1394,31 @@ mod tests {
         hydro.unset(&signal);
         hydro.collect(&[]);
         assert!(!hydro.is_alive(text));
+    }
+
+    #[test]
+    fn global_schedule_resets_overrides_even_for_temporarily_detached_objects() {
+        let mut hydro = Hydro::default();
+        let owner = hydro.object([("count", 1.into())]);
+        let state = hydro.reactive(owner);
+        let count = state.at("count");
+        hydro.set_async_update(&count, true);
+        hydro.unset(&state);
+        hydro.set_global_schedule(false);
+        hydro.set(&state, owner);
+        let text = hydro.bound_text(&count);
+        let unmount = hydro.render(text, None);
+        hydro.set(&count, 2);
+        assert_eq!(hydro.text_content(text), "2");
+        hydro.set_async_update(&count, true);
+        hydro.set(&count, 3);
+        assert_eq!(hydro.text_content(text), "2");
+        hydro.flush();
+        assert_eq!(hydro.text_content(text), "3");
+        hydro.unmount(unmount);
+        hydro.unset(&state);
+        hydro.collect(&[]);
+        assert!(hydro.async_updates.is_empty());
     }
 
     #[test]
@@ -1492,6 +1763,30 @@ mod tests {
             hydro.render(incoming, Some(wrapper));
             assert_eq!(hydro.children(hydro.body), &[incoming]);
             assert!(!hydro.is_connected(inner));
+        }
+    }
+
+    #[test]
+    fn replacing_a_parent_with_its_child_does_not_dispose_the_childs_descendants() {
+        for staged in [false, true] {
+            let mut hydro = Hydro::default();
+            hydro.set_global_schedule(false);
+            hydro.insert_before_diffing = staged;
+            let leaf = hydro.element("b");
+            let released = Rc::new(Cell::new(0));
+            let cleanup = hydro.handler("cleanup", [], {
+                let released = released.clone();
+                move |_, _| released.set(released.get() + 1)
+            });
+            hydro.on_cleanup(leaf, cleanup);
+            let child = hydro.h("section", &[], &[leaf.into()]);
+            let parent = hydro.h("div", &[], &[child.into()]);
+            hydro.render(parent, None);
+            let unmount = hydro.render(child, Some(parent));
+            assert_eq!(hydro.children(child), &[leaf]);
+            assert_eq!(released.get(), 0);
+            hydro.unmount(unmount);
+            assert_eq!(released.get(), 1);
         }
     }
 
@@ -1880,7 +2175,7 @@ mod tests {
     }
 
     #[test]
-    fn root_replacement_does_not_take_an_association_owned_by_another_slot() {
+    fn root_replacement_takes_its_own_association_and_leaves_the_alias() {
         let mut hydro = Hydro::default();
         let shared = hydro.object([("label", "before".into())]);
         let replaced = hydro.reactive(shared);
@@ -1888,7 +2183,7 @@ mod tests {
         hydro.set_object(&replaced, [("label", "after".into())]);
 
         let replacement = hydro.get_value(&replaced).root().unwrap();
-        assert!(!hydro.hydro_to_reactive.contains_key(&replacement));
+        assert_eq!(hydro.hydro_to_reactive.get(&replacement), Some(&replaced));
         assert_eq!(
             hydro.hydro_to_reactive.get(&Root::Proxy(shared)),
             Some(&associated)

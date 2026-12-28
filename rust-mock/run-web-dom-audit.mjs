@@ -48,6 +48,13 @@ const assets = new Map([
       await readFile(new URL("../dist/library.js", import.meta.url)),
     ],
   ],
+  [
+    "/reactivity.js",
+    [
+      "text/javascript",
+      await readFile(new URL("../dist/reactivity.js", import.meta.url)),
+    ],
+  ],
 ]);
 if (tablePerf) {
   assets.set("/benchmark.perf.js", [

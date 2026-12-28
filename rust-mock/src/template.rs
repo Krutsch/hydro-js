@@ -1,4 +1,4 @@
-use super::{dom::boolean_attribute, reactive::Trace, *};
+use super::{dom::attribute_only, *};
 use html5ever::{
     QualName, TokenizerResult, ns, parse_fragment,
     tendril::TendrilSink,
@@ -17,6 +17,13 @@ pub enum Slot {
     Reactive(Reactive),
     Children(Vec<Slot>),
     Attributes(Vec<(String, Slot)>),
+    Class(KeyedClassBinding),
+}
+
+impl From<KeyedClassBinding> for Slot {
+    fn from(binding: KeyedClassBinding) -> Self {
+        Self::Class(binding)
+    }
 }
 
 impl<T: Into<Value>> From<T> for Slot {
@@ -35,7 +42,56 @@ impl From<&Reactive> for Slot {
 struct Part {
     path: Vec<usize>,
     attribute: Option<String>,
-    pattern: String,
+    markers: Vec<usize>,
+    /// Static text around the markers.
+    strings: Vec<String>,
+}
+
+impl Part {
+    fn parse(path: &[usize], attribute: Option<&String>, value: &str) -> Option<Self> {
+        let (mut markers, mut strings) = (Vec::new(), Vec::new());
+        let mut rest = value;
+        while let Some((range, index)) = compiled_marker(rest) {
+            markers.push(index);
+            strings.push(rest[..range.start].into());
+            rest = &rest[range.end..];
+        }
+        strings.push(rest.into());
+        (!markers.is_empty()).then(|| Self {
+            path: path.to_vec(),
+            attribute: attribute.cloned(),
+            markers,
+            strings,
+        })
+    }
+
+    fn whole(&self) -> bool {
+        self.markers.len() == 1 && self.strings.iter().all(String::is_empty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CompiledTemplate(usize);
+
+type CompiledSetup = Rc<dyn Fn(&mut Hydro, Node, &[Slot])>;
+
+pub(super) struct CompiledTemplateRecord {
+    markup: String,
+    captures: Vec<Root>,
+    setup: CompiledSetup,
+    prototype: Option<Node>,
+}
+
+impl CompiledTemplateRecord {
+    pub(super) fn edges(&self) -> impl Iterator<Item = (&'static str, Root)> + '_ {
+        self.captures
+            .iter()
+            .map(|&root| ("compiled setup capture", root))
+            .chain(
+                self.prototype
+                    .map(|node| ("compiled prototype", Root::Node(node))),
+            )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,7 +248,7 @@ impl Hydro {
                 cache = CacheMode::PlainValues;
             }
         }
-        if cache == CacheMode::PlainValues && prefix.contains("__hydro")
+        if prefix.contains("__hydro")
             || prefix.split('<').skip(1).any(|tag| {
                 let tag = tag.strip_prefix('/').unwrap_or(tag);
                 DOCUMENT_TAGS.iter().any(|(name, _)| {
@@ -268,10 +324,7 @@ impl Hydro {
             .collect::<Vec<_>>();
         let markup = interleave(&segments, &values);
         let fragment = self.parse_html(&markup, options.policy);
-        if self.view_elements {
-            self.view_events.extend(interpolations.events);
-            return self.html_result(fragment);
-        }
+        let deferred = options.reactivity != Some(true) && self.view_events.is_some();
         for placeholder in self.elements(fragment) {
             if let Some(index) = self
                 .attribute(placeholder, "id")
@@ -282,15 +335,19 @@ impl Hydro {
                 self.replace_raw(node, placeholder);
             }
         }
-        if options.reactivity.unwrap_or(self.should_set_reactivity) {
-            self.wire_tree(fragment, &interpolations.events);
-            if let &[child] = self.children(fragment)
-                && matches!(self.nodes[&child].kind, NodeKind::Text(_))
-            {
-                self.wire_text(child);
-            }
+        let events = interpolations.events;
+        if deferred {
+            self.view_events.as_mut().unwrap().extend(events);
+        } else if options.reactivity == Some(true) {
+            self.wire_new_rows(&[fragment], &events);
+        } else if options.reactivity.unwrap_or(self.should_set_reactivity) {
+            self.set_reactivity_with_events(fragment, &events);
         }
-        self.html_result(fragment)
+        let result = self.html_result(fragment);
+        if options.reactivity == Some(true) {
+            self.nodes.get_mut(&result).unwrap().prewired = true;
+        }
+        result
     }
 
     fn cached_html(&mut self, site: Template, slots: &[Slot]) -> Option<Node> {
@@ -305,12 +362,10 @@ impl Hydro {
             if self.templates[&site].cache == CacheMode::PlainValues {
                 let mut found = vec![false; slots.len()];
                 for part in &parts {
-                    let mut rest = part.pattern.as_str();
-                    while let Some((range, index)) = compiled_marker(rest) {
+                    for &index in &part.markers {
                         if let Some(found) = found.get_mut(index) {
                             *found = true;
                         }
-                        rest = &rest[range.end..];
                     }
                 }
                 if found.contains(&false) {
@@ -330,41 +385,55 @@ impl Hydro {
                     .fold(fragment, |node, &index| self.children(node)[index])
             })
             .collect::<Vec<_>>();
-        let mut values = Interpolations::default();
+        let undefined = Slot::Value(Value::Undefined);
+        let slot = |index: usize| slots.get(index).unwrap_or(&undefined);
         let mut select_bindings = Vec::new();
         for (part, node) in parts.iter().zip(targets) {
-            if let Some(attribute) = &part.attribute
-                && attribute.starts_with("on")
-                && let Some((range, index)) = compiled_marker(&part.pattern)
-                && compiled_marker(&part.pattern[range.end..]).is_none()
-                && let Some(Slot::Value(value)) = slots.get(index)
-                && value.listener().is_some()
+            let first = slot(part.markers[0]);
+            let attribute = part.attribute.as_deref();
+            if part.whole()
+                && let Slot::Reactive(path) = first
+                && self.wire_reactive_value(node, path, attribute, false)
             {
-                self.apply_attribute(node, attribute, value, &Value::Undefined);
                 continue;
             }
-            let mut value = String::new();
-            let mut rest = part.pattern.as_str();
-            while let Some((range, index)) = compiled_marker(rest) {
-                value.push_str(&rest[..range.start]);
-                if let Some(slot) = slots.get(index) {
-                    match slot {
-                        Slot::Value(value_slot) => value.push_str(&self.stringify(value_slot)),
-                        _ => value.push_str(&self.slot_markup(slot, &mut values)),
-                    }
-                } else {
-                    value.push_str(&rest[range.clone()]);
-                }
-                rest = &rest[range.end..];
+            if part.markers.len() == 1
+                && let Some(attribute) = attribute.filter(|name| name.starts_with("on"))
+                && let Slot::Value(value) = first
+                && value.listener().is_some()
+            {
+                self.bind_event(node, attribute, value, &Value::Undefined, true);
+                continue;
             }
-            value.push_str(rest);
-            if let Some(attribute) = &part.attribute {
-                if !self.wire_or_defer_attribute(node, attribute, &value, &mut select_bindings) {
-                    self.apply_attribute(node, attribute, &value.into(), &Value::Undefined);
+            let mut value = part.strings[0].clone();
+            for (&index, text) in part.markers.iter().zip(&part.strings[1..]) {
+                match slot(index) {
+                    Slot::Reactive(path) => value.push_str(&self.marker(path)),
+                    Slot::Value(slot) => value.push_str(&self.stringify(slot)),
+                    _ => unreachable!("structured slots are never cached"),
                 }
-            } else {
-                self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(value);
-                self.wire_text(node);
+                value.push_str(text);
+            }
+            let reactive = part
+                .markers
+                .iter()
+                .any(|&index| matches!(slot(index), Slot::Reactive(_)));
+            match attribute {
+                None => {
+                    self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(value);
+                    if reactive {
+                        self.wire_text(node);
+                    }
+                }
+                Some("two-way") if reactive && self.is_select(node) => {
+                    select_bindings.push((node, value));
+                }
+                Some(attribute) if reactive => {
+                    self.wire_attribute(node, attribute, &value, false);
+                }
+                Some(attribute) => {
+                    self.write_attribute(node, attribute, &value.into());
+                }
             }
         }
         self.wire_select_bindings(select_bindings);
@@ -375,23 +444,11 @@ impl Hydro {
 
     fn compile(&self, node: Node, path: &mut Vec<usize>, parts: &mut Vec<Part>) {
         let record = &self.nodes[&node];
-        if let NodeKind::Text(text) = &record.kind
-            && compiled_marker(text).is_some()
-        {
-            parts.push(Part {
-                path: path.clone(),
-                attribute: None,
-                pattern: text.clone(),
-            });
+        if let NodeKind::Text(text) = &record.kind {
+            parts.extend(Part::parse(path, None, text));
         }
         for (name, value) in &record.attrs {
-            if compiled_marker(value).is_some() {
-                parts.push(Part {
-                    path: path.clone(),
-                    attribute: Some(name.clone()),
-                    pattern: value.clone(),
-                });
-            }
+            parts.extend(Part::parse(path, Some(name), value));
         }
         for (index, &child) in record.children.iter().enumerate() {
             path.push(index);
@@ -450,6 +507,13 @@ impl Hydro {
                 pending.events.insert(marker.clone(), listener);
                 marker
             }
+            Slot::Value(value) if value.is_nullish() => String::new(),
+            Slot::Value(Value::Object(proxy)) if let Some(items) = self.array_values(*proxy) => {
+                items
+                    .into_iter()
+                    .map(|item| self.slot_markup(&item.into(), pending))
+                    .collect()
+            }
             Slot::Value(Value::Object(proxy)) => self.proxies[proxy]
                 .values
                 .clone()
@@ -469,6 +533,7 @@ impl Hydro {
                 .map(|(name, slot)| format!(r#"{name}="{}""#, self.slot_markup(slot, pending)))
                 .collect::<Vec<_>>()
                 .join(" "),
+            Slot::Class(_) => panic!("keyedClass() works in h() and compiled templates only"),
         }
     }
 
@@ -489,15 +554,13 @@ impl Hydro {
             _ => "template",
         };
         let use_document_tag_tokens = policy.is_none()
-            && !self.view_elements
             && ["<html", "<head", "<body"].into_iter().any(|prefix| {
                 markup.match_indices(prefix).any(|(start, _)| {
                     markup[start + prefix.len()..]
                         .starts_with(|ch: char| ch == '>' || ch.is_whitespace())
                 })
             });
-        let restore_document_tags =
-            !self.view_elements && (use_document_tag_tokens || policy.is_some());
+        let restore_document_tags = use_document_tag_tokens || policy.is_some();
         let transformed;
         let markup = if let Some(policy) = policy {
             transformed = policy(&stage_document_tags(markup));
@@ -599,33 +662,33 @@ impl Hydro {
     }
 
     fn h_node(&mut self, node: Node, props: &[(&str, Slot)], children: &[Slot]) -> Node {
-        let mut prewired = self.view_elements;
+        let in_view = self.view_events.is_some();
+        let mut prewired = in_view;
         let mut needs_scan = false;
         for (key, slot) in props {
-            if self.view_elements && (*key == "bind" || matches!(slot, Slot::Reactive(_))) {
+            let property = self.has_element_property(node, key);
+            if in_view && (*key == "bind" || matches!(slot, Slot::Reactive(_))) {
                 if let Slot::Reactive(path) = slot
-                    && self.wire_view_prop(node, key, path)
+                    && (*key == "bind"
+                        || *key != "two-way" && !property && !super::dom::boolean_attribute(key))
+                    && self.wire_reactive_value(node, path, Some(key), false)
                 {
                     continue;
                 }
                 prewired = false;
-            } else if !self.view_elements && !needs_scan {
+            } else if !in_view && !needs_scan {
                 needs_scan = matches!(*key, "bind" | "two-way") || self.contains_reactive(slot);
             }
-            let property = self.has_element_property(node, key) && !boolean_attribute(key);
+            let property = property && !attribute_only(key);
             match slot {
+                Slot::Class(binding) if *key == "class" => self.bind_keyed_class(node, binding),
                 Slot::Value(value) => {
-                    if property {
+                    if property && key.starts_with("on") {
+                        self.set_native_event(node, key, value);
+                    } else if property {
                         self.set_dom_property(node, key, value);
-                    } else if value.listener().is_some() {
-                        self.apply_attribute(
-                            node,
-                            key,
-                            &self.stringify(value).into(),
-                            &Value::Undefined,
-                        );
                     } else {
-                        self.apply_attribute(node, key, value, &Value::Undefined);
+                        self.write_attribute(node, key, value);
                     }
                 }
                 Slot::Reactive(path) => {
@@ -642,7 +705,7 @@ impl Hydro {
         for child in children {
             self.h_child(node, child, &mut prewired, &mut needs_scan);
         }
-        if !self.view_elements {
+        if !in_view {
             if needs_scan {
                 self.set_reactivity(node);
             }
@@ -655,37 +718,32 @@ impl Hydro {
     }
 
     fn h_child(&mut self, parent: Node, child: &Slot, prewired: &mut bool, needs_scan: &mut bool) {
+        let in_view = self.view_events.is_some();
         let node = match child {
             Slot::Value(Value::Node(node)) => {
-                if self.view_elements {
+                if in_view {
                     *prewired &= self.nodes[node].prewired;
-                } else if !*needs_scan {
-                    *needs_scan = !self.nodes[node].prewired;
+                } else {
+                    *needs_scan |= !self.nodes[node].prewired;
                 }
                 *node
             }
             Slot::Value(value) => {
-                if !self.view_elements && !*needs_scan {
+                if !in_view && !*needs_scan {
                     *needs_scan = self.contains_reactive(child);
                 }
                 self.text(&self.stringify(value))
             }
             Slot::Reactive(path) => {
-                if self.view_elements {
-                    let (owner, key) = self.reactive_parent(path);
-                    let value = self.get_key(owner, &key);
-                    if !matches!(value, Value::Node(_)) {
-                        let text = self.initial_text_value(&value);
-                        let node = self.text(&text);
-                        self.append(parent, node);
-                        self.set_trace(node, owner, &key, None, 0, text.len());
-                        return;
+                let node = self.text(&self.marker(path));
+                if in_view {
+                    if !self.wire_reactive_value(node, path, None, false) {
+                        *prewired = false;
                     }
-                    *prewired = false;
                 } else {
                     *needs_scan = true;
                 }
-                self.text(&self.marker(path))
+                node
             }
             Slot::Children(children) => {
                 for child in children {
@@ -693,7 +751,7 @@ impl Hydro {
                 }
                 return;
             }
-            Slot::Attributes(_) => panic!("attribute spread is not an h() child"),
+            Slot::Attributes(_) | Slot::Class(_) => panic!("expected an h() child"),
         };
         self.append(parent, node);
     }
@@ -708,17 +766,29 @@ impl Hydro {
         }
     }
 
-    fn wire_view_prop(&mut self, node: Node, attribute: &str, path: &Reactive) -> bool {
-        if attribute != "bind"
-            && (attribute == "two-way"
-                || boolean_attribute(attribute)
-                || self.has_element_property(node, attribute))
+    /// Wires a slot that is exactly one reactive value. Returns false when the
+    /// value needs the marker path.
+    fn wire_reactive_value(
+        &mut self,
+        node: Node,
+        path: &Reactive,
+        attribute: Option<&str>,
+        compiled: bool,
+    ) -> bool {
+        let (owner, key) = self.reactive_parent(path);
+        let value = self.get_key(owner, &key);
+        if matches!(value, Value::Node(_))
+            || matches!(&value, Value::String(text) if contains_marker(text, self.server_side))
         {
             return false;
         }
-        let (owner, key) = self.reactive_parent(path);
-        let value = self.get_key(owner, &key);
+        let Some(attribute) = attribute else {
+            self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(self.text_of(&value));
+            self.set_trace(node, &path.0, owner, None, 0, None, false);
+            return true;
+        };
         if attribute == "bind" {
+            self.nodes.get_mut(&node).unwrap().attrs.remove(attribute);
             self.bind(
                 node,
                 if let Value::Object(proxy) = value {
@@ -729,17 +799,149 @@ impl Hydro {
             );
             return true;
         }
-        if !matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_)) {
+        if attribute == "two-way"
+            || !matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_))
+        {
             return false;
         }
-        let applied = self.apply_attribute(node, attribute, &value, &Value::Undefined);
-        let end = if applied {
-            self.stringify(&value).len()
-        } else {
-            0
-        };
-        self.set_trace(node, owner, &key, Some(attribute), 0, end);
+        let end = self.attribute_length(node, attribute, &value);
+        self.set_trace(
+            node,
+            &path.0,
+            owner,
+            Some(attribute),
+            0,
+            Some(end),
+            compiled,
+        );
         true
+    }
+
+    /// The generated-code entry point. `setup` receives a clone of the markup's root.
+    pub fn compiled_template(
+        &mut self,
+        markup: &str,
+        captures: impl Into<Vec<Root>>,
+        setup: impl Fn(&mut Self, Node, &[Slot]) + 'static,
+    ) -> CompiledTemplate {
+        let template = CompiledTemplate(self.id());
+        self.compiled_templates.insert(
+            template,
+            CompiledTemplateRecord {
+                markup: markup.into(),
+                captures: captures.into(),
+                setup: Rc::new(setup),
+                prototype: None,
+            },
+        );
+        template
+    }
+
+    pub fn instantiate(&mut self, template: CompiledTemplate, values: &[Slot]) -> Node {
+        let record = &self.compiled_templates[&template];
+        let setup = record.setup.clone();
+        let prototype = if let Some(prototype) = record.prototype {
+            prototype
+        } else {
+            let markup = record.markup.clone();
+            let fragment = self.parse_html(&markup, None);
+            let &[root] = self.children(fragment) else {
+                panic!("a compiled template must have one element root");
+            };
+            assert!(matches!(self.nodes[&root].kind, NodeKind::Element(_)));
+            self.compiled_templates
+                .get_mut(&template)
+                .unwrap()
+                .prototype = Some(root);
+            root
+        };
+        let root = self.clone_dom(prototype);
+        let outer = self.compiled_selects.replace(Vec::new());
+        let result = self.catch(|hydro| setup(hydro, root, values));
+        let selects = std::mem::replace(&mut self.compiled_selects, outer).unwrap();
+        let result = result.and_then(|()| self.catch(|hydro| hydro.wire_select_bindings(selects)));
+        if let Err(payload) = result {
+            let mut errors = vec![payload];
+            self.purge_subtree_with(root, Some(&mut errors), &mut Vec::new(), true);
+            report(errors);
+        }
+        self.nodes.get_mut(&root).unwrap().prewired = true;
+        root
+    }
+
+    pub fn bind_compiled_value(&mut self, node: Node, slot: &Slot, attribute: Option<&str>) {
+        match (slot, attribute) {
+            (Slot::Class(binding), Some("class")) => self.bind_keyed_class(node, binding),
+            (slot, Some(name))
+                if name
+                    .get(..2)
+                    .is_some_and(|on| on.eq_ignore_ascii_case("on")) =>
+            {
+                let Slot::Value(value @ (Value::Function(_) | Value::Null | Value::Undefined)) =
+                    slot
+                else {
+                    panic!("compiled event props require non-reactive functions or nullish values");
+                };
+                assert!(
+                    self.has_element_property(node, name),
+                    "unknown compiled event property {name}"
+                );
+                self.set_native_event(node, name, value);
+            }
+            (Slot::Reactive(path), attribute) => {
+                let marker = self.marker(path);
+                if attribute == Some("two-way")
+                    && self.is_select(node)
+                    && let Some(selects) = &mut self.compiled_selects
+                {
+                    selects.push((node, marker));
+                    return;
+                }
+                let compiled = attribute.is_some_and(|name| !matches!(name, "bind" | "two-way"));
+                if self.wire_reactive_value(node, path, attribute, compiled) {
+                    return;
+                }
+                if let Some(attribute) = attribute {
+                    self.wire_attribute(node, attribute, &marker, compiled);
+                } else {
+                    self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(marker);
+                    self.wire_text(node);
+                }
+            }
+            (Slot::Value(value), None) => {
+                assert!(
+                    !value.is_object() && !matches!(value, Value::Function(_)),
+                    "compiled text bindings require primitives or reactive values"
+                );
+                self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(self.stringify(value));
+            }
+            (Slot::Value(value), Some(name)) => {
+                assert_ne!(
+                    name, "bind",
+                    "a compiled bind prop requires a reactive value"
+                );
+                if self.has_element_property(node, name) && !attribute_only(name) {
+                    self.set_dom_property(node, name, value);
+                } else {
+                    self.write_attribute(node, name, value);
+                }
+            }
+            _ => panic!("expected a value for a compiled binding"),
+        }
+    }
+
+    pub(super) fn wire_new_rows(&mut self, rows: &[Node], events: &HashMap<String, Listener>) {
+        for &row in rows {
+            if self.nodes[&row].kind == NodeKind::Fragment {
+                let mut child = self.children(row).first().copied();
+                while let Some(node) = child {
+                    self.set_reactivity_with_events(node, events);
+                    child = self.next_sibling(node);
+                }
+            } else {
+                self.set_reactivity_with_events(row, events);
+            }
+        }
     }
 
     pub fn set_reactivity(&mut self, root: Node) {
@@ -758,47 +960,55 @@ impl Hydro {
         }
     }
 
+    /// Walks live links, so it reaches nodes inserted while wiring.
     fn wire_tree(&mut self, root: Node, events: &HashMap<String, Listener>) {
         let mut select_bindings = Vec::new();
-        for node in self.elements(root) {
-            for (key, value) in self.nodes[&node].attrs.clone() {
-                if key.starts_with("on")
-                    && let Some(listener) = events.get(&value)
-                {
-                    self.apply_attribute(node, &key, &Value::Event(*listener), &Value::Undefined);
-                } else {
-                    let value = if value.is_empty() { &key } else { &value };
-                    self.wire_or_defer_attribute(node, &key, value, &mut select_bindings);
+        let mut current = Some(root);
+        while let Some(mut node) = current {
+            let parent = self.parent(node).filter(|_| node != root);
+            let following = parent.and_then(|_| self.next_sibling(node));
+            let mut next = None;
+            match self.nodes[&node].kind {
+                NodeKind::Element(_) => {
+                    for (key, value) in self.nodes[&node].attrs.clone() {
+                        if key.starts_with("on")
+                            && let Some(&listener) = events.get(&value)
+                        {
+                            let value = Value::Event(listener);
+                            self.bind_event(node, &key, &value, &Value::Undefined, true);
+                        } else if key == "two-way" && self.is_select(node) {
+                            select_bindings.push((node, value));
+                        } else {
+                            self.wire_attribute(node, &key, &value, false);
+                        }
+                    }
+                    next = self.children(node).first().copied();
                 }
+                NodeKind::Fragment => next = self.children(node).first().copied(),
+                NodeKind::Text(_) => self.wire_text(node),
+                NodeKind::Comment(_) => {}
             }
-            for child in self.children(node).to_vec() {
-                self.wire_text(child);
+            if let Some(parent) = parent
+                && self.parent(node) != Some(parent)
+            {
+                node = parent;
+                next = following;
             }
+            while next.is_none() && node != root {
+                next = self.next_sibling(node);
+                let Some(parent) = self.parent(node) else {
+                    break;
+                };
+                node = parent;
+            }
+            current = next;
         }
         self.wire_select_bindings(select_bindings);
     }
 
-    fn wire_or_defer_attribute(
-        &mut self,
-        node: Node,
-        attribute: &str,
-        value: &str,
-        select_bindings: &mut Vec<(Node, String)>,
-    ) -> bool {
-        if attribute == "two-way"
-            && self.is_select(node)
-            && contains_marker(value, self.server_side)
-        {
-            select_bindings.push((node, value.into()));
-            true
-        } else {
-            self.wire_attribute(node, attribute, value)
-        }
-    }
-
     fn wire_select_bindings(&mut self, select_bindings: Vec<(Node, String)>) {
         for (node, value) in select_bindings {
-            self.wire_attribute(node, "two-way", &value);
+            self.wire_attribute(node, "two-way", &value, false);
         }
     }
 
@@ -819,45 +1029,45 @@ impl Hydro {
             let (owner, key) = self.reactive_parent(&path);
             let value = self.get_key(owner, &key);
             let start = range.start;
-            let end = start + self.stringify(&value).len();
-            if let Value::Node(value) = value {
+            if let Value::Node(inserted) = value {
                 text.replace_range(range, "");
                 self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(text);
                 if let Some(parent) = self.parent(node) {
-                    let before = self
-                        .children(parent)
-                        .iter()
-                        .skip_while(|child| **child != node)
-                        .nth(1)
-                        .copied();
-                    self.insert_before(parent, value, before);
-                    self.notify_tree_change(parent);
+                    let before = self.next_sibling(node);
+                    self.insert_before(parent, inserted, before);
+                    self.notify_tree_change(parent, None);
                 }
-                self.set_trace(value, owner, &key, None, start, end);
+                let end = start + self.stringify(&value).len();
+                self.set_trace(inserted, &path.0, owner, None, start, Some(end), false);
                 return;
             }
-            let replacement = self.initial_text_value(&value);
+            let replacement = self.text_of(&value);
             if text[range.clone()] == replacement {
                 return;
             }
             text.replace_range(range, &replacement);
             self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(text.clone());
-            self.set_trace(node, owner, &key, None, start, end);
+            let end = start + replacement.len();
+            self.set_trace(node, &path.0, owner, None, start, Some(end), false);
         }
     }
 
-    fn wire_attribute(&mut self, node: Node, attribute: &str, value: &str) -> bool {
+    fn wire_attribute(&mut self, node: Node, attribute: &str, value: &str, compiled: bool) {
         let mut text = value.to_owned();
-        let mut wired = false;
-        while let Some((range, path)) = reactive_marker(&text, self.server_side) {
-            wired = true;
-            let (owner, key) = self.reactive_parent(&path);
-            let value = self.get_key(owner, &key);
-            let start = range.start;
-            let printed = self.stringify(&value);
-            if attribute == &text[range.clone()] {
+        if text.is_empty() {
+            text = attribute.into();
+            if reactive_marker(&text, self.server_side).is_some_and(|(range, _)| range.start == 0) {
                 self.nodes.get_mut(&node).unwrap().attrs.remove(attribute);
             }
+        }
+        while let Some((range, path)) = reactive_marker(&text, self.server_side) {
+            let (owner, key) = self.reactive_parent(&path);
+            let mut value = self.get_key(owner, &key);
+            if compiled && (value.is_object() || matches!(value, Value::Function(_))) {
+                value = Value::Null;
+            }
+            let start = range.start;
+            let mut end = start;
             if attribute == "bind" {
                 text.replace_range(range, "");
                 self.nodes.get_mut(&node).unwrap().attrs.remove(attribute);
@@ -873,64 +1083,85 @@ impl Hydro {
             }
             if attribute == "two-way" {
                 text.replace_range(range, "");
+                self.nodes.get_mut(&node).unwrap().attrs.remove(attribute);
+                let field = self.is_form_field(node);
+                if field {
+                    self.write_two_way(node, &value, true);
+                }
                 let trace = self.set_trace(
                     node,
+                    &path.0,
                     owner,
-                    &key,
                     Some(attribute),
                     start,
-                    start + printed.len(),
+                    Some(end),
+                    false,
                 );
-                self.bind_two_way(node, trace, &value);
-                self.nodes.get_mut(&node).unwrap().attrs.remove(attribute);
+                if field {
+                    self.bind_two_way(node, trace);
+                }
                 continue;
+            }
+            if value.listener().is_some() {
+                text.replace_range(range, "");
+                self.bind_event(node, attribute, &value, &Value::Undefined, true);
             } else if let Value::Object(proxy) = value {
                 text.replace_range(range, "");
-                for (key, value) in self.proxies[&proxy].values.clone() {
-                    let applied = self.apply_attribute(node, &key, &value, &Value::Undefined);
-                    let end = start
-                        + if applied {
-                            self.stringify(&value).len()
-                        } else {
-                            0
-                        };
-                    self.set_trace(node, proxy, &key, Some(&key), start, end);
+                let names: Vec<_> = self.proxies[&proxy].values.keys().cloned().collect();
+                for name in names {
+                    let value = self.read(proxy, &name);
+                    let mut path = path.0.clone();
+                    let end = if value.listener().is_some() {
+                        self.bind_event(node, &name, &value, &Value::Undefined, false);
+                        // A new object may add keys, so an event also follows the whole object.
+                        path.push(path.last().unwrap().clone());
+                        self.set_trace(node, &path, proxy, Some(&name), start, Some(start), false);
+                        path.pop();
+                        start
+                    } else {
+                        start + self.attribute_length(node, &name, &value)
+                    };
+                    path.push(name.clone());
+                    self.set_trace(node, &path, proxy, Some(&name), start, Some(end), false);
                 }
                 continue;
-            } else if value.listener().is_some() {
-                text.replace_range(range, "");
-                self.apply_attribute(node, attribute, &value, &Value::Undefined);
             } else {
+                let printed = self.stringify(&value);
                 if text[range.clone()] == printed {
-                    return wired;
+                    return;
                 }
-                text.replace_range(range, &printed);
-                let rendered = if text == printed {
+                let mut written = text.clone();
+                written.replace_range(range.clone(), &printed);
+                let rendered = if written == printed {
                     value
                 } else {
-                    text.clone().into()
+                    written.clone().into()
                 };
-                self.apply_attribute(node, attribute, &rendered, &Value::Undefined);
+                if self.write_attribute(node, attribute, &rendered) {
+                    text = written;
+                    if !super::dom::is_boolean(attribute, &rendered) {
+                        end += printed.len();
+                    }
+                } else {
+                    text.replace_range(range, "");
+                }
             }
             self.set_trace(
                 node,
+                &path.0,
                 owner,
-                &key,
                 Some(attribute),
                 start,
-                start + printed.len(),
+                Some(end),
+                compiled,
             );
         }
-        wired
     }
 
-    fn bind_two_way(&mut self, node: Node, trace: Trace, value: &Value) {
+    fn bind_two_way(&mut self, node: Node, trace: reactive::Trace) {
         let NodeKind::Element(tag) = &self.nodes[&node].kind else {
-            return;
+            unreachable!()
         };
-        if !matches!(tag.as_str(), "select" | "input" | "textarea") {
-            return;
-        }
         let kind = self.attribute(node, "type");
         let checked = tag == "input" && kind == Some("checkbox");
         let event =
@@ -939,41 +1170,63 @@ impl Hydro {
             } else {
                 "change"
             };
-        self.write_two_way(node, value, true);
-        let listener = self.handler("two-way listener", [Root::Node(node)], {
-            let trace = trace.clone();
-            move |hydro, call| {
-                if let Call::Event { .. } = call {
-                    let (owner, key) = {
-                        let trace = trace.borrow();
-                        (trace.owner, trace.key.clone())
-                    };
-                    if hydro.is_multiple_select(node) {
-                        let values: Vec<_> = hydro.selected_option_values(node).collect();
-                        hydro.set_array_key(owner, &key, values);
-                    } else {
-                        let value: Value = if checked {
-                            hydro.checked(node).into()
-                        } else if hydro.is_select(node) {
-                            hydro
-                                .selected_option_values(node)
-                                .next()
-                                .unwrap_or_else(|| "".into())
-                        } else {
-                            hydro.input_value(node).into()
-                        };
-                        hydro.set_key(owner, &key, value);
-                    }
+        // Hydration moves the binding to another node.
+        let target = Rc::new(Cell::new(node));
+        let listener = self.handler("two-way listener", [], {
+            let (trace, target) = (trace.clone(), target.clone());
+            move |hydro, _| {
+                let node = target.get();
+                let bound = hydro.nodes[&node]
+                    .traces
+                    .iter()
+                    .flatten()
+                    .any(|current| Rc::ptr_eq(current, &trace));
+                if !bound {
+                    return;
                 }
+                let (owner, key) = {
+                    let trace = trace.borrow();
+                    (trace.owner, trace.key.clone())
+                };
+                if hydro.is_multiple_select(node) {
+                    let values: Vec<_> = hydro.selected_option_values(node).collect();
+                    hydro.set_array_key(owner, &key, values);
+                    return;
+                }
+                let value: Value = if checked {
+                    hydro.checked(node).into()
+                } else if hydro.is_select(node) {
+                    let selected = hydro.selected_option_values(node).next();
+                    selected.unwrap_or_else(|| "".into())
+                } else {
+                    hydro.input_value(node).into()
+                };
+                hydro.set_key(owner, &key, value);
             }
         });
+        let cleanup = self.handler("remove two-way listener", [Root::Handler(listener)], {
+            let target = target.clone();
+            move |hydro, _| {
+                let node = target.get();
+                hydro.unlisten_direct(node, event, listener);
+                hydro.nodes.get_mut(&node).unwrap().two_way.clear();
+            }
+        });
+        for handler in [listener, cleanup] {
+            let target = target.clone();
+            let record = self.handlers.get_mut(&handler).unwrap();
+            record.state_captures = Some(Box::new(move || vec![Root::Node(target.get())]));
+        }
         self.handlers.get_mut(&listener).unwrap().trace_capture = Some(trace);
         self.listen_direct(node, event, listener);
-        let cleanup = self.handler(
-            "remove two-way listener",
-            [Root::Node(node), Root::Handler(listener)],
-            move |hydro, _| hydro.unlisten_direct(node, event, listener),
-        );
+        self.nodes
+            .get_mut(&node)
+            .unwrap()
+            .two_way
+            .push(TwoWayBinding {
+                listener,
+                node: target,
+            });
         self.on_cleanup(node, cleanup);
     }
 }

@@ -10,13 +10,17 @@ enum Reaction {
         promise: Promise,
     },
     Adopt(Promise),
+    Settle(Root, SettleAction),
 }
+
+type SettleAction = Box<dyn FnOnce(&mut Hydro, Settlement)>;
 
 impl Reaction {
     fn root(&self) -> Root {
         match self {
             Self::Assign { owner, .. } => Root::Proxy(*owner),
             Self::Adopt(promise) => Root::Promise(*promise),
+            Self::Settle(owner, _) => *owner,
         }
     }
 }
@@ -32,6 +36,16 @@ enum State {
 pub(super) struct PromiseRecord {
     state: State,
     reactions: Vec<Reaction>,
+    replaced: Vec<Replaced>,
+}
+
+/// An object that a pending promise replaced; its result takes over the bindings.
+pub(super) struct Replaced {
+    pub owner: Proxy,
+    pub key: String,
+    pub object: Proxy,
+    pub source: Option<Reactive>,
+    pub primary: bool,
 }
 
 impl From<Promise> for Value {
@@ -54,6 +68,12 @@ impl PromiseRecord {
                     .iter()
                     .map(|reaction| ("promise continuation", reaction.root())),
             )
+            .chain(self.replaced.iter().flat_map(|replaced| {
+                [Root::Proxy(replaced.owner), Root::Proxy(replaced.object)]
+                    .into_iter()
+                    .chain(replaced.source.as_ref().and_then(Reactive::root))
+                    .map(|root| ("pendingObjects", root))
+            }))
     }
 }
 
@@ -65,9 +85,34 @@ impl Hydro {
             PromiseRecord {
                 state: State::Pending,
                 reactions: Vec::new(),
+                replaced: Vec::new(),
             },
         );
         promise
+    }
+
+    pub(super) fn record_replaced(&mut self, promise: Promise, replaced: Replaced) {
+        let record = self.promises.get_mut(&promise).unwrap();
+        record.replaced.push(replaced);
+    }
+
+    pub(super) fn take_replaced(
+        &mut self,
+        promise: Promise,
+        owner: Proxy,
+        key: &str,
+    ) -> Option<Replaced> {
+        let record = self.promises.get_mut(&promise)?;
+        // A superseded JS continuation clears its receiver even if the promise never settles.
+        record.reactions.retain(|reaction| {
+            !matches!(reaction, Reaction::Assign { owner: target, key: property, .. }
+                if *target == owner && property == key)
+        });
+        let replaced = &mut record.replaced;
+        let index = replaced
+            .iter()
+            .position(|entry| entry.owner == owner && entry.key == key)?;
+        Some(replaced.remove(index))
     }
 
     pub fn resolve(&mut self, promise: Promise, value: impl Into<Value>) {
@@ -82,8 +127,16 @@ impl Hydro {
         }
     }
 
-    pub(super) fn assign_promise(&mut self, owner: Proxy, key: &str, promise: Promise) {
-        self.write_key(owner, key, promise.into());
+    pub(super) fn on_settled(
+        &mut self,
+        promise: Promise,
+        owner: Root,
+        run: impl FnOnce(&mut Self, Settlement) + 'static,
+    ) {
+        self.register_reaction(promise, Reaction::Settle(owner, Box::new(run)));
+    }
+
+    pub(super) fn follow_promise(&mut self, owner: Proxy, key: &str, promise: Promise) {
         self.register_reaction(
             promise,
             Reaction::Assign {
@@ -129,7 +182,7 @@ impl Hydro {
         let owner = reaction.root();
         let assigned_promise = match &reaction {
             Reaction::Assign { promise, .. } => Some(Root::Promise(*promise)),
-            Reaction::Adopt(_) => None,
+            Reaction::Adopt(_) | Reaction::Settle(..) => None,
         };
         let payload = match &result {
             Ok(value) | Err(value) => value.root(),
@@ -143,20 +196,33 @@ impl Hydro {
             },
             move |hydro| match reaction {
                 Reaction::Adopt(promise) => hydro.settle_promise(promise, result),
+                Reaction::Settle(_, run) => run(hydro, result),
                 Reaction::Assign {
                     owner,
                     key,
                     promise,
                 } => {
-                    if hydro.get_key(owner, &key) == Value::Promise(promise) {
-                        hydro.set_key(owner, &key, result.unwrap_or(Value::Null));
+                    if hydro.read(owner, &key) == Value::Promise(promise) {
+                        let value = result.unwrap_or(Value::Null);
+                        // An object that nothing uses yet stands for a plain result.
+                        let fresh = matches!(value, Value::Object(object)
+                            if hydro.is_unowned(object));
+                        hydro.reactive_write(|hydro| hydro.assign_key(owner, &key, value, fresh));
                     }
                 }
             },
         );
     }
 
-    fn microtask(
+    fn is_unowned(&self, object: Proxy) -> bool {
+        let record = &self.proxies[&object];
+        record.traces.is_empty()
+            && record.bound.is_empty()
+            && record.observers.is_none()
+            && !self.hydro_to_reactive.contains_key(&Root::Proxy(object))
+    }
+
+    pub(super) fn microtask(
         &mut self,
         captures: impl Fn() -> Vec<Root> + 'static,
         run: impl FnOnce(&mut Hydro) + 'static,
