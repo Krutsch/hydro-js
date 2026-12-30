@@ -221,6 +221,7 @@ pub enum Call {
 type CallbackAction = Rc<dyn Fn(&mut Hydro, Call)>;
 type MountAction = Rc<dyn Fn(&mut Hydro, Node) -> Option<Handler>>;
 type GetterAction = Rc<dyn Fn(&mut Hydro, Value, &AbortSignal) -> Value>;
+type CompiledBinding = Box<dyn FnOnce(&mut Hydro)>;
 
 enum Action {
     Callback(CallbackAction),
@@ -367,14 +368,17 @@ pub struct Hydro {
     has_render_hooks: bool,
     has_cleanup_hooks: bool,
     has_mount_setups: bool,
+    has_tracked_listeners: bool,
     templates: HashMap<Template, TemplateRecord>,
     compiled_templates: HashMap<CompiledTemplate, CompiledTemplateRecord>,
-    compiled_selects: Option<Vec<(Node, String)>>,
+    compiled_selects: Option<Vec<CompiledBinding>>,
     /// Set while a positional view builds its rows.
     view_events: Option<HashMap<String, Listener>>,
     next_event: usize,
     #[cfg(test)]
     diff_comparisons: usize,
+    #[cfg(test)]
+    text_writes: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -441,6 +445,7 @@ impl Hydro {
             has_render_hooks: false,
             has_cleanup_hooks: false,
             has_mount_setups: false,
+            has_tracked_listeners: false,
             templates: HashMap::new(),
             compiled_templates: HashMap::new(),
             compiled_selects: None,
@@ -448,6 +453,8 @@ impl Hydro {
             next_event: 0,
             #[cfg(test)]
             diff_comparisons: 0,
+            #[cfg(test)]
+            text_writes: 0,
         };
         hydro.body = hydro.element("body");
         hydro
@@ -732,14 +739,15 @@ impl Hydro {
                             traces
                                 .as_slice()
                                 .iter()
-                                .map(|trace| ("allNodeChanges", Root::Proxy(trace.borrow().owner))),
+                                .flat_map(|trace| trace.borrow().roots())
+                                .map(|root| ("allNodeChanges", root)),
                         );
                     }
                     edges.extend(
                         record
                             .bound
                             .iter()
-                            .map(|owner| ("boundElemProxies", Root::Proxy(*owner))),
+                            .map(|owner| ("boundOwners", Root::Proxy(*owner))),
                     );
                     edges.extend(record.events.iter().map(|event| {
                         (
@@ -761,7 +769,7 @@ impl Hydro {
                         record
                             .keyed_class
                             .as_ref()
-                            .map(|binding| ("keyedClasses", Root::KeyedClass(binding.class))),
+                            .map(|binding| ("keyedBinding", Root::KeyedClass(binding.class))),
                     );
                     edges.extend(
                         record
@@ -843,7 +851,7 @@ impl Hydro {
                             .map(|root| ("callback capture", *root)),
                     );
                     if let Some(trace) = &record.trace_capture {
-                        edges.push(("callback trace owner", Root::Proxy(trace.borrow().owner)));
+                        edges.extend(trace.borrow().roots().map(|root| ("callback trace", root)));
                     }
                     if let Some(captures) = &record.state_captures {
                         edges.extend(captures().into_iter().map(|root| ("callback state", root)));
@@ -1372,6 +1380,26 @@ mod tests {
             assert!(!hydro.is_alive(old_text));
             previous = next;
         }
+    }
+
+    #[test]
+    fn shared_text_is_written_per_binding_after_distinct_slots_merge() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let slot = hydro.reactive("initial");
+        let site = hydro.template(&["<div><i>", "</i><u>", "</u></div>"]);
+        let root = hydro.html(site, &[(&slot).into(), (&slot).into()]);
+        let unmount = hydro.render(root, None);
+        let node = hydro.element("b");
+        hydro.set(&slot, node);
+        hydro.set(&slot, "before");
+        let before = hydro.text_writes;
+        hydro.set(&slot, "after");
+        assert_eq!(hydro.text_content(root), "after");
+        assert_eq!(hydro.text_writes - before, 2);
+        assert_eq!(hydro.memory_stats().node_traces, 2);
+        hydro.unmount(unmount);
+        assert_eq!(hydro.memory_stats().node_traces, 0);
     }
 
     #[test]

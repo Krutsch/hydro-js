@@ -1,6 +1,6 @@
 # Hydro ownership lab
 
-This crate is a source-guided Rust port of Hydro 2.4.0's ownership and cleanup paths. It uses a mock DOM by default and has an opt-in Wasm build for the browser audit. It is not a production runtime and is not included in the npm package.
+This crate is a source-guided Rust port of Hydro 2.4.1's ownership and cleanup paths. It uses a mock DOM by default and has an opt-in Wasm build for the browser audit. It is not a production runtime and is not included in the npm package.
 
 ## Run
 
@@ -13,13 +13,15 @@ cargo run --locked --manifest-path rust-mock/Cargo.toml --example retention -- 1
 npm run bench:mem
 ```
 
-The audit should retain every sample in the raw `detach()` control and none in the 37 paired workloads. It prints a retainer path for the control. With npm dependencies and Playwright Chromium installed, `--browser` also compiles and runs the actual TypeScript library with forced GC. It checks the workload names in both directions, rejects duplicates, and compares iterations, actual probe counts and survivors. At 1,500 iterations each list-clear workload samples 375 rows, while scheduled renders sample 3,000 nodes. Neither command makes the Rust model use browser nodes; the opt-in audit below does.
+The audit should retain every sample in the raw `detach()` control and none in the 38 paired workloads. It prints a retainer path for the control. With npm dependencies and Playwright Chromium installed, `--browser` also compiles and runs the actual TypeScript library with forced GC. It checks the workload names in both directions, rejects duplicates, and compares iterations, actual probe counts and survivors. At 1,500 iterations each list-clear workload samples 375 rows, while scheduled renders sample 3,000 nodes. Neither command makes the Rust model use browser nodes; the opt-in audit below does.
 
-[tests/parity.rs](tests/parity.rs) covers behavior added since 2.0.0. [tests/fixed_defects.rs](tests/fixed_defects.rs) covers defects that this model helped find and that are now fixed in both versions.
+[tests/parity.rs](tests/parity.rs) covers behavior added since 2.0.0. [tests/fixed_defects.rs](tests/fixed_defects.rs) covers defects that this model helped find and that are now fixed in both versions, including node slots after hydration, promise resolution, and repeated reuse.
 
 ## Model
 
-- [Reactivity](src/reactive.rs) follows the source's forward and reverse trace indexes, including one trace group per position an object holds in its parent, and the alias map for signals that share an object. It also models `bind` indexes, the one-slot chain cache, bound-function identity, observer maps, and ternary disposers. Fresh `set_object()` and `set_array()` assignments move bindings and observer maps; `set()` with an existing `Proxy` moves only the traces at that position. `chain(&handle, "setter")` writes the parent path while still reading the full path. `Reactive::path()` and `.at()` resolve properties without allocating proxy handles.
+- When distinct slots merge onto a single node, whole-text updates write once per binding, as in TypeScript. Partial cleanup matches bindings by identity, not by value.
+- Compiled templates queue two-way select callbacks until their options are ready. Native event properties and direct form listeners do not enable tracked-listener checks; the first managed registration does.
+- [Reactivity](src/reactive.rs) follows the source's forward and reverse trace indexes, including one trace group per position an object holds in its parent, and the alias map for signals that share an object. Each binding is one record that names its owner, key, node and, unless it covers a whole text node, its offsets. A key holds a single record until a second binding turns it into a map. Replacing a mounted node, also with text, moves the record to the new node. It also models `bind` indexes, the one-slot chain cache, bound-function identity, observer maps, and ternary disposers. Fresh `set_object()` and `set_array()` assignments move bindings and observer maps; `set()` with an existing `Proxy` moves only the traces at that position. `chain(&handle, "setter")` writes the parent path while still reading the full path. `Reactive::path()` and `.at()` resolve properties without allocating proxy handles.
 - Scheduling overrides are weakly keyed by proxy. `set_global_schedule()` drops all overrides, including those for objects temporarily outside the signal tree.
 - [Composition](src/composition.rs) covers `effect()`, `computed()`, `batch()`, and async resources with abort signals. Computations reuse subscriptions by observer bucket across object replacements, ignore writes before a dependency's first read in a run, and drop unread dependencies afterward. `getter()` creates the callbacks that return values.
 - [Hydration](src/hydrate.rs) matches a detached candidate against mock server nodes, then moves its ownership records. It does not model selection ranges, shadow roots, or the custom element registry.

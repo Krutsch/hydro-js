@@ -1,10 +1,11 @@
 use super::{dom::is_boolean, promise::Replaced, *};
+use std::ops::Range;
 
 pub(super) type Tracker = HashMap<Proxy, BTreeSet<String>>;
 pub(super) type Trace = Rc<RefCell<Change>>;
 pub(super) type Traces = Rc<TraceGroup>;
 pub(super) type Changes = Vec<Trace>;
-pub(super) type Entry = Rc<RefCell<ByNode>>;
+type ByNode = BTreeMap<Node, Changes>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttributeBinding {
@@ -12,51 +13,77 @@ pub struct AttributeBinding {
     pub source: Option<Reactive>,
 }
 
+/// The flat record of one binding.
 pub(super) struct Change {
     pub owner: Proxy,
     pub key: String,
+    pub node: Node,
+    /// A caller-supplied node is replaced, not edited as text.
+    node_slot: bool,
+    range: Option<Range<usize>>,
     pub attribute: Option<String>,
-    start: usize,
-    /// `None` covers the whole text node.
-    end: Option<usize>,
     source: Option<String>,
     compiled: bool,
 }
 
-#[derive(Default)]
-pub(super) struct ByNode {
-    // Adding a second node replaces a single-node entry instead of growing it.
-    many: bool,
-    nodes: BTreeMap<Node, Changes>,
+impl Change {
+    pub(super) fn roots(&self) -> [Root; 2] {
+        [Root::Node(self.node), Root::Proxy(self.owner)]
+    }
 }
 
-impl ByNode {
-    /// Another node bound during a batch turns a single-node entry into a map.
+/// A second binding, even on the same node, replaces a single change with a map.
+#[derive(Clone)]
+pub(super) enum Entry {
+    One(Trace),
+    Many(Rc<RefCell<ByNode>>),
+}
+
+impl Entry {
+    pub(super) fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::One(left), Self::One(right)) => Rc::ptr_eq(left, right),
+            (Self::Many(left), Self::Many(right)) => Rc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    /// Another binding added during a batch turns a single change into a map.
     pub(super) fn grew_into(&self, current: &Self) -> bool {
-        !self.many
-            && current.many
-            && self
-                .nodes
-                .keys()
-                .all(|node| current.nodes.contains_key(node))
+        match (self, current) {
+            (Self::One(trace), Self::Many(nodes)) => {
+                nodes.borrow().contains_key(&trace.borrow().node)
+            }
+            _ => false,
+        }
+    }
+
+    fn traces(&self) -> Changes {
+        match self {
+            Self::One(trace) => vec![trace.clone()],
+            Self::Many(nodes) => nodes.borrow().values().flatten().cloned().collect(),
+        }
     }
 
     pub(super) fn roots(&self) -> Vec<Root> {
-        self.nodes
+        let mut roots: Vec<_> = self
+            .traces()
             .iter()
-            .flat_map(|(&node, changes)| {
-                std::iter::once(Root::Node(node)).chain(
-                    changes
-                        .iter()
-                        .map(|trace| Root::Proxy(trace.borrow().owner)),
-                )
-            })
-            .collect()
+            .flat_map(|trace| trace.borrow().roots())
+            .collect();
+        if let Self::Many(nodes) = self {
+            roots.extend(nodes.borrow().keys().copied().map(Root::Node));
+        }
+        roots
     }
 
-    pub(super) fn move_node(&mut self, from: Node, to: Node) {
-        if let Some(changes) = self.nodes.remove(&from) {
-            self.nodes.insert(to, changes);
+    /// A single change follows its own `node`.
+    pub(super) fn move_node(&self, from: Node, to: Node) {
+        if let Self::Many(nodes) = self {
+            let mut nodes = nodes.borrow_mut();
+            if let Some(changes) = nodes.remove(&from) {
+                nodes.insert(to, changes);
+            }
         }
     }
 }
@@ -91,30 +118,34 @@ impl TraceGroup {
         self.entries.borrow().get(key).cloned()
     }
 
-    fn add(&self, key: &str, node: Node, trace: Trace) {
-        let mut entries = self.entries.borrow_mut();
-        let entry = entries.entry(key.into()).or_default();
-        let grows = {
-            let entry = entry.borrow();
-            !entry.many && !entry.nodes.is_empty() && !entry.nodes.contains_key(&node)
+    fn add(&self, trace: Trace) {
+        let (key, node) = {
+            let change = trace.borrow();
+            (change.key.clone(), change.node)
         };
-        if grows {
-            let nodes = entry.borrow().nodes.clone();
-            *entry = Rc::new(RefCell::new(ByNode { many: true, nodes }));
-        }
-        let mut entry = entry.borrow_mut();
-        entry.nodes.entry(node).or_default().push(trace);
+        let mut entries = self.entries.borrow_mut();
+        let Some(entry) = entries.get_mut(&key) else {
+            entries.insert(key, Entry::One(trace));
+            return;
+        };
+        let nodes = match entry {
+            Entry::One(first) => {
+                let nodes = BTreeMap::from([(first.borrow().node, vec![first.clone()])]);
+                Rc::new(RefCell::new(nodes))
+            }
+            Entry::Many(nodes) => nodes.clone(),
+        };
+        nodes.borrow_mut().entry(node).or_default().push(trace);
+        *entry = Entry::Many(nodes);
     }
 
     fn remove_node(&self, key: &str, node: Node) {
         let mut entries = self.entries.borrow_mut();
-        let emptied = entries.get(key).is_some_and(|entry| {
-            let mut entry = entry.borrow_mut();
-            if entry.many {
-                entry.nodes.remove(&node).is_some() && entry.nodes.is_empty()
-            } else {
-                // A queued update can still hold a single-node entry and its node.
-                entry.nodes.contains_key(&node)
+        let emptied = entries.get(key).is_some_and(|entry| match entry {
+            Entry::One(trace) => trace.borrow().node == node,
+            Entry::Many(nodes) => {
+                let mut nodes = nodes.borrow_mut();
+                nodes.remove(&node).is_some() && nodes.is_empty()
             }
         });
         if emptied {
@@ -123,10 +154,8 @@ impl TraceGroup {
     }
 
     fn retarget(&self, owner: Proxy) {
-        for entry in self.entries.borrow().values() {
-            for trace in entry.borrow().nodes.values().flatten() {
-                trace.borrow_mut().owner = owner;
-            }
+        for trace in self.entries.borrow().values().flat_map(Entry::traces) {
+            trace.borrow_mut().owner = owner;
         }
     }
 
@@ -134,7 +163,7 @@ impl TraceGroup {
         self.entries
             .borrow()
             .values()
-            .flat_map(|entry| entry.borrow().roots())
+            .flat_map(Entry::roots)
             .chain(self.parent.get().map(Root::Proxy))
             .collect()
     }
@@ -856,19 +885,23 @@ impl Hydro {
     }
 
     fn take_traces(&mut self, owner: Proxy, from: &Traces, to: &Traces, source: Option<&str>) {
-        from.entries.borrow_mut().retain(|key, entry| {
-            let mut entry = entry.borrow_mut();
-            entry.nodes.retain(|&node, changes| {
-                changes.retain(|trace| {
-                    let taken = source.is_none() || trace.borrow().source.as_deref() == source;
-                    if taken {
-                        to.add(key, node, trace.clone());
-                    }
-                    !taken
+        let keep = |trace: &Trace| {
+            let taken = source.is_none() || trace.borrow().source.as_deref() == source;
+            if taken {
+                to.add(trace.clone());
+            }
+            !taken
+        };
+        from.entries.borrow_mut().retain(|_, entry| match entry {
+            Entry::One(trace) => keep(trace),
+            Entry::Many(nodes) => {
+                let mut nodes = nodes.borrow_mut();
+                nodes.retain(|_, changes| {
+                    changes.retain(keep);
+                    !changes.is_empty()
                 });
-                !changes.is_empty()
-            });
-            !entry.nodes.is_empty()
+                !nodes.is_empty()
+            }
         });
         if from.is_empty() {
             self.unlink_group(owner, from);
@@ -1324,15 +1357,13 @@ impl Hydro {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn set_trace(
         &mut self,
         node: Node,
         path: &[String],
         owner: Proxy,
         attribute: Option<&str>,
-        start: usize,
-        end: Option<usize>,
+        range: Option<Range<usize>>,
         compiled: bool,
     ) -> Trace {
         let (key, parents) = path.split_last().unwrap();
@@ -1344,18 +1375,14 @@ impl Hydro {
         let trace = Rc::new(RefCell::new(Change {
             owner,
             key: key.clone(),
+            node,
+            node_slot: false,
+            range,
             attribute: attribute.map(str::to_owned),
-            start,
-            end,
             source: source.cloned(),
             compiled,
         }));
-        self.nodes
-            .get_mut(&node)
-            .unwrap()
-            .traces
-            .get_or_insert_default()
-            .push(trace.clone());
+        self.track_change(node, trace.clone());
         let position = parents.last().map(String::as_str);
         let group = self.proxies[&owner]
             .traces
@@ -1369,8 +1396,28 @@ impl Hydro {
                 }
                 group
             });
-        group.add(key, node, trace.clone());
+        group.add(trace.clone());
         trace
+    }
+
+    fn track_change(&mut self, node: Node, trace: Trace) {
+        let traces = &mut self.nodes.get_mut(&node).unwrap().traces;
+        traces.get_or_insert_default().push(trace);
+    }
+
+    fn untrack_changes(&mut self, node: Node, changes: &[Trace]) {
+        let traces = &mut self.nodes.get_mut(&node).unwrap().traces;
+        let Some(all) = traces else { return };
+        all.retain(|trace| !changes.iter().any(|dropped| Rc::ptr_eq(trace, dropped)));
+        if all.is_empty() {
+            *traces = None;
+        }
+    }
+
+    pub(super) fn bind_node_slot(&mut self, node: Node, path: &[String], owner: Proxy) {
+        self.set_trace(node, path, owner, None, None, false)
+            .borrow_mut()
+            .node_slot = true;
     }
 
     pub(super) fn remove_trace(&mut self, node: Node, owner: Proxy, key: &str) {
@@ -1387,12 +1434,12 @@ impl Hydro {
     pub fn bound_text(&mut self, signal: &Reactive) -> Node {
         let (owner, key) = self.reactive_parent(signal);
         let value = self.get_key(owner, &key);
-        let (node, end) = if let Value::Node(node) = value {
-            (node, Some(self.stringify(&value).len()))
-        } else {
-            (self.text(&self.text_of(&value)), None)
-        };
-        self.set_trace(node, &signal.0, owner, None, 0, end, false);
+        if let Value::Node(node) = value {
+            self.bind_node_slot(node, &signal.0, owner);
+            return node;
+        }
+        let node = self.text(&self.text_of(&value));
+        self.set_trace(node, &signal.0, owner, None, None, false);
         node
     }
 
@@ -1563,33 +1610,50 @@ impl Hydro {
             old,
             ..
         } = update;
-        let snapshot = entry.borrow().nodes.clone();
         let mut errors = Vec::new();
-        let mut rekeyed = Vec::new();
         let mut replaced = Vec::new();
-        for (node, changes) in snapshot {
-            let next =
-                self.apply_node_changes(node, &changes, value, old, &mut replaced, &mut errors);
-            if next != Some(node) {
-                rekeyed.push((node, next, changes));
+        let emptied = match entry {
+            Entry::One(trace) => {
+                let node = trace.borrow().node;
+                self.apply_node_changes(
+                    node,
+                    std::slice::from_ref(trace),
+                    value,
+                    old,
+                    &mut replaced,
+                    &mut errors,
+                )
+                .is_none()
             }
-        }
-        {
-            let mut nodes = entry.borrow_mut();
-            for (previous, next, changes) in rekeyed {
-                nodes.nodes.remove(&previous);
-                if let Some(node) = next {
-                    nodes.nodes.insert(node, changes);
+            Entry::Many(nodes) => {
+                let snapshot = nodes.borrow().clone();
+                let mut rekeyed = Vec::new();
+                for (node, changes) in snapshot {
+                    let next = self.apply_node_changes(
+                        node,
+                        &changes,
+                        value,
+                        old,
+                        &mut replaced,
+                        &mut errors,
+                    );
+                    if next != Some(node) {
+                        rekeyed.push((node, next, changes));
+                    }
                 }
+                let mut nodes = nodes.borrow_mut();
+                for (previous, next, changes) in rekeyed {
+                    nodes.remove(&previous);
+                    if let Some(node) = next {
+                        nodes.entry(node).or_default().extend(changes);
+                    }
+                }
+                nodes.is_empty()
             }
-            // A node bound since the update was queued may own the key by now.
-            if nodes.nodes.is_empty()
-                && group
-                    .entry(key)
-                    .is_some_and(|current| Rc::ptr_eq(&current, entry))
-            {
-                group.entries.borrow_mut().remove(key);
-            }
+        };
+        // A node bound since the update was queued may own the key by now.
+        if emptied && group.entry(key).is_some_and(|current| current.is(entry)) {
+            group.entries.borrow_mut().remove(key);
         }
         for node in replaced {
             self.purge_detached(node);
@@ -1599,32 +1663,46 @@ impl Hydro {
 
     fn apply_node_changes(
         &mut self,
-        mut node: Node,
-        changes: &Changes,
+        node: Node,
+        changes: &[Trace],
         value: &Value,
         old: &Value,
         replaced: &mut Vec<Node>,
         errors: &mut Errors,
     ) -> Option<Node> {
         if !self.ignore_is_connected && !self.is_connected(node) {
-            // Changes of other keys stay: purging finds their traces by them.
-            let traces = &mut self.nodes.get_mut(&node).unwrap().traces;
-            if let Some(all) = traces {
-                all.retain(|trace| !changes.iter().any(|dropped| Rc::ptr_eq(dropped, trace)));
-                if all.is_empty() {
-                    *traces = None;
-                }
-            }
+            self.untrack_changes(node, changes);
             return None;
         }
-        let mut mapped = Some(node);
+        let replacement = match *value {
+            Value::Node(next) if !changes[0].borrow().compiled => Some(next),
+            _ if changes[0].borrow().node_slot => Some(self.text(&self.text_of(value))),
+            _ => None,
+        };
+        if let Some(next) = replacement {
+            if next == node {
+                return Some(node);
+            }
+            self.replace_element(next, node, errors);
+            replaced.push(node);
+            self.untrack_changes(node, changes);
+            if self.nodes[&next].kind == NodeKind::Fragment {
+                return None;
+            }
+            for trace in changes {
+                let mut change = trace.borrow_mut();
+                change.node = next;
+                change.node_slot = matches!(value, Value::Node(_));
+                change.range = None;
+                self.track_change(next, trace.clone());
+            }
+            return Some(next);
+        }
         for trace in changes {
-            node = mapped.unwrap_or(node);
-            let (start, end, attribute, compiled) = {
+            let (range, attribute, compiled) = {
                 let change = trace.borrow();
                 (
-                    change.start,
-                    change.end,
+                    change.range.clone(),
                     change.attribute.clone(),
                     change.compiled,
                 )
@@ -1633,25 +1711,20 @@ impl Hydro {
             let length = if compiled && (value.is_object() || matches!(value, Value::Function(_))) {
                 self.set_attribute(node, attribute.as_deref().unwrap(), None);
                 0
-            } else if let Value::Node(next) = *value
-                && (!self.server_side || next != node)
-            {
-                self.replace_element(next, node, errors);
-                if next != node {
-                    replaced.push(node);
-                    mapped = (self.nodes[&next].kind != NodeKind::Fragment).then_some(next);
-                }
-                continue;
             } else if text_node {
+                #[cfg(test)]
+                {
+                    self.text_writes += 1;
+                }
                 let next = self.text_of(value);
                 let NodeKind::Text(text) = &mut self.nodes.get_mut(&node).unwrap().kind else {
                     unreachable!()
                 };
-                let Some(end) = end else {
+                let Some(range) = &range else {
                     *text = next;
                     continue;
                 };
-                replace_range(text, start, end, &next);
+                replace_range(text, range, &next);
                 next.len()
             } else {
                 let Some(key) = attribute.as_deref() else {
@@ -1688,7 +1761,7 @@ impl Hydro {
                 if attr.is_empty() {
                     attr.clone_from(&printed);
                 } else {
-                    replace_range(&mut attr, start, end.unwrap_or(usize::MAX), &printed);
+                    replace_range(&mut attr, range.as_ref().unwrap_or(&(0..0)), &printed);
                 }
                 let written = if attr == printed {
                     value.clone()
@@ -1702,26 +1775,32 @@ impl Hydro {
                 }
             };
 
-            let next_end = start + length;
-            trace.borrow_mut().end = Some(next_end);
-            let difference = next_end as isize - end.unwrap_or(next_end) as isize;
-            if difference != 0
-                && let Some(all) = &self.nodes[&node].traces
+            let Some(range) = range else {
+                continue;
+            };
+            let difference = (range.start + length) as isize - range.end as isize;
+            if difference == 0 {
+                continue;
+            }
+            trace.borrow_mut().range = Some(range.start..range.start + length);
+            // Only later markers in the same text or attribute need to shift.
+            for later in self.nodes[&node]
+                .traces
+                .iter()
+                .flatten()
+                .skip_while(|current| !Rc::ptr_eq(trace, current))
+                .filter(|current| !Rc::ptr_eq(trace, current))
             {
-                for later in all
-                    .iter()
-                    .skip_while(|current| !Rc::ptr_eq(trace, current))
-                    .skip(1)
+                let mut later = later.borrow_mut();
+                if (text_node || later.attribute == attribute)
+                    && let Some(range) = &mut later.range
                 {
-                    let mut later = later.borrow_mut();
-                    if text_node || later.attribute == attribute {
-                        later.start = later.start.saturating_add_signed(difference);
-                        later.end = later.end.map(|end| end.saturating_add_signed(difference));
-                    }
+                    range.start = range.start.saturating_add_signed(difference);
+                    range.end = range.end.saturating_add_signed(difference);
                 }
             }
         }
-        mapped
+        Some(node)
     }
 }
 
@@ -1737,7 +1816,7 @@ pub(super) struct DomUpdate {
 impl DomUpdate {
     pub(super) fn roots(&self) -> Vec<Root> {
         let mut roots = self.group.roots();
-        roots.extend(self.entry.borrow().roots());
+        roots.extend(self.entry.roots());
         roots.extend([&self.value, &self.old].into_iter().filter_map(Value::root));
         roots
     }
@@ -1749,8 +1828,10 @@ fn is_index(position: &str) -> bool {
         .is_ok_and(|index| index.to_string() == position)
 }
 
-fn replace_range(value: &mut String, start: usize, end: usize, next: &str) {
-    let start = value.floor_char_boundary(start.min(value.len()));
-    let end = value.floor_char_boundary(end.min(value.len())).max(start);
+fn replace_range(value: &mut String, range: &Range<usize>, next: &str) {
+    let start = value.floor_char_boundary(range.start.min(value.len()));
+    let end = value
+        .floor_char_boundary(range.end.min(value.len()))
+        .max(start);
     value.replace_range(start..end, next);
 }

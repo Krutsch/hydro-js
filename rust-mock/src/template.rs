@@ -784,7 +784,7 @@ impl Hydro {
         }
         let Some(attribute) = attribute else {
             self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(self.text_of(&value));
-            self.set_trace(node, &path.0, owner, None, 0, None, false);
+            self.set_trace(node, &path.0, owner, None, None, false);
             return true;
         };
         if attribute == "bind" {
@@ -810,8 +810,7 @@ impl Hydro {
             &path.0,
             owner,
             Some(attribute),
-            0,
-            Some(end),
+            Some(0..end),
             compiled,
         );
         true
@@ -859,7 +858,16 @@ impl Hydro {
         let outer = self.compiled_selects.replace(Vec::new());
         let result = self.catch(|hydro| setup(hydro, root, values));
         let selects = std::mem::replace(&mut self.compiled_selects, outer).unwrap();
-        let result = result.and_then(|()| self.catch(|hydro| hydro.wire_select_bindings(selects)));
+        let result = result.and_then(|()| {
+            if selects.is_empty() {
+                return Ok(());
+            }
+            self.catch(|hydro| {
+                for bind in selects {
+                    bind(hydro);
+                }
+            })
+        });
         if let Err(payload) = result {
             let mut errors = vec![payload];
             self.purge_subtree_with(root, Some(&mut errors), &mut Vec::new(), true);
@@ -894,7 +902,9 @@ impl Hydro {
                     && self.is_select(node)
                     && let Some(selects) = &mut self.compiled_selects
                 {
-                    selects.push((node, marker));
+                    selects.push(Box::new(move |hydro| {
+                        hydro.wire_attribute(node, "two-way", &marker, false);
+                    }));
                     return;
                 }
                 let compiled = attribute.is_some_and(|name| !matches!(name, "bind" | "two-way"));
@@ -1037,8 +1047,7 @@ impl Hydro {
                     self.insert_before(parent, inserted, before);
                     self.notify_tree_change(parent, None);
                 }
-                let end = start + self.stringify(&value).len();
-                self.set_trace(inserted, &path.0, owner, None, start, Some(end), false);
+                self.bind_node_slot(inserted, &path.0, owner);
                 return;
             }
             let replacement = self.text_of(&value);
@@ -1048,7 +1057,7 @@ impl Hydro {
             text.replace_range(range, &replacement);
             self.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(text.clone());
             let end = start + replacement.len();
-            self.set_trace(node, &path.0, owner, None, start, Some(end), false);
+            self.set_trace(node, &path.0, owner, None, Some(start..end), false);
         }
     }
 
@@ -1093,8 +1102,7 @@ impl Hydro {
                     &path.0,
                     owner,
                     Some(attribute),
-                    start,
-                    Some(end),
+                    Some(start..end),
                     false,
                 );
                 if field {
@@ -1115,14 +1123,14 @@ impl Hydro {
                         self.bind_event(node, &name, &value, &Value::Undefined, false);
                         // A new object may add keys, so an event also follows the whole object.
                         path.push(path.last().unwrap().clone());
-                        self.set_trace(node, &path, proxy, Some(&name), start, Some(start), false);
+                        self.set_trace(node, &path, proxy, Some(&name), Some(start..start), false);
                         path.pop();
                         start
                     } else {
                         start + self.attribute_length(node, &name, &value)
                     };
                     path.push(name.clone());
-                    self.set_trace(node, &path, proxy, Some(&name), start, Some(end), false);
+                    self.set_trace(node, &path, proxy, Some(&name), Some(start..end), false);
                 }
                 continue;
             } else {
@@ -1151,8 +1159,7 @@ impl Hydro {
                 &path.0,
                 owner,
                 Some(attribute),
-                start,
-                Some(end),
+                Some(start..end),
                 compiled,
             );
         }

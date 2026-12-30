@@ -16,7 +16,9 @@ enum ControlValue {
 struct TextEdit {
     parent: Node,
     before: Option<Node>,
-    targets: Vec<(Node, String)>,
+    /// The kept server node, if any, comes first. New nodes stand in for the rest.
+    kept: Option<Node>,
+    texts: Vec<(Node, String)>,
 }
 
 #[derive(Default)]
@@ -80,10 +82,14 @@ impl Hydro {
         let activated = self.catch(|hydro| {
             let mut changed = Vec::new();
             for edit in matches.edits {
-                for (index, (node, text)) in edit.targets.into_iter().enumerate() {
-                    hydro.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(text);
-                    if index > 0 || hydro.parent(node).is_none() {
+                let mut kept = edit.kept;
+                for (from, text) in edit.texts {
+                    if let Some(node) = kept.take() {
+                        hydro.nodes.get_mut(&node).unwrap().kind = NodeKind::Text(text);
+                    } else {
+                        let node = hydro.text(&text);
                         hydro.insert_before(edit.parent, node, edit.before);
+                        matches.pairs.push((from, node));
                     }
                 }
                 changed.push(edit.parent);
@@ -171,7 +177,7 @@ impl Hydro {
         let record = &self.nodes[&node];
         record.traces.is_some()
             || !record.bound.is_empty()
-            || record.events.iter().any(|event| event.tracked)
+            || (self.has_tracked_listeners && record.events.iter().any(|event| event.tracked))
             || !record.native_events.is_empty()
             || !record.two_way.is_empty()
             || record.keyed_class.is_some()
@@ -360,22 +366,16 @@ impl Hydro {
             if old_nodes.len() > 1 {
                 fail(&location, "ambiguous text boundaries")?;
             }
-            // The parser merged adjacent text: keep its node and move in the rest.
+            // The parser merged adjacent text: keep its node and add the rest.
             let kept = old_nodes.first().copied();
-            let mut targets = Vec::new();
-            for (index, (&from, value)) in nodes.iter().zip(next_texts).enumerate() {
-                match kept.filter(|_| index == 0) {
-                    Some(to) => {
-                        self.pair(from, to, &location, matches)?;
-                        targets.push((to, value));
-                    }
-                    None => targets.push((from, value)),
-                }
+            if let Some(to) = kept {
+                self.pair(nodes[0], to, &location, matches)?;
             }
             matches.edits.push(TextEdit {
                 parent,
                 before: server.get(previous).copied(),
-                targets,
+                kept,
+                texts: nodes.iter().copied().zip(next_texts).collect(),
             });
         }
         if previous < server.len() {
@@ -396,25 +396,33 @@ impl Hydro {
         let two_way = std::mem::take(&mut source.two_way);
         let class = source.keyed_class.take();
         let bound = std::mem::take(&mut source.bound);
-        let (events, kept) = std::mem::take(&mut source.events)
-            .into_iter()
-            .partition(|event| {
-                event.tracked
-                    || event.property
-                        && native_events
-                            .iter()
-                            .any(|name| name.strip_prefix("on") == Some(&event.name))
-                    || two_way
-                        .iter()
-                        .any(|binding| binding.listener == event.listener.handler)
-            });
-        source.events = kept;
+        let events =
+            if self.has_tracked_listeners || !native_events.is_empty() || !two_way.is_empty() {
+                let (events, kept) =
+                    std::mem::take(&mut source.events)
+                        .into_iter()
+                        .partition(|event| {
+                            event.tracked
+                                || event.property
+                                    && native_events
+                                        .iter()
+                                        .any(|name| name.strip_prefix("on") == Some(&event.name))
+                                || two_way
+                                    .iter()
+                                    .any(|binding| binding.listener == event.listener.handler)
+                        });
+                source.events = kept;
+                events
+            } else {
+                Vec::new()
+            };
 
         for trace in traces.iter().flatten() {
-            let change = trace.borrow();
+            let mut change = trace.borrow_mut();
+            change.node = to;
             for group in &self.proxies[&change.owner].traces {
                 if let Some(entry) = group.entry(&change.key) {
-                    entry.borrow_mut().move_node(from, to);
+                    entry.move_node(from, to);
                 }
             }
         }

@@ -784,6 +784,7 @@ impl Hydro {
     }
 
     pub fn listen(&mut self, node: Node, name: &str, listener: impl Into<Listener>) {
+        self.has_tracked_listeners = true;
         self.register_listener(node, name, listener.into(), true);
     }
 
@@ -816,7 +817,9 @@ impl Hydro {
     }
 
     pub fn unlisten(&mut self, node: Node, name: &str, handler: Handler) {
-        self.unregister_listener(node, name, handler, true);
+        if self.has_tracked_listeners {
+            self.unregister_listener(node, name, handler, true);
+        }
     }
 
     pub(super) fn unlisten_direct(&mut self, node: Node, name: &str, handler: Handler) {
@@ -898,7 +901,9 @@ impl Hydro {
                 });
             }
         }
-        record.events.retain(|event| !event.tracked);
+        if self.has_tracked_listeners {
+            record.events.retain(|event| !event.tracked);
+        }
         let (bound, traces) = (std::mem::take(&mut record.bound), record.traces.take());
         if let Some(binding) = class {
             self.detach_keyed_class(&binding, node);
@@ -1014,6 +1019,45 @@ impl Hydro {
             return false;
         }
 
+        if self.has_tracked_listeners && !self.same_tracked_events(next, previous, right, updates) {
+            return false;
+        }
+
+        if next.native_events.len() != previous.native_events.len() {
+            return false;
+        }
+        for name in &next.native_events {
+            let property = |record: &NodeRecord| {
+                record.events.iter().position(|event| {
+                    event.property && name.strip_prefix("on") == Some(&event.name)
+                })
+            };
+            let (Some(incoming), Some(current)) = (property(next), property(previous)) else {
+                return false;
+            };
+            let handler = next.events[incoming].listener.handler;
+            let old = previous.events[current].listener.handler;
+            if !previous.native_events.contains(name) || !self.same_callback(handler, old) {
+                return false;
+            }
+            if handler != old {
+                updates.push((right, current, handler));
+            }
+        }
+
+        next.children
+            .iter()
+            .zip(&previous.children)
+            .all(|(&left, &right)| self.compare_handlers(left, right, updates))
+    }
+
+    fn same_tracked_events(
+        &self,
+        next: &NodeRecord,
+        previous: &NodeRecord,
+        right: Node,
+        updates: &mut Vec<(Node, usize, Handler)>,
+    ) -> bool {
         let mut previous_events = previous
             .events
             .iter()
@@ -1045,34 +1089,7 @@ impl Hydro {
             }
         }
 
-        if next.native_events.len() != previous.native_events.len() {
-            return false;
-        }
-        for name in &next.native_events {
-            let property = |record: &NodeRecord| {
-                record.events.iter().position(|event| {
-                    event.property && name.strip_prefix("on") == Some(&event.name)
-                })
-            };
-            let (Some(incoming), Some(current)) = (property(next), property(previous)) else {
-                return false;
-            };
-            let handler = next.events[incoming].listener.handler;
-            let old = previous.events[current].listener.handler;
-            if !previous.native_events.contains(name) || !self.same_callback(handler, old) {
-                return false;
-            }
-            if handler != old {
-                updates.push((right, current, handler));
-            }
-        }
-
         previous_events.is_empty()
-            && next
-                .children
-                .iter()
-                .zip(&previous.children)
-                .all(|(&left, &right)| self.compare_handlers(left, right, updates))
     }
 
     fn compare(&mut self, left: Node, right: Node) -> bool {

@@ -1,4 +1,4 @@
-//! Regressions for defects that this model and the 2.4.0 TypeScript build shared.
+//! Regressions for defects that this model and the TypeScript library shared.
 
 use hydro_mock::{Handler, Hydro, Node, Reactive, Root, Slot, Value};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -391,4 +391,117 @@ fn a_handler_inside_a_spread_object_can_be_replaced() {
     hydro.set(&props.at("onclick"), new);
     hydro.emit(button, "click", Value::Undefined, false);
     assert_eq!(*calls.borrow(), ["new"]);
+}
+
+const LONG: &str = "text that is longer than the marker range of a node";
+
+fn mounted(hydro: &mut Hydro, slots: &[Slot]) -> Node {
+    let root = hydro.h("div", &[], slots);
+    hydro.render(root, None);
+    root
+}
+
+fn node_signal(hydro: &mut Hydro) -> (Node, Reactive) {
+    let node = hydro.h("b", &[], &["node".into()]);
+    (node, hydro.reactive(node))
+}
+
+#[test]
+fn a_hydrated_node_can_switch_to_text() {
+    let mut hydro = sync();
+    let server = hydro.h("b", &[], &["node".into()]);
+    let server = hydro.h("div", &[], &[server.into()]);
+    let host = hydro.element("section");
+    hydro.append(host, server);
+    hydro.render(host, None);
+    let (_, slot) = node_signal(&mut hydro);
+    let candidate = hydro.h("div", &[], &[(&slot).into()]);
+    hydro.hydrate(candidate, host).unwrap();
+    hydro.set(&slot, "closed");
+    assert_eq!(hydro.text_content(host), "closed");
+}
+
+#[test]
+fn a_hydrated_text_node_is_replaced_whole() {
+    let mut hydro = sync();
+    let server = hydro.h("div", &[], &[LONG.into()]);
+    let host = hydro.element("section");
+    hydro.append(host, server);
+    hydro.render(host, None);
+    let text = hydro.text(LONG);
+    let slot = hydro.reactive(text);
+    let candidate = hydro.h("div", &[], &[(&slot).into()]);
+    hydro.hydrate(candidate, host).unwrap();
+    hydro.set(&slot, "x");
+    assert_eq!(hydro.text_content(host), "x");
+}
+
+#[test]
+fn a_promise_result_replaces_the_node_before_it() {
+    let mut hydro = sync();
+    let (_, slot) = node_signal(&mut hydro);
+    let root = mounted(&mut hydro, &[(&slot).into()]);
+    let promise = hydro.promise();
+    hydro.set(&slot, promise);
+    hydro.resolve(promise, "done");
+    hydro.flush();
+    assert_eq!(hydro.text_content(root), "done");
+}
+
+#[test]
+fn two_slots_with_one_node_print_text_once_and_release_the_node() {
+    let mut hydro = sync();
+    let (node, slot) = node_signal(&mut hydro);
+    let root = mounted(&mut hydro, &[(&slot).into(), (&slot).into()]);
+    hydro.set(&slot, "short");
+    let roots = [Root::Node(root), slot.root().unwrap()];
+    assert_eq!(hydro.retainer_path(Root::Node(node), &roots), None);
+    hydro.set(&slot, LONG);
+    assert_eq!(hydro.text_content(root), LONG);
+}
+
+#[test]
+fn switching_kept_nodes_does_not_accumulate_changes() {
+    let mut hydro = sync();
+    hydro.ignore_is_connected = true;
+    let (first, slot) = node_signal(&mut hydro);
+    let second = hydro.element("i");
+    mounted(&mut hydro, &[(&slot).into()]);
+    for _ in 0..100 {
+        hydro.set(&slot, second);
+        hydro.set(&slot, first);
+    }
+    assert_eq!(hydro.get_attribute_bindings(first).len(), 1);
+    assert!(hydro.get_attribute_bindings(second).is_empty());
+}
+
+#[test]
+fn merged_slots_move_together() {
+    let mut hydro = sync();
+    hydro.ignore_is_connected = true;
+    let slot = hydro.reactive("initial");
+    let site = hydro.template(&["<div><i>", "</i><u>", "</u></div>"]);
+    let root = hydro.html(site, &[(&slot).into(), (&slot).into()]);
+    hydro.render(root, None);
+    let first = hydro.element("b");
+    let second = hydro.element("i");
+    hydro.set(&slot, first);
+    hydro.set(&slot, second);
+    assert!(hydro.get_attribute_bindings(first).is_empty());
+    assert_eq!(hydro.get_attribute_bindings(second).len(), 2);
+}
+
+#[test]
+fn a_node_slot_follows_parent_replacements() {
+    let mut hydro = sync();
+    let first = hydro.element("b");
+    let object = hydro.object([("slot", first.into())]);
+    let state = hydro.reactive(object);
+    let root = mounted(&mut hydro, &[(&state.at("slot")).into()]);
+    assert_eq!(hydro.children(root).last(), Some(&first));
+    let next = hydro.element("i");
+    hydro.set_object(&state, [("slot", next.into())]);
+    assert_eq!(hydro.children(root).last(), Some(&next));
+    hydro.set_object(&state, [("slot", "done".into())]);
+    assert_eq!(hydro.text_content(root), "done");
 }

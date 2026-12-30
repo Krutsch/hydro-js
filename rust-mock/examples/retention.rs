@@ -192,6 +192,30 @@ fn audit_reactive_node_replacements(iterations: usize) -> Outcome {
     check_released(&mut hydro, "replace a reactive Node value", probes, &roots)
 }
 
+fn audit_shared_node_slots(iterations: usize) -> Outcome {
+    let mut hydro = Hydro::default();
+    hydro.set_global_schedule(false);
+    let site = hydro.template(&["<div><i>", "</i><u>", "</u></div>"]);
+    let mut roots = vec![Root::Template(site)];
+    let mut probes = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let node = hydro.element("b");
+        let slot = hydro.reactive(node);
+        probes.push(Root::Node(node));
+        let host = hydro.html(site, &[(&slot).into(), (&slot).into()]);
+        roots.push(Root::Unmount(hydro.render(host, None)));
+        roots.extend(slot.root());
+        hydro.set(&slot, "done");
+        assert_eq!(hydro.text_content(host), "done");
+    }
+    check_released(
+        &mut hydro,
+        "replace a shared Node with text",
+        probes,
+        &roots,
+    )
+}
+
 fn audit_object_replacement(iterations: usize) -> Outcome {
     let mut hydro = Hydro::default();
     hydro.set_global_schedule(false);
@@ -910,6 +934,7 @@ fn main() {
     outcomes.extend([
         audit_listener_swaps(iterations),
         audit_reactive_node_replacements(iterations),
+        audit_shared_node_slots(iterations),
         audit_object_replacement(iterations),
         audit_observer_stop(iterations, false),
         audit_observer_stop(iterations, true),

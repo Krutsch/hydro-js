@@ -1,4 +1,4 @@
-//! Behavior added or fixed between 2.0.0 and 2.4.0.
+//! Behavior added or fixed between 2.0.0 and 2.4.1.
 
 use hydro_mock::{Call, HtmlTagOptions, Hydro, Root, Slot, Value};
 use std::cell::{Cell, RefCell};
@@ -286,6 +286,34 @@ fn compiled_templates_clone_one_prototype_and_undo_a_failed_setup() {
 }
 
 #[test]
+fn nested_compiled_selects_finish_in_their_own_setup_scope() {
+    let mut hydro = sync();
+    let selected = hydro.reactive("b");
+    let markup = "<select><option value=\"a\"></option><option></option></select>";
+    let inner = hydro.compiled_template(markup, [], |hydro, select, values| {
+        hydro.bind_compiled_value(select, &values[0], Some("two-way"));
+        let option = hydro.children(select)[1];
+        hydro.bind_compiled_value(option, &"b".into(), Some("value"));
+    });
+    let outer = hydro.compiled_template(
+        markup,
+        [Root::CompiledTemplate(inner)],
+        move |hydro, select, values| {
+            hydro.bind_compiled_value(select, &values[0], Some("two-way"));
+            let nested = hydro.instantiate(inner, values);
+            assert_eq!(hydro.input_value(nested), "b");
+            hydro.discard_render_candidate(nested);
+            let option = hydro.children(select)[1];
+            hydro.bind_compiled_value(option, &"b".into(), Some("value"));
+        },
+    );
+    let select = hydro.instantiate(outer, &[(&selected).into()]);
+    assert_eq!(hydro.input_value(select), "b");
+    hydro.discard_render_candidate(select);
+    assert_eq!(hydro.memory_stats().node_traces, 0);
+}
+
+#[test]
 fn a_positional_view_drops_omitted_fields_and_rebuilds_other_rows() {
     let mut hydro = sync();
     let root = hydro.element("ul");
@@ -318,4 +346,154 @@ fn a_positional_view_drops_omitted_fields_and_rebuilds_other_rows() {
     hydro.set_array(&data, ["a".into(), "b".into()]);
     hydro.set_array(&data, ["c".into(), "d".into()]);
     assert_eq!(hydro.text_content(root), "cd");
+}
+
+#[test]
+fn a_live_node_switches_to_empty_text_and_releases_the_reopened_branch() {
+    let mut hydro = sync();
+    let open = hydro.reactive(true);
+    let label = hydro.reactive("before");
+    let captures = vec![label.root().unwrap()];
+    let branch = hydro.ternary_with(&open, captures, {
+        let label = label.clone();
+        move |hydro, open| {
+            if !open.truthy() {
+                return "".into();
+            }
+            let slot = Slot::from(&label);
+            hydro.h("b", &[("title", slot.clone())], &[slot]).into()
+        }
+    });
+    let root = hydro.h("div", &[], &[(&branch).into()]);
+    let unmount = hydro.render(root, None);
+    let first = *hydro.children(root).last().unwrap();
+    hydro.set(&open, false);
+    assert_eq!(hydro.text_content(root), "");
+    assert!(!hydro.is_connected(first));
+    hydro.set(&open, true);
+    let second = *hydro.children(root).last().unwrap();
+    hydro.set(&label, "after");
+    assert_ne!(first, second);
+    assert_eq!(hydro.attribute(first, "title"), Some("before"));
+    assert_eq!(hydro.attribute(second, "title"), Some("after"));
+
+    let mut roots = [&open, &label, &branch]
+        .map(|signal| signal.root().unwrap())
+        .to_vec();
+    roots.push(Root::Unmount(unmount));
+    hydro.collect(&roots);
+    assert!(!hydro.is_alive(first) && hydro.is_alive(second));
+    hydro.unmount(unmount);
+    hydro.append(hydro.body, root);
+    hydro.set(&open, false);
+    hydro.set(&label, "detached");
+    assert_eq!(hydro.children(root).last(), Some(&second));
+    assert_eq!(hydro.text_content(second), "after");
+    assert_eq!(hydro.memory_stats().node_traces, 0);
+}
+
+#[test]
+fn text_stays_live_after_a_node_and_is_disconnected_on_unmount() {
+    let mut hydro = sync();
+    let node = hydro.element("b");
+    let slot = hydro.reactive(node);
+    let root = hydro.h("div", &[], &[(&slot).into()]);
+    let unmount = hydro.render(root, None);
+    hydro.set(&slot, "none");
+    assert_eq!(hydro.text_content(root), "none");
+    let next = hydro.element("i");
+    hydro.set(&slot, next);
+    hydro.set(&slot, Value::Undefined);
+    assert_eq!(hydro.text_content(root), "");
+    hydro.set(&slot, "text that is longer than the first marker range");
+    assert_eq!(
+        hydro.text_content(root),
+        "text that is longer than the first marker range"
+    );
+    let signal = [slot.root().unwrap()];
+    hydro.collect(&[signal[0], Root::Unmount(unmount)]);
+    assert!(!hydro.is_alive(node) && !hydro.is_alive(next));
+    hydro.unmount(unmount);
+    assert_eq!(hydro.memory_stats().node_traces, 0);
+    hydro.collect(&signal);
+    assert!(!hydro.is_alive(root));
+}
+
+#[test]
+fn a_replaced_node_takes_its_binding_through_a_batch() {
+    let mut hydro = sync();
+    let slot = hydro.reactive("start");
+    let root = hydro.h("div", &[], &[(&slot).into(), (&slot).into()]);
+    hydro.render(root, None);
+    hydro.set(&slot, "ab");
+    assert_eq!(hydro.text_content(root), "abab");
+    let node = hydro.element("b");
+    let single = hydro.reactive(node);
+    let other = hydro.h("div", &[], &[(&single).into()]);
+    hydro.render(other, None);
+    hydro.batch(|hydro| {
+        hydro.set(&single, "one");
+        hydro.set(&single, "two");
+    });
+    assert_eq!(hydro.text_content(other), "two");
+    assert_eq!(hydro.memory_stats().node_traces, 3);
+}
+
+#[test]
+fn a_computed_array_filters_a_keyed_view() {
+    let mut hydro = sync();
+    let array = hydro.array([1.into(), 2.into(), 3.into()]);
+    let items = hydro.reactive(array);
+    let least = hydro.reactive(1);
+    let captures = [&items, &least].map(|signal| signal.root().unwrap());
+    let getter = hydro.getter(captures, {
+        let (items, least) = (items.clone(), least.clone());
+        move |hydro, _, _| {
+            let Value::Number(least) = hydro.get_value(&least) else {
+                unreachable!()
+            };
+            let visible: Vec<_> = (0..3)
+                .map(|index| hydro.get_value(&items.at(index)))
+                .filter(|item| matches!(item, Value::Number(id) if *id >= least))
+                .collect();
+            hydro.array(visible).into()
+        }
+    });
+    let visible = hydro.computed(getter);
+    let list = hydro.element("ul");
+    hydro.keyed_view(
+        list,
+        &visible,
+        [],
+        |_, item| match item {
+            Value::Number(id) => *id as i64,
+            _ => unreachable!(),
+        },
+        |hydro, item, _| hydro.h("li", &[], &[Slot::Value(item)]),
+    );
+    hydro.render(list, None);
+    let kept = hydro.children(list)[1];
+    hydro.set(&least, 2);
+    assert_eq!(hydro.text_content(list), "23");
+    assert_eq!(hydro.children(list)[0], kept);
+}
+
+#[test]
+fn unmount_releases_every_owner_of_an_element() {
+    let mut hydro = sync();
+    let array = hydro.array([1.into()]);
+    let list = hydro.reactive(array);
+    let user = hydro.object([("y", 1.into())]);
+    let user = hydro.reactive(user);
+    let site = hydro.template(&["<p bind=\"", " ", "\">x</p>"]);
+    let element = hydro.html(site, &[(&list).into(), (&user).into()]);
+    let unmount = hydro.render(element, None);
+    hydro.set_array(&list, [2.into()]);
+    hydro.set_object(&user, [("y", 2.into())]);
+    hydro.unmount(unmount);
+
+    hydro.render(element, None);
+    hydro.unset(&list);
+    hydro.unset(&user);
+    assert!(hydro.is_connected(element));
 }

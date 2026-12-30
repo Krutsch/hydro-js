@@ -331,8 +331,7 @@ impl Hydro {
                 for mut update in self.composition.publications.take().unwrap() {
                     self.attempt(&mut errors, |hydro| {
                         if let Some(current) = update.group.entry(&update.key)
-                            && (Rc::ptr_eq(&current, &update.entry)
-                                || update.entry.borrow().grew_into(&current.borrow()))
+                            && (update.entry.is(&current) || update.entry.grew_into(&current))
                         {
                             update.entry = current;
                             hydro.publish_dom_update(update);
