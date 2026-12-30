@@ -2,6 +2,11 @@
 
 > A lightweight reactive UI library via template literal tags.<br> Support in all modern Browsers and with Server-Side Rendering!
 
+**Building an app with a coding agent?** Start with the [hydro-js guide](skills/hydro-js/SKILL.md).
+It ships with the package. Add this line to your app's `AGENTS.md`:
+
+> Before writing or changing Hydro UI code, read `node_modules/hydro-js/skills/hydro-js/SKILL.md` and follow the examples for the installed version.
+
 ## Installation
 
 To bootstrap a new app:
@@ -22,10 +27,10 @@ Alternatively you can use a CDN:
 ```html
 <link
   rel="modulepreload"
-  href="https://unpkg.com/hydro-js@2.3.3/dist/reactivity.js"
+  href="https://unpkg.com/hydro-js@2.4.1/dist/reactivity.js"
 />
 <script type="module">
-  import { render, html } from "https://unpkg.com/hydro-js@2.3.3";
+  import { render, html } from "https://unpkg.com/hydro-js@2.4.1";
 </script>
 ```
 
@@ -49,13 +54,44 @@ standalone build loads in a single request:
   import {
     render,
     html,
-  } from "https://unpkg.com/hydro-js@2.3.3/dist/library.standalone.min.js";
+  } from "https://unpkg.com/hydro-js@2.4.1/dist/library.standalone.min.js";
 </script>
 ```
 
 It bundles its own reactive runtime, so its signals are not shared with
 `hydro-js/reactivity`, `hydro-js/renderer`, `composition`, `async`, `hydrate`, `debug`, or
 `jsx-runtime`. Use `library.js` or `library.min.js` with those entries.
+
+### TypeScript and JSX
+
+Types ship with the package. Pass a signal to a template to keep it live;
+`getValue(signal)` reads its current value once. This works under `strict`:
+
+```ts
+import { getValue, html, reactive, render } from "hydro-js";
+
+const count = reactive(0);
+const button = html<HTMLButtonElement>`<button
+  onclick=${() => count((n) => n + 1)}
+>
+  Clicked ${count} times
+</button>`;
+const unmount = render(button, "#app", false); // replaces #app immediately
+console.log(getValue(count));
+```
+
+`html` returns `Element | DocumentFragment | Text` by default. The optional type
+argument describes a known root, not a runtime check. For typed component props,
+import `ReactiveSignal<T>` (writable) or `ReadableSignal<T>` (also accepts
+computed values) from `hydro-js`.
+
+For JSX, set the automatic runtime in `tsconfig.json`:
+
+```json
+{ "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "hydro-js" } }
+```
+
+Event props use the lowercase DOM names, such as `onclick` and `oninput`.
 
 ## What's New in 2.3.0
 
@@ -687,7 +723,8 @@ button.addEventListener("click", () => count((value) => value + 1));
 ```
 
 Its public API is `reactive`, `observe`, `unobserve`, `unset`, `getValue`,
-`ternary`, `watchEffect`, `setAsyncUpdate`, `setGlobalSchedule`, and `hydro`.
+`ternary`, `watchEffect`, `setAsyncUpdate`, `setGlobalSchedule`, `hydro`, and
+the types `ReactiveSignal`, `ReadonlySignal`, `ReadableSignal` and `reactiveObject`.
 Other exports of this module are internal to Hydro's entries and may change in
 any release. The public functions are the same functions as the ones exported by `hydro-js`, so signals created through
 either entry work with `html`, `render`, `view`, and the optional entries.
@@ -700,16 +737,17 @@ registers its DOM bindings.
 args: value: `any`<br>
 returns: unique `Proxy`
 
-Returns a Proxy object that can be used within `html`. The Proxy is wrapping a function that can set the value. There are two ways to call the function (see `Nested Reactivity 2`. If the Proxy will be called with a function, then the argument of the passed in function will be provided as the current value for the Proxy, otherwise it will take the new argument as new value.
-The actual value will be set on the hydro Proxy.
-<br><em> Special behaviour for (prev) functions: the old value will be kept, if the returned value is undefined.</em>
+Call the signal to write a value or pass an updater that receives the current
+value. Returning `undefined` or `null` from an updater keeps the current value.
+Calling `signal()` with no arguments writes `undefined`; use `getValue(signal)`
+to read. Writing `signal(null)` directly deletes the value and its bindings.
 
 #### Example
 
 ```js
 const data = reactive({ value: 42 });
 render(html`<p>${data.value} €</p>`);
-data((prev) => (prev.value = 21)); // Change the value
+data.value.setter(21); // Change just this field
 ```
 
 ### observe
@@ -733,7 +771,9 @@ observe(person.name, (newValue) => console.log(`Name changed to ${newValue}`));
 person.name.setter("Definitely not Steve"); // Change the value
 ```
 
-In JavaScript, `person.name("Definitely not Steve")` also writes the nested path. Use `.setter()` for the typed nested form in TypeScript.
+`person.name("Definitely not Steve")` also writes the nested path. Use the
+function returned by `observe()` to stop listening before unsetting the signal
+if the callback cannot handle a final `null` value.
 
 ### unobserve
 
@@ -767,13 +807,13 @@ stop();
 args: `ReturnType<typeof reactive>`<br>
 returns: currently set value
 
-Returns the value inside the the Proxy. getValue is needed because a reactive Proxy does not have access to the value.
+Pass the signal itself, including for nested paths. Reading a value does not clone it.
 
 #### Example
 
 ```js
 const person = reactive({ name: "Steve" });
-console.log(getValue(person.name)); // Get curent name
+console.log(getValue(person.name)); // "Steve"
 ```
 
 ### setAsyncUpdate
@@ -804,7 +844,14 @@ args:
 
 returns: `ReturnType<typeof reactive>`
 
-In order to track a ternary in a template literal, this function has to be used. The proxy parameter (4th) is optional, if the first parameter is a reactive Proxy. Otherwise, the condition function is being executed, whenever the Proxy value changes, which will update the DOM to either the trueVal or the falseVal, depending on the return value. If trueVal is a function, then it will be executed. The same applies for falseVal.
+Use `ternary(signal, yes, no)` for a live condition. For a predicate, pass its
+signal as the fourth argument: `ternary((n) => n > 9, "Full", "", count)`.
+Pass markup as a function that returns one root element so each switch creates
+fresh bindings. Use `""` to show nothing, e.g.
+``ternary(open, () => html`<p>${message}</p>`, "")``.
+For independent locations, create a separate `ternary()` for each slot: a DOM
+node can only have one position, so interpolating the same node-valued signal
+twice does not create two copies.
 
 A ternary subscribes to its condition until its returned reactive value is unset. If it is owned by a DOM element, dispose it from that element's cleanup hook; otherwise call `unset()` when the derived value is no longer needed.
 
@@ -877,7 +924,7 @@ Render the elements whenever the data changes. The default three-argument call r
 args:
 
 - root: `Element` or `string` (document CSS selector)<br>
-- data: `ReturnType<typeof reactive>`<br>
+- data: `ReturnType<typeof reactive>`; with `{ key }` also a nested path or a `computed()` array<br>
 - renderFunction: `function`, args: item: `any`, i: `number`<br>
 
 #### Example

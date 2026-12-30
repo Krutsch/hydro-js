@@ -1378,7 +1378,7 @@ function createViewHtmlApp(): PerfApp {
 
 function createReactiveViewApp(buildRow: RowBuilder): PerfApp {
   const { table, tbody } = createTable();
-  const data = reactive<Row[]>([]) as any;
+  const data = reactive<Row[]>([]);
   const selected = reactive<number | null>(null) as any;
 
   view(`#${tbody.id}`, data, (row: Row, index: number) => {

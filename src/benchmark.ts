@@ -269,6 +269,23 @@ export async function runScenarios(deps: BenchDeps): Promise<BenchReport> {
   unset(nodeSlot);
   unset(nodeSlotUser);
 
+  // Keep both slots mounted: a stale second binding would retain the old node.
+  const releaseSlots: Array<() => void> = [];
+  await scenario("replace a shared Node with text", false, (refs) => {
+    for (let index = 0; index < N; index++) {
+      const slot = reactive(document.createElement("b"));
+      refs.push(new WeakRef(getValue(slot)));
+      const unmount = render(html`<div><i>${slot}</i><u>${slot}</u></div>`);
+      slot("done");
+      releaseSlots.push(() => {
+        unmount();
+        unset(slot);
+      });
+    }
+  });
+  for (const release of releaseSlots) release();
+  releaseSlots.length = 0;
+
   // Replacing a reactive object moves its bindings to the new object. Unmount
   // must still find and release them there: with no later update to prune
   // detached nodes, they would otherwise stay on the long-lived object.

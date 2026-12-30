@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { getValue, observe, reactive, ternary } from "hydro-js/reactivity";
+import { getValue, observe, reactive, ternary, unset } from "hydro-js/reactivity";
 
 test("signal paths read, write and format per path", () => {
   const state: any = reactive({ user: { name: "a", age: 1 } });
@@ -41,6 +41,27 @@ test("setters on reactive objects notify observers of the fields they write", ()
     observe(state.celsius, (value: number) => seen.push(value));
     state.fahrenheit(212);
     assert.deepEqual(seen, [100]);
+  }
+});
+
+test("updaters, observers and nested reads infer their value types", () => {
+  const user = reactive({ name: "a", age: 1 });
+  const count = reactive(1);
+  const names: string[] = [];
+  const stop = observe(user.name, (name) => names.push(name.toUpperCase()));
+  user.name.setter("b");
+  count((value) => value + 1);
+  const big = ternary((value) => value.toFixed(0) === "2", "yes", "no", count);
+  try {
+    assert.deepEqual(names, ["B"]);
+    assert.equal(getValue(user.name).length, 1);
+    assert.equal(getValue(user.age).toFixed(1), "1.0");
+    assert.equal(getValue(big), "yes");
+  } finally {
+    stop();
+    unset(big);
+    unset(count);
+    unset(user);
   }
 });
 

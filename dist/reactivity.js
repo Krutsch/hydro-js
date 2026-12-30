@@ -71,13 +71,36 @@ export function rawOf(value) {
 export function isProxy(value) {
     return value["isProxy" /* ProxyProperty.isProxy */];
 }
+/**
+ * Chooses whether `render()` and DOM updates run in a scheduled task (`true`,
+ * the default) or synchronously. Pass `false` in tests that assert on the DOM
+ * right after a write.
+ */
 export function setGlobalSchedule(willSchedule) {
     globalSchedule = willSchedule;
     asyncUpdates = undefined;
 }
+/** Chooses whether `render()` diffing may reuse mounted elements. Default: `true`. */
 export function setReuseElements(willReuse) {
     reuseElements = willReuse;
 }
+/**
+ * Creates a signal. Put the signal itself (not `getValue(signal)`) into `html`,
+ * `h()`, or JSX to keep that spot live.
+ *
+ * - Read: `getValue(count)`. Write: `count(1)` or `count((n) => n + 1)`.
+ *   `count()` is not a read; it writes `undefined`.
+ * - A signal is a Proxy: always truthy, never equal to its value.
+ * - Nested paths are signals too: `getValue(user.name)`, and
+ *   `user.name.setter("Ada")` to write.
+ * - Write a new array or object for lists: `list((items) => [...items, item])`.
+ * - Writing `null` deletes the value and its bindings. Use `undefined` or `""`
+ *   for "empty".
+ *
+ * @example
+ * const count = reactive(0);
+ * render(html`<button onclick=${() => count((n) => n + 1)}>${count}</button>`);
+ */
 export function reactive(initial) {
     return signalAt(storeSignal(initial), initial);
 }
@@ -264,6 +287,11 @@ function reactiveParent(signal) {
     const parent = keys.length === 1 ? hydro : resolveObject(keys)[1];
     return [lastProp, parent];
 }
+/**
+ * Deletes the signal's value, observers, and bindings. Use it for signals whose
+ * lifetime ends before the page's, for example
+ * `onCleanup(unset, element, signal)`.
+ */
 export function unset(signal) {
     if (readonlySignal in signal) {
         signal.dispose();
@@ -285,6 +313,7 @@ function unsetKey(parent, key) {
         notifyRendererSubscribers(hydroTarget, key, true);
     Reflect.set(parent, key, null);
 }
+/** Overrides `setGlobalSchedule()` for DOM updates of one signal. */
 export function setAsyncUpdate(signal, asyncUpdate) {
     overrideAsync(rawOf(reactiveParent(signal)[1]), asyncUpdate);
 }
@@ -305,6 +334,7 @@ export function observe(signal, fn) {
     const [lastProp, parent] = reactiveParent(signal);
     return parent.observe(lastProp, fn);
 }
+/** Removes every observer of the signal. To remove one, call its stop function. */
 export function unobserve(signal) {
     const [lastProp, parent] = reactiveParent(signal);
     parent.unobserve(lastProp);
@@ -373,6 +403,11 @@ function trackDependency(tracker, target, key) {
     else
         tracker.set(target, new Set([key]));
 }
+/**
+ * Runs `fn` now and again whenever a signal it read through `getValue()` during
+ * that first run changes. Returns a stop function. For dependencies that change
+ * between runs, use `effect()` from `hydro-js/composition`.
+ */
 export function watchEffect(fn) {
     const tracker = new Map();
     const previousTracker = currentTracker;
@@ -566,6 +601,11 @@ function releaseProxy(proxy, target, key) {
         bindings.releaseNodes(proxy);
     }
 }
+function needsProxy(value) {
+    return (isObject(value) &&
+        !isProxy(value) &&
+        !nodeBindings.some((bindings) => bindings.isNode(value)));
+}
 const proxyHandler = {
     set(target, key, val, receiver) {
         if (target === hydroTarget && readonlyKeys?.has(key)) {
@@ -646,16 +686,14 @@ const proxyHandler = {
             return didSet;
         }
         let didSet;
-        const freshObject = isObject(val) &&
-            !isProxy(val) &&
-            !nodeBindings.some((bindings) => bindings.isNode(val));
+        const freshObject = needsProxy(val);
         if (freshObject) {
             didSet = Reflect.set(target, key, generateProxy(val), writeTo);
             const subKeys = Object.keys(val);
             for (let index = 0; index < subKeys.length; index++) {
                 const subKey = subKeys[index];
                 const subVal = val[subKey];
-                if (isObject(subVal) && !isProxy(subVal)) {
+                if (needsProxy(subVal)) {
                     Reflect.set(val, subKey, generateProxy(subVal));
                 }
             }
