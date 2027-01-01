@@ -7,12 +7,16 @@ dist/*
 !dist/library.d.ts
 !dist/reactivity.js
 !dist/reactivity.d.ts
+!dist/compiled.js
+!dist/compiled.d.ts
 !dist/renderer.js
 !dist/renderer.d.ts
 !dist/composition.js
 !dist/composition.d.ts
 !dist/async.js
 !dist/async.d.ts
+!dist/worker.js
+!dist/worker.d.ts
 !dist/hydrate.js
 !dist/hydrate.d.ts
 !dist/debug.js

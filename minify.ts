@@ -7,7 +7,7 @@ import { minify } from "oxc-minify";
 for (const [name, bundle] of [
   ["library.min.js", false],
   ["library.standalone.min.js", true],
-]) {
+] as const) {
   const { outputFiles } = await build({
     entryPoints: ["dist/library.js"],
     bundle,

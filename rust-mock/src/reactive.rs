@@ -58,6 +58,13 @@ impl Entry {
         }
     }
 
+    fn is_whole_text(&self) -> bool {
+        matches!(self, Self::One(trace) if {
+            let change = trace.borrow();
+            !change.node_slot && change.range.is_none()
+        })
+    }
+
     fn traces(&self) -> Changes {
         match self {
             Self::One(trace) => vec![trace.clone()],
@@ -225,6 +232,10 @@ impl Value {
             Self::String(value) => !value.is_empty(),
             _ => true,
         }
+    }
+
+    fn is_primitive(&self) -> bool {
+        matches!(self, Self::Bool(_) | Self::Number(_) | Self::String(_))
     }
 
     pub(super) fn is_nullish(&self) -> bool {
@@ -547,8 +558,12 @@ impl Hydro {
     }
 
     pub fn set_async_update(&mut self, signal: &Reactive, enabled: bool) {
-        let (owner, _) = self.reactive_parent(signal);
-        self.async_updates.insert(owner, enabled);
+        let (owner, key) = self.reactive_parent(signal);
+        if owner == self.root {
+            self.signal_schedules.insert(key, enabled);
+        } else {
+            self.async_updates.insert(owner, enabled);
+        }
     }
 
     fn is_async(&self, owner: Proxy) -> bool {
@@ -561,6 +576,7 @@ impl Hydro {
     pub fn set_global_schedule(&mut self, enabled: bool) {
         self.global_schedule = enabled;
         self.async_updates = HashMap::new();
+        self.signal_schedules.clear();
     }
 
     pub fn set_key(&mut self, owner: Proxy, key: &str, value: impl Into<Value>) {
@@ -888,7 +904,7 @@ impl Hydro {
         let keep = |trace: &Trace| {
             let taken = source.is_none() || trace.borrow().source.as_deref() == source;
             if taken {
-                to.add(trace.clone());
+                self.add_trace(to, trace.clone());
             }
             !taken
         };
@@ -966,8 +982,15 @@ impl Hydro {
             return;
         }
         let dom_value = self.proxy_value(owner, value.clone());
+        let deferred = if owner == self.root {
+            self.signal_schedules
+                .get(key)
+                .copied()
+                .unwrap_or(self.global_schedule)
+        } else {
+            self.is_async(owner)
+        };
         for group in groups {
-            let deferred = self.is_async(owner);
             self.queue_dom_update(deferred, &group, key, &dom_value, previous);
         }
     }
@@ -1027,6 +1050,7 @@ impl Hydro {
         }
         record.values.remove(key);
         if owner == self.root {
+            self.signal_schedules.remove(key);
             self.take_reactive_source(&old, key);
             self.notify_renderer(owner, key);
         }
@@ -1396,8 +1420,41 @@ impl Hydro {
                 }
                 group
             });
-        group.add(trace.clone());
+        let before = group.entry(key);
+        let added = match &before {
+            Some(Entry::One(first)) => first.borrow().node != node,
+            Some(Entry::Many(nodes)) => !nodes.borrow().contains_key(&node),
+            None => false,
+        };
+        if let Some(queue) = self.add_trace(&group, trace.clone())
+            && added
+        {
+            let mut queue = queue.borrow_mut();
+            let last = queue.last.clone();
+            queue.added.insert(node, last);
+        }
         trace
+    }
+
+    /// A second binding turns a single change into a map, which takes over its queue.
+    fn add_trace(&self, group: &Traces, trace: Trace) -> Option<Rc<RefCell<DomQueue>>> {
+        let key = trace.borrow().key.clone();
+        let before = group.entry(&key);
+        group.add(trace);
+        let queue = self.dom_queue(&before?)?;
+        queue.borrow_mut().entry = group.entry(&key)?;
+        Some(queue)
+    }
+
+    fn dom_queue(&self, entry: &Entry) -> Option<Rc<RefCell<DomQueue>>> {
+        self.dom_queues
+            .iter()
+            .find(|queue| queue.borrow().entry.is(entry))
+            .cloned()
+    }
+
+    fn remove_dom_queue(&mut self, queue: &Rc<RefCell<DomQueue>>) {
+        self.dom_queues.retain(|other| !Rc::ptr_eq(other, queue));
     }
 
     fn track_change(&mut self, node: Node, trace: Trace) {
@@ -1412,6 +1469,13 @@ impl Hydro {
         if all.is_empty() {
             *traces = None;
         }
+    }
+
+    fn still_tracked(&self, node: Node, trace: &Trace) -> bool {
+        self.nodes[&node]
+            .traces
+            .as_ref()
+            .is_some_and(|all| all.iter().any(|other| Rc::ptr_eq(other, trace)))
     }
 
     pub(super) fn bind_node_slot(&mut self, node: Node, path: &[String], owner: Proxy) {
@@ -1589,19 +1653,95 @@ impl Hydro {
     }
 
     pub(super) fn publish_dom_update(&mut self, update: DomUpdate) {
-        if update.deferred {
-            let update = Rc::new(update);
-            let captured = update.clone();
-            self.schedule_with(
-                move || captured.roots(),
-                move |hydro| hydro.update_dom(&update),
-            );
-        } else {
-            self.update_dom(&update);
+        let queue = self.dom_queue(&update.entry);
+        if !update.deferred {
+            let mut update = update;
+            if let Some(queue) = &queue {
+                // Cancels the older tasks, so replace what is mounted now.
+                self.remove_dom_queue(queue);
+                update.old = queue.borrow().previous.clone();
+            }
+            self.update_dom(&update, queue.as_deref(), usize::MAX);
+            return;
         }
+
+        if let Some(queue) = &queue {
+            let queue = queue.borrow();
+            let mut last = queue.last.borrow_mut();
+            if last.order == self.task_order
+                && update.entry.is_whole_text()
+                && last.value.is_primitive()
+                && update.value.is_primitive()
+            {
+                last.value = update.value;
+                return;
+            }
+        }
+
+        let DomUpdate {
+            group,
+            key,
+            entry,
+            value,
+            old,
+            ..
+        } = update;
+        let order = self.task_order + 1;
+        let task = Rc::new(RefCell::new(DomTask { value, order }));
+        let queue = if let Some(queue) = queue {
+            queue.borrow_mut().last = task.clone();
+            queue
+        } else {
+            let queue = Rc::new(RefCell::new(DomQueue {
+                entry,
+                previous: old,
+                last: task.clone(),
+                added: HashMap::new(),
+            }));
+            self.dom_queues.push(queue.clone());
+            queue
+        };
+        let captured = (group.clone(), queue.clone(), task.clone());
+        self.schedule_with(
+            move || {
+                let (group, queue, task) = &captured;
+                let mut roots = group.roots();
+                roots.extend(queue.borrow().roots());
+                roots.extend(task.borrow().value.root());
+                roots
+            },
+            move |hydro| hydro.run_dom_task(group, key, &queue, &task),
+        );
     }
 
-    fn update_dom(&mut self, update: &DomUpdate) {
+    fn run_dom_task(
+        &mut self,
+        group: Traces,
+        key: String,
+        queue: &Rc<RefCell<DomQueue>>,
+        task: &Rc<RefCell<DomTask>>,
+    ) {
+        if !self.dom_queues.iter().any(|other| Rc::ptr_eq(other, queue)) {
+            return;
+        }
+        let DomTask { value, order } = task.borrow().clone();
+        let entry = queue.borrow().entry.clone();
+        let old = std::mem::replace(&mut queue.borrow_mut().previous, value.clone());
+        if Rc::ptr_eq(&queue.borrow().last, task) {
+            self.remove_dom_queue(queue);
+        }
+        let update = DomUpdate {
+            deferred: true,
+            group,
+            key,
+            entry,
+            value,
+            old,
+        };
+        self.update_dom(&update, Some(queue.as_ref()), order);
+    }
+
+    fn update_dom(&mut self, update: &DomUpdate, queue: Option<&RefCell<DomQueue>>, order: usize) {
         let DomUpdate {
             group,
             key,
@@ -1615,6 +1755,9 @@ impl Hydro {
         let emptied = match entry {
             Entry::One(trace) => {
                 let node = trace.borrow().node;
+                if update.deferred && !self.still_tracked(node, trace) {
+                    return;
+                }
                 self.apply_node_changes(
                     node,
                     std::slice::from_ref(trace),
@@ -1629,11 +1772,22 @@ impl Hydro {
                 let snapshot = nodes.borrow().clone();
                 let mut rekeyed = Vec::new();
                 for (node, changes) in snapshot {
+                    if update.deferred && !self.still_tracked(node, &changes[0]) {
+                        continue;
+                    }
+                    let initial = queue.and_then(|queue| queue.borrow().added.get(&node).cloned());
+                    if let Some(initial) = &initial {
+                        if order <= initial.borrow().order {
+                            continue;
+                        }
+                        queue.unwrap().borrow_mut().added.remove(&node);
+                    }
+                    let initial = initial.map(|task| task.borrow().value.clone());
                     let next = self.apply_node_changes(
                         node,
                         &changes,
                         value,
-                        old,
+                        initial.as_ref().unwrap_or(old),
                         &mut replaced,
                         &mut errors,
                     );
@@ -1661,6 +1815,28 @@ impl Hydro {
         report(errors);
     }
 
+    fn awaiting_mount(&self, node: Node) -> bool {
+        self.pending_renders.iter().any(|(handle, candidate)| {
+            if !self.unmounts.contains_key(handle) {
+                return false;
+            }
+            let root = match candidate {
+                RenderCandidate::Node(root) => *root,
+                RenderCandidate::Signal(signal) => {
+                    let (key, path) = signal.0.split_last().unwrap();
+                    let Some(owner) = self.peek_proxy(path) else {
+                        return false;
+                    };
+                    let Value::Node(root) = self.peek(owner, key) else {
+                        return false;
+                    };
+                    root
+                }
+            };
+            self.contains(root, node)
+        })
+    }
+
     fn apply_node_changes(
         &mut self,
         node: Node,
@@ -1670,7 +1846,7 @@ impl Hydro {
         replaced: &mut Vec<Node>,
         errors: &mut Errors,
     ) -> Option<Node> {
-        if !self.ignore_is_connected && !self.is_connected(node) {
+        if !self.ignore_is_connected && !self.is_connected(node) && !self.awaiting_mount(node) {
             self.untrack_changes(node, changes);
             return None;
         }
@@ -1683,10 +1859,20 @@ impl Hydro {
             if next == node {
                 return Some(node);
             }
-            self.replace_element(next, node, errors);
+            let mut owner = None;
+            if self.replace_pending_root(node, next) {
+                self.run_lifecycle(node, true, errors);
+            } else {
+                if self.parent(node).is_some() {
+                    owner = self.move_render_root(node, next);
+                }
+                self.replace_element(next, node, errors);
+            }
             replaced.push(node);
             self.untrack_changes(node, changes);
-            if self.nodes[&next].kind == NodeKind::Fragment {
+            if self.nodes[&next].kind == NodeKind::Fragment
+                || owner.is_some_and(|owner| !self.nodes[&next].render_owner.ptr_eq(&owner))
+            {
                 return None;
             }
             for trace in changes {
@@ -1802,6 +1988,30 @@ impl Hydro {
         }
         Some(node)
     }
+}
+
+/// Scheduled writes of one entry, listed in `dom_queues` until the last one ran.
+pub(super) struct DomQueue {
+    entry: Entry,
+    /// What the DOM shows until the next task of this queue runs.
+    previous: Value,
+    last: Rc<RefCell<DomTask>>,
+    /// Nodes bound while tasks were pending already show the value of that task.
+    added: HashMap<Node, Rc<RefCell<DomTask>>>,
+}
+
+impl DomQueue {
+    fn roots(&self) -> Vec<Root> {
+        let mut roots = self.entry.roots();
+        roots.extend(self.previous.root());
+        roots
+    }
+}
+
+#[derive(Clone)]
+struct DomTask {
+    value: Value,
+    order: usize,
 }
 
 pub(super) struct DomUpdate {

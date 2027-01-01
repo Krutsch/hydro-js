@@ -458,6 +458,28 @@ fn audit_current_runtime(iterations: usize) -> Vec<Outcome> {
             "view + ternary(shared, never-nulled) + bind: repeated create/clear",
             |h, count| cleared_rows(h, count, false),
         ),
+        audit("unmount after reactive root replacement", |hydro, count| {
+            let slot = hydro.reactive("start");
+            let label = hydro.reactive("label");
+            let site = hydro.template(&["<b>", "</b>"]);
+            let mut roots = vec![
+                slot.root().unwrap(),
+                label.root().unwrap(),
+                Root::Template(site),
+            ];
+            let mut probes = Vec::new();
+            for _ in 0..count {
+                let before = hydro.bound_text(&slot);
+                let stop = hydro.render(before, None);
+                let after = hydro.html(site, &[(&label).into()]);
+                hydro.set(&slot, after);
+                hydro.unmount(stop);
+                roots.push(Root::Unmount(stop));
+                probes.extend([Root::Node(before), Root::Node(after)]);
+                hydro.set(&slot, "start");
+            }
+            (probes, roots)
+        }),
         audit("scheduled render handles release trees", |hydro, count| {
             hydro.set_global_schedule(true);
             let mut probes = Vec::new();

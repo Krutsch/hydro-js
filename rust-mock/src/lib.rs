@@ -19,13 +19,13 @@ use keyed_class::KeyedClassRecord;
 pub use keyed_class::{KeyedClass, KeyedClassBinding};
 pub use promise::Promise;
 pub use reactive::{AttributeBinding, ObserverMapId, Subscription};
-use reactive::{Changes, Traces, Tracker};
+use reactive::{Changes, DomQueue, Traces, Tracker};
 pub use renderer::{Child, HostNode, Mount, Renderer, RendererHost};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 pub use template::{CompiledTemplate, HtmlTagOptions, Slot, Template};
 use template::{CompiledTemplateRecord, TemplateRecord};
 
@@ -243,11 +243,16 @@ struct Job {
     run: Box<dyn FnOnce(&mut Hydro)>,
 }
 
+enum RenderCandidate {
+    Node(Node),
+    Signal(Reactive),
+}
+
 enum UnmountRecord {
     Pending,
     Committed(Unmount),
     /// The node list is shared with `fragmentToElements` for fragments.
-    Targets(RenderedNodes, Vec<bool>),
+    Targets(RenderedNodes),
     Hydrated {
         container: Node,
         roots: Vec<Node>,
@@ -255,7 +260,12 @@ enum UnmountRecord {
     },
 }
 
-type RenderedNodes = Rc<RefCell<Vec<Node>>>;
+#[derive(Default)]
+struct RenderTargets {
+    nodes: Vec<Node>,
+    connected: Vec<bool>,
+}
+type RenderedNodes = Rc<RefCell<RenderTargets>>;
 
 struct TwoWayBinding {
     listener: Handler,
@@ -296,6 +306,7 @@ struct NodeRecord {
     parsed_root_id: Option<usize>,
     children: Vec<Node>,
     rendered: RenderedNodes,
+    render_owner: Weak<RefCell<RenderTargets>>,
     attrs: BTreeMap<String, String>,
     traces: Option<Changes>,
     bound: Vec<Proxy>,
@@ -336,6 +347,9 @@ pub struct Hydro {
     pub track_native_events: bool,
     global_schedule: bool,
     async_updates: HashMap<Proxy, bool>,
+    signal_schedules: HashMap<String, bool>,
+    task_order: usize,
+    dom_queues: Vec<Rc<RefCell<DomQueue>>>,
     server_side: bool,
     root: Proxy,
     next_id: usize,
@@ -346,6 +360,7 @@ pub struct Hydro {
     proxies: HashMap<Proxy, ProxyRecord>,
     handlers: HashMap<Handler, HandlerRecord>,
     unmounts: HashMap<Unmount, UnmountRecord>,
+    pending_renders: HashMap<Unmount, RenderCandidate>,
     server_unmounts: BTreeSet<Unmount>,
     jobs: VecDeque<Job>,
     background_jobs: VecDeque<Job>,
@@ -413,6 +428,9 @@ impl Hydro {
             track_native_events: true,
             global_schedule: true,
             async_updates: HashMap::new(),
+            signal_schedules: HashMap::new(),
+            task_order: 0,
+            dom_queues: Vec::new(),
             server_side,
             root: Proxy(0),
             next_id: 1,
@@ -423,6 +441,7 @@ impl Hydro {
             proxies: HashMap::from([(Proxy(0), ProxyRecord::default())]),
             handlers: HashMap::new(),
             unmounts: HashMap::new(),
+            pending_renders: HashMap::new(),
             server_unmounts: BTreeSet::new(),
             jobs: VecDeque::new(),
             background_jobs: VecDeque::new(),
@@ -480,6 +499,7 @@ impl Hydro {
                 parsed_root_id: None,
                 children: Vec::new(),
                 rendered: RenderedNodes::default(),
+                render_owner: Weak::new(),
                 attrs: BTreeMap::new(),
                 traces: None,
                 bound: Vec::new(),
@@ -598,6 +618,7 @@ impl Hydro {
         captures: impl Fn() -> Vec<Root> + 'static,
         run: impl FnOnce(&mut Hydro) + 'static,
     ) {
+        self.task_order += 1;
         self.jobs.push_back(Job {
             captures: Box::new(captures),
             run: Box::new(run),
@@ -605,6 +626,7 @@ impl Hydro {
     }
 
     fn schedule_background(&mut self, run: impl FnOnce(&mut Hydro) + 'static) {
+        self.task_order += 1;
         self.background_jobs.push_back(Job {
             captures: Box::new(Vec::new),
             run: Box::new(run),
@@ -686,6 +708,15 @@ impl Hydro {
                 .map(|root| ("scheduled task", root)),
         );
         roots.extend(
+            self.pending_renders
+                .values()
+                .filter_map(|candidate| match candidate {
+                    RenderCandidate::Node(node) => Some(Root::Node(*node)),
+                    RenderCandidate::Signal(signal) => signal.root(),
+                })
+                .map(|root| ("scheduled task", root)),
+        );
+        roots.extend(
             self.pending_rows
                 .iter()
                 .flatten()
@@ -731,6 +762,7 @@ impl Hydro {
                         record
                             .rendered
                             .borrow()
+                            .nodes
                             .iter()
                             .map(|child| ("fragmentToElements", Root::Node(*child))),
                     );
@@ -859,10 +891,11 @@ impl Hydro {
                 }
             }
             Root::Unmount(handle) => match self.unmounts.get(&handle) {
-                Some(UnmountRecord::Targets(nodes, _)) => {
+                Some(UnmountRecord::Targets(nodes)) => {
                     edges.extend(
                         nodes
                             .borrow()
+                            .nodes
                             .iter()
                             .map(|&node| ("unmount closure", Root::Node(node))),
                     );
@@ -1250,6 +1283,102 @@ mod tests {
     }
 
     #[test]
+    fn unmount_tracks_reactive_root_replacements() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let slot = hydro.reactive("initial");
+        let root = hydro.bound_text(&slot);
+        let handle = hydro.render(root, None);
+        let next = hydro.element("strong");
+        hydro.set(&slot, next);
+        hydro.set(&slot, "updated");
+        let text = hydro.children(hydro.body)[0];
+        assert_eq!(hydro.text_content(text), "updated");
+        hydro.collect(&[Root::Unmount(handle)]);
+        assert!(!hydro.is_alive(root) && !hydro.is_alive(next));
+        let fragment = hydro.fragment();
+        let label = hydro.reactive("label");
+        let child = hydro.bound_text(&label);
+        let sibling = hydro.element("br");
+        hydro.append(fragment, child);
+        hydro.append(fragment, sibling);
+        hydro.set(&slot, fragment);
+        assert_eq!(hydro.children(hydro.body), &[child, sibling]);
+        hydro.detach(child);
+        hydro.unmount(handle);
+        assert!(hydro.children(hydro.body).is_empty());
+        assert!(hydro.nodes[&child].traces.is_none());
+        hydro.collect(&[Root::Unmount(handle)]);
+        assert!(!hydro.is_alive(text) && !hydro.is_alive(child) && !hydro.is_alive(sibling));
+    }
+
+    #[test]
+    fn retained_fragment_tracks_changes_without_an_unmount_handle() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let slot = hydro.reactive("start");
+        let text = hydro.bound_text(&slot);
+        let fragment = hydro.fragment();
+        hydro.append(fragment, text);
+        hydro.render(fragment, None);
+        hydro.collect(&[Root::Node(fragment), slot.root().unwrap()]);
+        let next = hydro.element("strong");
+        hydro.set(&slot, next);
+        let last = hydro.text("final");
+        hydro.render(last, Some(fragment));
+        assert_eq!(hydro.children(hydro.body), &[last]);
+    }
+
+    #[test]
+    fn cleanup_can_replace_a_later_root_with_a_fragment() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let slot = hydro.reactive("start");
+        let text = hydro.bound_text(&slot);
+        let root = hydro.fragment();
+        let first = hydro.element("i");
+        hydro.append(root, first);
+        hydro.append(root, text);
+        let replacement = hydro.fragment();
+        for _ in 0..2 {
+            let child = hydro.element("b");
+            hydro.append(replacement, child);
+        }
+        let cleanup = hydro.handler(
+            "replace",
+            [slot.root().unwrap(), Root::Node(replacement)],
+            move |hydro, _| {
+                hydro.set(&slot, replacement);
+            },
+        );
+        hydro.on_cleanup(first, cleanup);
+        let handle = hydro.render(root, None);
+        hydro.unmount(handle);
+        assert!(hydro.children(replacement).is_empty());
+        assert!(hydro.children(hydro.body).is_empty());
+    }
+
+    #[test]
+    fn old_root_cleanup_can_unmount_the_replacement() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let slot = hydro.reactive("start");
+        let root = hydro.bound_text(&slot);
+        let handle = hydro.render(root, None);
+        let stop = hydro.handler("stop", [Root::Unmount(handle)], move |hydro, _| {
+            hydro.unmount(handle);
+        });
+        hydro.on_cleanup(root, stop);
+        let next = hydro.element("strong");
+        hydro.set(&slot, next);
+        assert!(!hydro.is_connected(next));
+        assert!(hydro.nodes[&next].traces.is_none());
+        hydro.append(hydro.body, next);
+        hydro.set(&slot, "late");
+        assert_eq!(hydro.children(hydro.body), &[next]);
+    }
+
+    #[test]
     fn unmount_cleans_up_a_mounted_fragment_after_native_removal() {
         let mut hydro = Hydro::default();
         hydro.set_global_schedule(false);
@@ -1450,6 +1579,66 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_text_writes_are_isolated_and_can_be_superseded() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let count = hydro.reactive(0);
+        let other = hydro.reactive(0);
+        let text = hydro.bound_text(&count);
+        let sibling = hydro.bound_text(&other);
+        hydro.render_now(text, None);
+        hydro.render_now(sibling, None);
+        hydro.set_async_update(&count, true);
+        hydro.set(&count, 1);
+        hydro.set(&other, 1);
+        assert_eq!(hydro.text_content(text), "0");
+        assert_eq!(hydro.text_content(sibling), "1");
+        hydro.set_async_update(&count, false);
+        hydro.set(&count, 2);
+        hydro.flush();
+        assert_eq!(hydro.text_content(text), "2");
+        hydro.set_async_update(&count, true);
+        let before = hydro.text_writes;
+        for value in 3..=102 {
+            hydro.set(&count, value);
+        }
+        hydro.flush();
+        assert_eq!(hydro.text_writes - before, 1);
+        assert_eq!(hydro.text_content(text), "102");
+        hydro.set(&count, "last");
+        hydro.unset(&count);
+        assert!(hydro.signal_schedules.is_empty());
+        hydro.flush();
+        assert_eq!(hydro.text_content(text), "last");
+        assert!(hydro.dom_queues.is_empty());
+    }
+
+    #[test]
+    fn scheduled_writes_skip_disposed_bindings_on_reused_nodes() {
+        let mut hydro = Hydro::default();
+        for shared in [false, true] {
+            let signal = hydro.reactive("before");
+            let text = hydro.bound_text(&signal);
+            let mounted = hydro.render_now(text, None);
+            let sibling = shared.then(|| hydro.bound_text(&signal));
+            if let Some(node) = sibling {
+                hydro.render_now(node, None);
+            }
+            hydro.set(&signal, "after");
+            if shared {
+                hydro.unset(&signal);
+            }
+            hydro.unmount(mounted);
+            hydro.append(hydro.body, text);
+            hydro.flush();
+            assert_eq!(hydro.text_content(text), "before");
+            if let Some(node) = sibling {
+                assert_eq!(hydro.text_content(node), "after");
+            }
+        }
+    }
+
+    #[test]
     fn scheduled_update_keeps_its_old_entry_until_the_job_runs() {
         let mut hydro = Hydro::default();
         let signal = hydro.reactive("before");
@@ -1578,6 +1767,51 @@ mod tests {
         hydro.unmount(handle);
         hydro.collect(&roots);
         assert!(!hydro.is_alive(node));
+    }
+
+    #[test]
+    fn synchronous_writes_keep_pending_render_bindings() {
+        let mut hydro = Hydro::default();
+        let signal = hydro.reactive("before");
+        let root = hydro.fragment();
+        let text = hydro.bound_text(&signal);
+        hydro.append(root, text);
+        let detached = hydro.bound_text(&signal);
+        let candidate = hydro.reactive(root);
+        let handle = hydro.render_reactive(&candidate, None);
+        hydro.set(&signal, "queued");
+        hydro.set_async_update(&signal, false);
+        hydro.set(&signal, "pending");
+        assert!(!hydro.is_connected(text));
+        assert_eq!(hydro.text_content(text), "pending");
+        assert!(hydro.nodes[&detached].traces.is_none());
+        hydro.flush();
+        assert!(hydro.is_connected(text));
+        assert_eq!(hydro.text_content(text), "pending");
+        hydro.set(&signal, "mounted");
+        assert_eq!(hydro.text_content(text), "mounted");
+        hydro.unmount(handle);
+        assert!(hydro.nodes[&text].traces.is_none());
+    }
+
+    #[test]
+    fn scheduled_text_root_can_become_a_fragment_before_mount() {
+        let mut hydro = Hydro::default();
+        let signal = hydro.reactive("before");
+        hydro.set_async_update(&signal, false);
+        let slot = hydro.bound_text(&signal);
+        let handle = hydro.render(slot, None);
+        let fragment = hydro.fragment();
+        let first = hydro.text("first");
+        let last = hydro.text("last");
+        hydro.append(fragment, first);
+        hydro.append(fragment, last);
+        hydro.set(&signal, fragment);
+        hydro.collect(&[]);
+        hydro.flush();
+        assert_eq!(hydro.children(hydro.body), &[first, last]);
+        hydro.unmount(handle);
+        assert!(hydro.children(hydro.body).is_empty());
     }
 
     #[test]

@@ -1,6 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
+import type { reactiveObject } from "../dist/library.js";
+
+type Times = Record<string, number[]>;
 
 const rounds = Number(process.env.ROUNDS ?? 12);
 const samples = Number(process.env.SAMPLES ?? 12);
@@ -10,35 +13,36 @@ if (!Number.isInteger(rounds) || rounds < 1 || !Number.isInteger(samples) || sam
 const versions = process.argv.slice(2);
 if (!versions.length) versions.push("HEAD", "index", "work");
 const builds = versions.map((version) => {
-  const files = {};
+  const files: Record<string, Buffer> = {};
   for (const name of ["library", "reactivity", "composition", "async"]) {
     const path = `dist/${name}.js`;
-    files[`/${name}.js`] = version === "work"
+    files[`/${path}`] = version === "work"
       ? readFileSync(path)
       : execFileSync("git", ["show", `${version === "index" ? "" : version}:${path}`]);
   }
-  files["/benchmark.perf.js"] = readFileSync("dist/benchmark.perf.js", "utf8") +
-    "\nexport { createViewHtmlApp, createViewApp, createDataBuilder };";
-  return { version, files, times: {} };
+  files["/dist/benchmark.perf.js"] = readFileSync("dist/benchmark.perf.js");
+  const times: Times = {};
+  return { version, files, times };
 });
 
-async function measure({ samples, filter }) {
+async function measure({ samples, filter }: { samples: number; filter: string }) {
   const { reactive, getValue, unset, h, html, view, render, setGlobalSchedule, setReuseElements } =
-    await import("/library.js");
+    await import("../dist/library.js");
   setGlobalSchedule(false);
   const cases = new RegExp(filter);
-  const times = {};
-  function time(name, action) {
+  const times: Times = {};
+  const { memory: heap } = performance as Performance & { memory: { usedJSHeapSize: number } };
+  function time(name: string, action: () => void) {
     if (!cases.test(name)) return;
-    gc();
+    gc!();
     const start = performance.now();
     action();
     (times[name] ??= []).push(performance.now() - start);
   }
-  const makeRows = (size) => Array.from({ length: size }, (_, id) => ({ id, label: `item ${id}` }));
+  const makeRows = (size: number) => Array.from({ length: size }, (_, id) => ({ id, label: `item ${id}` }));
   if (!crossOriginIsolated) throw new Error("Need a high-resolution timer");
   for (let sample = 0; sample < samples; sample++) {
-    const signals = [];
+    const signals: reactiveObject<number>[] = [];
     time("signals", () => {
       for (let index = 0; index < 20000; index++) signals.push(reactive(index));
     });
@@ -67,13 +71,13 @@ async function measure({ samples, filter }) {
       for (let index = 0; index < 3000; index++) render(html`<div><b>${index}</b></div>`)();
     });
     if (cases.test("diff-events")) {
-      const table = (tag) => h("main", null, h(tag, null), ...Array.from({ length: 1000 }, (_, index) =>
+      const table = (tag: string) => h("main", null, h(tag, null), ...Array.from({ length: 1000 }, (_, index) =>
         html`<div id=${"r" + index}><a onclick=${() => index} onfocus=${() => -index}>${"t" + index}</a></div>`));
       const target = table("i");
       const same = table("i");
       const changed = table("b");
       const unmount = render(target);
-      let remove;
+      let remove!: () => void;
       time("diff-events", () => {
         render(same, target);
         remove = render(changed, target);
@@ -90,7 +94,7 @@ async function measure({ samples, filter }) {
         document.body.appendChild(root);
         return [root, document.createElement("aside")];
       });
-      const disposers = [];
+      const disposers: Array<() => void> = [];
       time("deep-diff", () => {
         for (const [root, replacement] of roots) disposers.push(render(replacement, root));
       });
@@ -128,17 +132,17 @@ async function measure({ samples, filter }) {
         : mode === "html"
         ? (_, index) => html`<div bind=${data[index]}><b>${data[index].id}</b><i>${data[index].label}</i></div>`
         : (_, index) => h("div", { bind: data[index] }, h("b", null, data[index].id), h("i", null, data[index].label)));
-      gc();
-      const before = performance.memory.usedJSHeapSize;
+      gc!();
+      const before = heap.usedJSHeapSize;
       if (cases.test(create)) time(create, mount);
       else mount();
       if (cases.test(memory)) {
-        gc();
-        (times[memory] ??= []).push((performance.memory.usedJSHeapSize - before) / 3000);
+        gc!();
+        (times[memory] ??= []).push((heap.usedJSHeapSize - before) / 3000);
       }
       if (mode !== "h") {
         const rows = getValue(data);
-        const swap = (first, last) => {
+        const swap = (first: number, last: number) => {
           [rows[first], rows[last]] = [rows[last], rows[first]];
         };
         if (mode === "html") time("labels", () => {
@@ -181,9 +185,9 @@ async function measure({ samples, filter }) {
     }
   }
   if (cases.test("table-html") || cases.test("table-h")) {
-    const { createViewHtmlApp, createViewApp, createDataBuilder } = await import("/benchmark.perf.js");
+    const { createViewHtmlApp, createViewApp, createDataBuilder } = await import("../dist/benchmark.perf.js");
     setReuseElements(false);
-    for (const [name, create] of [["table-html", createViewHtmlApp], ["table-h", createViewApp]]) {
+    for (const [name, create] of [["table-html", createViewHtmlApp], ["table-h", createViewApp]] as const) {
       if (!cases.test(name)) continue;
       for (let sample = 0; sample < samples; sample++) {
         const rows = createDataBuilder(sample + 1)(10000);
@@ -195,12 +199,12 @@ async function measure({ samples, filter }) {
     }
     setReuseElements(true);
   }
-  const { effect, computed, batch } = await import("/composition.js");
-  const { createResource } = await import("/async.js");
+  const { effect, computed, batch } = await import("../dist/composition.js");
+  const { createResource } = await import("../dist/async.js");
   for (let sample = 0; sample < samples; sample++) {
     const count = reactive(0);
     const doubled = computed(() => getValue(count) * 2);
-    let value;
+    let value: number | undefined;
     const stop = effect(() => { value = getValue(doubled); });
     for (const mode of ["computed", "batch"]) {
       const write = () => {
@@ -223,13 +227,14 @@ async function measure({ samples, filter }) {
       for (let index = 0; index < 1000; index++) createResource(() => undefined, () => 0).dispose();
     });
     if (cases.test("resource-ready")) {
-      gc();
+      gc!();
       const start = performance.now();
       const resources = Array.from({ length: 1000 }, (_, index) =>
         createResource(() => index, key => key + 1));
       await Promise.resolve();
       await Promise.resolve();
-      if (getValue(resources[999].state).value !== 1000) throw new Error("resource-ready");
+      const state = getValue(resources[999].state);
+      if (state?.status !== "ready" || state.value !== 1000) throw new Error("resource-ready");
       for (const resource of resources) resource.dispose();
       (times["resource-ready"] ??= []).push(performance.now() - start);
     }
@@ -237,7 +242,7 @@ async function measure({ samples, filter }) {
   return times;
 }
 
-const quantile = (values, fraction = 0.5) => {
+const quantile = (values: number[], fraction = 0.5) => {
   const sorted = values.toSorted((left, right) => left - right);
   const index = (sorted.length - 1) * fraction;
   const lower = sorted[Math.floor(index)];
@@ -268,7 +273,7 @@ try {
 } finally {
   await browser.close();
 }
-const candidate = builds.at(-1);
+const candidate = builds.at(-1)!;
 for (const [name, values] of Object.entries(candidate.times)) {
   const comparisons = builds.slice(0, -1).map(({ version, times }, buildIndex) => {
     const control = versions.indexOf(version) !== buildIndex;

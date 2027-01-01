@@ -4,7 +4,7 @@ This crate is a source-guided Rust port of Hydro 2.4.1's ownership and cleanup p
 
 ## Run
 
-From the repository root with Rust 1.91 or later:
+From the repository root with Rust 1.101 or later. The repository's `rust-toolchain.toml` selects the compiler and Wasm target for rustup:
 
 ```sh
 cargo test --locked --manifest-path rust-mock/Cargo.toml
@@ -13,7 +13,9 @@ cargo run --locked --manifest-path rust-mock/Cargo.toml --example retention -- 1
 npm run bench:mem
 ```
 
-The audit should retain every sample in the raw `detach()` control and none in the 38 paired workloads. It prints a retainer path for the control. With npm dependencies and Playwright Chromium installed, `--browser` also compiles and runs the actual TypeScript library with forced GC. It checks the workload names in both directions, rejects duplicates, and compares iterations, actual probe counts and survivors. At 1,500 iterations each list-clear workload samples 375 rows, while scheduled renders sample 3,000 nodes. Neither command makes the Rust model use browser nodes; the opt-in audit below does.
+The audit should retain every sample in the raw `detach()` control and none in the 39 paired workloads. It prints a retainer path for the control. With npm dependencies and Playwright Chromium installed, `--browser` also compiles and runs the actual TypeScript library with forced GC. It checks the workload names in both directions, rejects duplicates, and compares iterations, actual probe counts and survivors. At 1,500 iterations each list-clear workload samples 375 rows. Scheduled renders and unmount after reactive root replacement each sample 3,000 nodes. Neither command makes the Rust model use browser nodes; the opt-in audit below does.
+
+Matching results cover these ownership paths, not every JavaScript behavior. The `hydro-js/worker` transport and the standalone Rust calculation kernels in the [worker benchmark](../docs/worker-comparison.md) are separate from this crate.
 
 [tests/parity.rs](tests/parity.rs) covers behavior added since 2.0.0. [tests/fixed_defects.rs](tests/fixed_defects.rs) covers defects that this model helped find and that are now fixed in both versions, including node slots after hydration, promise resolution, and repeated reuse.
 
@@ -22,7 +24,8 @@ The audit should retain every sample in the raw `detach()` control and none in t
 - When distinct slots merge onto a single node, whole-text updates write once per binding, as in TypeScript. Partial cleanup matches bindings by identity, not by value.
 - Compiled templates queue two-way select callbacks until their options are ready. Native event properties and direct form listeners do not enable tracked-listener checks; the first managed registration does.
 - [Reactivity](src/reactive.rs) follows the source's forward and reverse trace indexes, including one trace group per position an object holds in its parent, and the alias map for signals that share an object. Each binding is one record that names its owner, key, node and, unless it covers a whole text node, its offsets. A key holds a single record until a second binding turns it into a map. Replacing a mounted node, also with text, moves the record to the new node. It also models `bind` indexes, the one-slot chain cache, bound-function identity, observer maps, and ternary disposers. Fresh `set_object()` and `set_array()` assignments move bindings and observer maps; `set()` with an existing `Proxy` moves only the traces at that position. `chain(&handle, "setter")` writes the parent path while still reading the full path. `Reactive::path()` and `.at()` resolve properties without allocating proxy handles.
-- Scheduling overrides are weakly keyed by proxy. `set_global_schedule()` drops all overrides, including those for objects temporarily outside the signal tree.
+- Top-level scheduling overrides are keyed by signal and cleared when the signal is unset. Nested overrides are weakly keyed by parent proxy. `set_global_schedule()` drops all overrides, including those for objects temporarily outside the signal tree. A synchronous write updates a pending render candidate and supersedes queued writes to the same binding. Consecutive primitive writes to a single whole-text binding can share a task. Queued writes survive `unset()` but skip disposed bindings even when their nodes reconnect.
+- An unmount handle and a retained fragment share the current top-level nodes. Reactive replacements update that list through a weak reference, so keeping a binding alive does not retain its siblings. Cleanup can unmount a replacement without restoring its binding.
 - [Composition](src/composition.rs) covers `effect()`, `computed()`, `batch()`, and async resources with abort signals. Computations reuse subscriptions by observer bucket across object replacements, ignore writes before a dependency's first read in a run, and drop unread dependencies afterward. `getter()` creates the callbacks that return values.
 - [Hydration](src/hydrate.rs) matches a detached candidate against mock server nodes, then moves its ownership records. It does not model selection ranges, shadow roots, or the custom element registry.
 - [The custom renderer](src/renderer.rs) runs against a `RendererHost`. Include `renderer.roots()` when collecting with live host props. Its scopes are explicit records, not collected objects, so check `live()` for leaks.
@@ -39,12 +42,12 @@ The audit should retain every sample in the raw `detach()` control and none in t
 
 ## Real DOM Audit
 
-With `wasm-pack`, the Rust `wasm32-unknown-unknown` target, npm dependencies, and Playwright Chromium installed, run from the repository root:
+With Node 24 or newer, `wasm-pack`, the Rust `wasm32-unknown-unknown` target, npm dependencies, and Playwright Chromium installed, run from the repository root:
 
 ```sh
 npm run build
 wasm-pack build rust-mock --target web --dev --out-dir target/web-dom-audit -- --locked --features web-dom-audit
-node rust-mock/run-web-dom-audit.mjs 1500
+node rust-mock/run-web-dom-audit.ts 1500
 ```
 
 The feature backs the replacement and removal workloads with actual `web-sys` nodes: creation, insertion, removal, equality, connectivity, and selector lookup use the browser. The audit also checks focus preservation across connected diff and keyed moves when `moveBefore` is available. The Rust port still owns the reactive bindings and decides which handles its model sweep drops. The audit checks both that decision and actual browser collection via `WeakRef` across separate tasks. This is not a complete `web-sys` backend for templates, forms, or the Rust port's event dispatch. The callback control exercises native listener swaps directly and through the shipped JavaScript Hydro with Rust-owned callbacks.
@@ -70,8 +73,8 @@ With the same prerequisites as the real DOM audit, build optimized Wasm separate
 ```sh
 npm run build
 wasm-pack build rust-mock --target web --release --out-dir target/web-dom-perf -- --locked --features web-dom-audit
-node rust-mock/run-web-dom-audit.mjs 5000 --perf
-node rust-mock/run-web-dom-audit.mjs 1000 --perf --walker-control
+node rust-mock/run-web-dom-audit.ts 5000 --perf
+node rust-mock/run-web-dom-audit.ts 1000 --perf --walker-control
 ```
 
 The runner alternates warmed browser trials and checks the resulting tree. Rust constructs bound text nodes directly; the JavaScript emitted by `npm run build` uses a warmed `html()` text slot. Both do the same insertions and replacements with synchronous scheduling, without `WeakRef` probes. Timings exclude loading, painting, forced collection, and final teardown. The extra sweep column includes releasing unreachable Rust node records and their browser handles.
@@ -96,7 +99,7 @@ After the fix, the same 5,000-operation Chromium run took 16.55 ms in JavaScript
 After the release build above, run:
 
 ```sh
-node rust-mock/run-web-dom-audit.mjs --table-perf
+node rust-mock/run-web-dom-audit.ts --table-perf
 ```
 
 This compares the direct `html` and `h` apps from the [browser benchmark](../src/benchmark.perf.browser.node.ts) with the Rust port's `html` and `h` row builders. Both run the same nine operations on seeded data in Chromium. The runner alternates order and checks every row's ID, label and selection, plus the first row's element and attribute structure. The Rust fixture realizes its modeled values in real DOM and bridges native click listeners; those costs are included. Setup, module load, forced browser GC, painting, and final disposal are outside the timer. The modeled Rust sweep is reported separately, not as a GC-inclusive comparison.

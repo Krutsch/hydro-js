@@ -146,6 +146,8 @@ export function registerNodeBindings(bindings: NodeBindings) {
 export let globalSchedule = true;
 // Targets whose own setting overrides globalSchedule.
 let asyncUpdates: WeakMap<object, boolean> | undefined;
+// Top-level signals share the hydro proxy, but not their scheduling policy.
+let signalSchedules: Map<PropertyKey, boolean> | undefined;
 export let reuseElements = true;
 let reactiveKeyCounter = 0;
 export const hydroToReactive = new WeakMap<hydroObject, reactiveObject<any>>();
@@ -214,6 +216,7 @@ export function isProxy(value: any): value is hydroObject {
 export function setGlobalSchedule(willSchedule: boolean): void {
   globalSchedule = willSchedule;
   asyncUpdates = undefined;
+  signalSchedules = undefined;
 }
 
 /** Chooses whether `render()` diffing may reuse mounted elements. Default: `true`. */
@@ -468,12 +471,17 @@ function unsetKey(parent: hydroObject, key: PropertyKey) {
   Reflect.set(parent, key, null);
 }
 
-/** Overrides `setGlobalSchedule()` for DOM updates of one signal. */
+/**
+ * Overrides DOM scheduling for one top-level signal, or for the parent proxy
+ * of a nested property. `setGlobalSchedule()` clears all overrides.
+ */
 export function setAsyncUpdate(
   signal: reactiveObject<any>,
   asyncUpdate: boolean,
 ) {
-  overrideAsync(rawOf(reactiveParent(signal)[1]), asyncUpdate);
+  const [key, parent] = reactiveParent(signal);
+  if (parent === hydro) (signalSchedules ??= new Map()).set(key, asyncUpdate);
+  else overrideAsync(rawOf(parent), asyncUpdate);
 }
 
 // Virtual: an own property would cost time and memory on every object.
@@ -481,7 +489,11 @@ function overrideAsync(target: object, asyncUpdate: boolean) {
   (asyncUpdates ??= new WeakMap()).set(target, asyncUpdate);
 }
 
-export function isAsync(owner: object): boolean {
+export function isAsync(owner: object, key?: PropertyKey): boolean {
+  if (signalSchedules && owner === hydro && key !== undefined) {
+    const override = signalSchedules.get(key);
+    if (override !== undefined) return override;
+  }
   return asyncUpdates?.get(rawOf(owner)) ?? globalSchedule;
 }
 
@@ -918,6 +930,7 @@ const proxyHandler: ProxyHandler<hydroObject> = {
 
       const deleted = Reflect.deleteProperty(receiver, key);
       if (deleted && target === hydroTarget) {
+        signalSchedules?.delete(key);
         takeReactiveSource(oldVal, key);
         if (rendererSubscribers) notifyRendererSubscribers(target, key);
       }

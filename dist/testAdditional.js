@@ -2106,6 +2106,305 @@ export function registerAdditionalTests(api, sleep) {
             unset(to);
             return condition;
         });
+        it("isolates top-level scheduling and cancels stale writes across batches", async () => {
+            const first = reactive(0);
+            const second = reactive(0);
+            const row = html `<p>${first}/${second}</p>`;
+            const unmount = render(row, "", false);
+            try {
+                setAsyncUpdate(first, true);
+                first(1);
+                second(1);
+                const isolated = row.textContent === "0/1";
+                setAsyncUpdate(first, false);
+                batch(() => first(2));
+                await sleep(10);
+                return isolated && row.textContent === "2/1";
+            }
+            finally {
+                unmount();
+                unset(first);
+                unset(second);
+                setGlobalSchedule(false);
+            }
+        });
+        it("supersedes queued event handlers using the mounted listener", async () => {
+            const calls = [];
+            const handler = reactive(() => calls.push(0));
+            const button = html `<button onclick=${handler}>first</button>`;
+            const row = html `<div>${button}</div>`;
+            const unmount = render(row, "", false);
+            try {
+                setAsyncUpdate(handler, true);
+                handler(() => () => calls.push(1));
+                const second = html `<button onclick=${handler}>second</button>`;
+                row.append(second);
+                handler(() => () => calls.push(2));
+                setGlobalSchedule(false);
+                handler(() => () => calls.push(3));
+                button.click();
+                second.click();
+                await sleep(10);
+                button.click();
+                second.click();
+                return calls.join() === "3,3,3,3";
+            }
+            finally {
+                unmount();
+                unset(handler);
+                setGlobalSchedule(false);
+            }
+        });
+        it("does not move a text write ahead of a scheduled attribute callback", async () => {
+            const count = reactive(0);
+            const title = reactive("before");
+            const row = html `<p title=${title}>${count}</p>`;
+            const unmount = render(row, "", false);
+            let seen = "";
+            const stop = onAttributeChange(() => (seen = row.textContent), row);
+            try {
+                setGlobalSchedule(true);
+                count(1);
+                title("after");
+                count(2);
+                await sleep(10);
+                return seen === "1" && row.textContent === "2";
+            }
+            finally {
+                setGlobalSchedule(false);
+                stop();
+                unmount();
+                unset(count);
+                unset(title);
+            }
+        });
+        it("applies a scheduled write after its signal is unset or its element gets another binding", async () => {
+            const status = reactive("");
+            const title = reactive("before");
+            const row = html `<p title=${title}>${status}</p>`;
+            const unmount = render(row, "", false);
+            try {
+                setGlobalSchedule(true);
+                status("Saved");
+                unset(status);
+                title("after");
+                row.setAttribute("data-title", `${title}`);
+                setReactivity(row);
+                await sleep(10);
+                return (row.textContent === "Saved" &&
+                    row.title === "after" &&
+                    row.getAttribute("data-title") === "after");
+            }
+            finally {
+                setGlobalSchedule(false);
+                unmount();
+                unset(title);
+            }
+        });
+        it("does not restore disposed bindings when a node is reused before flush", async () => {
+            const calls = [];
+            const handler = reactive(() => calls.push("initial"));
+            const label = reactive("before");
+            const button = html `<button onclick=${handler}>${label}</button>`;
+            const sibling = html `<span>${label}</span>`;
+            const stop = render(button, "", false);
+            const stopSibling = render(sibling, "", false);
+            try {
+                setGlobalSchedule(true);
+                handler(() => () => calls.push("queued"));
+                label("after");
+                unset(label);
+                stop();
+                document.body.append(button);
+                await sleep(10);
+                button.click();
+                return (!calls.length &&
+                    button.textContent === "before" &&
+                    sibling.textContent === "after");
+            }
+            finally {
+                setGlobalSchedule(false);
+                button.remove();
+                stopSibling();
+                unset(handler);
+            }
+        });
+        it("keeps synchronous bindings live while their mount is scheduled", async () => {
+            const count = reactive(0);
+            const row = html `<p title=${count}>${count}</p>`;
+            const other = html `<b>${count}</b>`;
+            const cancelled = html `<i>${count}</i>`;
+            const stop = render(row, "", true);
+            render(cancelled, "", true)();
+            try {
+                setAsyncUpdate(count, true);
+                count(1);
+                setAsyncUpdate(count, false);
+                count(2);
+                const pending = !row.isConnected && row.textContent === "2";
+                await sleep(10);
+                const mounted = row.isConnected && row.title === "2" && row.textContent === "2";
+                count(3);
+                return (pending &&
+                    mounted &&
+                    row.title === "3" &&
+                    row.textContent === "3" &&
+                    !isBound(other.firstChild) &&
+                    !isBound(cancelled.firstChild) &&
+                    !cancelled.isConnected);
+            }
+            finally {
+                stop();
+                unset(count);
+            }
+        });
+        it("updates a single text binding inside a pending reactive fragment", async () => {
+            const label = reactive("before");
+            const fragment = html `<p>${label}</p><aside></aside>`;
+            const row = fragment.firstChild;
+            const root = reactive(fragment);
+            const stop = render(root, "", true);
+            try {
+                label("pending");
+                await sleep(10);
+                const mounted = row.isConnected && row.textContent === "pending";
+                label("after");
+                return mounted && row.textContent === "after";
+            }
+            finally {
+                stop();
+                unset(root);
+                unset(label);
+            }
+        });
+        it("mounts a fragment replacing a pending standalone text slot", async () => {
+            const slot = reactive("before");
+            const stop = render(html `${slot}`, "", true);
+            const next = html `<b>first</b><i>last</i>`;
+            const [first, last] = next.childNodes;
+            try {
+                slot(next);
+                await sleep(10);
+                const mounted = first.isConnected && last.isConnected;
+                stop();
+                return mounted && !first.isConnected && !last.isConnected;
+            }
+            finally {
+                stop();
+                unset(slot);
+            }
+        });
+        it("unmounts the latest standalone slot after node and text replacements", () => {
+            const slot = reactive("start");
+            const root = html `${slot}`;
+            const stop = render(root, "", false);
+            const next = html `<strong>next</strong>`;
+            try {
+                slot(next);
+                const parent = next.parentNode;
+                slot("updated");
+                const text = parent.lastChild;
+                const updated = text.textContent === "updated" && isBound(text);
+                stop();
+                return updated && !text.isConnected && !isBound(text);
+            }
+            finally {
+                stop();
+                unset(slot);
+            }
+        });
+        it("does not rebind a replacement unmounted by the old root's cleanup", () => {
+            const slot = reactive("start");
+            const root = html `${slot}`;
+            const stop = render(root, "", false);
+            const next = html `<strong>new</strong>`;
+            onCleanup(stop, root);
+            try {
+                slot(next);
+                const removed = !next.isConnected && !isBound(next);
+                document.body.append(next);
+                slot("late");
+                return removed && next.isConnected && next.textContent === "new";
+            }
+            finally {
+                next.remove();
+                stop();
+                unset(slot);
+            }
+        });
+        it("unmounts later roots replaced by an earlier root's cleanup", () => {
+            const slot = reactive("start");
+            const root = html `<i>first</i>${slot}`;
+            const first = root.firstChild;
+            const replacement = html `<b>one</b><b>two</b>`;
+            const [one, two] = replacement.childNodes;
+            onCleanup(() => slot(replacement), first);
+            const stop = render(root, "", false);
+            try {
+                stop();
+                return (!replacement.childNodes.length && !one.isConnected && !two.isConnected);
+            }
+            finally {
+                one.remove();
+                two.remove();
+                unset(slot);
+            }
+        });
+        it("unmounts fragment replacements, including natively detached children", () => {
+            const slot = reactive("start");
+            const label = reactive("label");
+            const root = html `<b>first</b>${slot}<i>last</i>`;
+            const first = root.firstChild;
+            const last = root.lastChild;
+            const stop = render(root, "", false);
+            const replacement = html `<button>${label}</button><em>new</em>`;
+            const [button, sibling] = replacement.childNodes;
+            let cleaned = 0;
+            onCleanup(() => cleaned++, button);
+            try {
+                slot(replacement);
+                const mounted = button.isConnected && sibling.isConnected;
+                button.remove();
+                stop();
+                stop();
+                return (mounted &&
+                    !first.isConnected &&
+                    !last.isConnected &&
+                    !sibling.isConnected &&
+                    !isBound(button.firstChild) &&
+                    cleaned === 1);
+            }
+            finally {
+                stop();
+                unset(slot);
+                unset(label);
+            }
+        });
+        it("keeps bindings mounted between scheduled writes", async () => {
+            const count = reactive(0);
+            const row = html `<p>${count}</p>`;
+            const unmount = render(row, "", false);
+            setAsyncUpdate(count, true);
+            count(1);
+            count(2);
+            const second = html `<b>${count}</b>`;
+            const stop = render(second, "", true);
+            count(3);
+            const third = html `<i>${count}</i>`;
+            const stopThird = render(third, "", true);
+            try {
+                count(4);
+                await sleep(10);
+                return [row, second, third].every((node) => node.textContent === "4");
+            }
+            finally {
+                stopThird();
+                stop();
+                unmount();
+                unset(count);
+                setGlobalSchedule(false);
+            }
+        });
         it("keeps a binding made before a scheduled update of a removed node", async () => {
             const count = reactive(1);
             const other = reactive("other");

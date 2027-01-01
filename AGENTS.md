@@ -12,6 +12,9 @@ To **use** the library in an app, read
 - `src/test.ts` and `src/testAdditional.ts` run in all DOMs and browsers;
   `testReactivity.ts` and `testRenderer.ts` run in Node without a DOM.
 - `dist/` is generated but committed. Never edit it; run `npm run build`.
+- `rust-mock/` is an executable Rust model of the library's ownership and
+  cleanup, used to find leaks. It is not published. It does not cover
+  `src/worker.ts` or `src/compiled.ts`.
 
 ## Commands
 
@@ -22,6 +25,9 @@ To **use** the library in an app, read
 | DOM-free tests            | `node --test dist/testReactivity.js dist/testRenderer.js` |
 | Everything, with browsers | `npm test`                                                |
 | Bundle size               | `npm run bench:size`                                      |
+| Lint                      | `deno lint`                                               |
+| Rust model                | `cargo test --locked --manifest-path rust-mock/Cargo.toml` |
+| Leaks, TypeScript vs Rust | `cargo run --locked --manifest-path rust-mock/Cargo.toml --example retention -- 1500 --browser` |
 
 ## Rules
 
@@ -37,6 +43,22 @@ To **use** the library in an app, read
   (`createCompiledTemplate`, `bindCompiledValue`) are here.
 - `.npmignore` is an allowlist. Add new published files there.
 - `VERSION` in `src/library.ts` must match `package.json`.
+
+## When the library changes
+
+A change to ownership, cleanup, scheduling, or binding in `library.ts`,
+`reactivity.ts`, `composition.ts`, `async.ts`, `hydrate.ts`, or `renderer.ts` is
+not finished until the Rust model matches:
+
+1. Port the behavior to `rust-mock/src/` and add a Rust test for it.
+2. For a new way to retain nodes or signals, add a workload with the same name
+   and probe count to `src/benchmark.ts` and `rust-mock/examples/retention.rs`.
+3. Run the Rust tests and the leak comparison above. Every paired workload must
+   match with zero survivors.
+4. Update `rust-mock/README.md` if the covered behavior or workload count changed.
+
+`worker.ts` and `compiled.ts` have no Rust counterpart. Test their cleanup in
+`examples/worker.test.ts` and `examples/compiled.test.ts` instead.
 
 ## When the public API changes
 

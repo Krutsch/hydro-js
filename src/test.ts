@@ -1903,6 +1903,34 @@ export function registerTestSuite(
       });
 
       describe("setAsyncUpdate", () => {
+        if (runtime === "browser") {
+          it("combines scheduled text writes without skipping signal observers", async () => {
+            const count = reactive(0);
+            const row = html`<p>${count}</p>`;
+            const unmount = render(row, "", false);
+            let changes = 0;
+            let writes = 0;
+            const stop = observe(count, () => changes++);
+            const observer = new MutationObserver((records) => {
+              writes += records.length;
+            });
+            observer.observe(row, { subtree: true, characterData: true });
+            try {
+              setAsyncUpdate(count, true);
+              for (let i = 1; i <= 100; i++) count(i);
+              const before = row.textContent === "0" && changes === 100;
+              await sleep(10);
+              return before && row.textContent === "100" && writes === 1;
+            } finally {
+              observer.disconnect();
+              stop?.();
+              unmount();
+              unset(count);
+              setGlobalSchedule(false);
+            }
+          });
+        }
+
         it("sets asnycUpdate on reactive object", () => {
           const schedule = reactive({});
           setAsyncUpdate(schedule, false);

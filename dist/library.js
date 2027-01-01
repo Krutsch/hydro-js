@@ -1,6 +1,8 @@
 import { attempt, combineErrors, getValue, deferPublication, canWriteReactiveValue, globalSchedule, hydro, hydroToReactive, isAsync, isFunction, isObject, isProxy, keysOf, observe, proxyValue, rawOf, reactive, reactiveAliases, reactiveSymbol, readRendererSignal, registerNodeBindings, rendererSignalKey, resolveObject, reuseElements, setAsyncUpdate, setGlobalSchedule, setReuseElements, subscribe, subscribeRendererSignal, ternary, unobserve, unset, watchEffect, } from "./reactivity.js";
 // A node supplied by a signal is replaced, unlike text we created and can edit.
 const NODE_SLOT = -1;
+// Holds an entry only until its last scheduled update ran.
+const domQueues = new Map();
 const tracePosition = Symbol();
 const traceCount = Symbol();
 const nextGroup = Symbol();
@@ -71,7 +73,9 @@ const onCleanupMap = new WeakMap(); // Lifecycle Hook that is being called when 
 // Created on first use, so that writes skip the lookup until someone subscribes.
 let treeChangeHandlers;
 let attributeChangeHandlers;
-const fragmentToElements = new WeakMap(); // Used to retreive Elements from DocumentFragment after it has been rendered â€“ for diffing
+const fragmentToElements = new WeakMap();
+// A live binding must not keep its discarded unmount handle or sibling roots alive.
+const mountedRoots = new WeakMap();
 // Assigned by render() the first time it records a fragment, so replaceElement does not statically pull render and the diffing code into bundles that never call it.
 let renderFragmentChild;
 // Before parsing: false = never cacheable, true = plain values only, null = normal.
@@ -1332,7 +1336,17 @@ function setTraces(node, path, resolvedObj, start, end, key, compiledAttribute) 
         if (typeof index === "number" && path.length > 2)
             traces[traceList] = path.length === 3 ? path[0] : path.slice(0, -2);
     }
+    const before = traces[hydroKey];
+    // Looked up first: a second binding moves the queue to a new Map.
+    const queue = before && domQueues.get(before);
     addTrace(traces, change);
+    if (queue) {
+        const added = before instanceof Map
+            ? before.get(node) === change
+            : before.node !== node;
+        if (added)
+            (queue.added ??= new WeakMap()).set(node, queue.last);
+    }
     return change;
 }
 function createGroup(owner, index, first) {
@@ -1354,8 +1368,14 @@ function addTrace(traces, change) {
         return;
     }
     let nodes = entry;
-    if (!(nodes instanceof Map))
+    if (!(nodes instanceof Map)) {
         traces[key] = nodes = new Map([[nodes.node, nodes]]);
+        const queue = domQueues.get(entry);
+        if (queue) {
+            domQueues.delete(entry);
+            domQueues.set((queue.entry = nodes), queue);
+        }
+    }
     nodes.set(node, addToOneOrMany(nodes.get(node), change));
 }
 function traceIndex(position) {
@@ -1613,6 +1633,33 @@ function compare(elem, where, onlyTextChildren, reuse) {
             update();
     return true;
 }
+const pendingRenders = new Set();
+function awaitingMount(node) {
+    for (const { elem } of pendingRenders) {
+        let root = elem;
+        if (reactiveSymbol in elem) {
+            // Resolve the current candidate without subscribing the writer to it.
+            root = hydro;
+            for (const key of keysOf(elem))
+                root = rawOf(root)?.[key];
+        }
+        if (root === node || (isNode(root) && root.contains(node)))
+            return true;
+    }
+    return false;
+}
+function replacePendingRoot(node, next) {
+    if (!pendingRenders.size || !canDiscard(node))
+        return false;
+    let replaced = false;
+    for (const pending of pendingRenders) {
+        if (pending.elem !== node)
+            continue;
+        pending.elem = next;
+        replaced = true;
+    }
+    return replaced;
+}
 /**
  * Mounts a node and returns its unmount function.
  *
@@ -1621,8 +1668,9 @@ function compare(elem, where, onlyTextChildren, reuse) {
  *   render over that.
  * - Rendering is scheduled by default. Pass `false` as the third argument to
  *   mount synchronously, or call `setGlobalSchedule(false)`.
- * - Call the returned function to unmount. Removing the node natively leaves its
- *   bindings, listeners, and cleanup hooks behind.
+ * - The unmount function follows signal-driven root replacements, including
+ *   fragment children. Call it even after native removal to release bindings,
+ *   listeners, and cleanup hooks.
  *
  * @example
  * const unmount = render(html`<main id="app">${count}</main>`, "#app");
@@ -1631,11 +1679,13 @@ function render(elem, where = "", shouldSchedule = globalSchedule) {
     /* c8 ignore next 4 */
     if (shouldSchedule) {
         let remove = noop;
+        const pending = { elem };
         schedule(() => {
-            const candidate = elem;
+            pendingRenders.delete(pending);
+            const candidate = pending.elem;
             const target = where;
             // The returned handle shares this scope and would keep both trees alive.
-            elem = where = undefined;
+            pending.elem = where = undefined;
             if (!remove) {
                 if (!(reactiveSymbol in candidate))
                     discardRenderCandidate(candidate);
@@ -1649,7 +1699,9 @@ function render(elem, where = "", shouldSchedule = globalSchedule) {
                 attempt(errors, committed);
             reportErrors(errors);
         });
+        pendingRenders.add(pending);
         return () => {
+            pendingRenders.delete(pending);
             const committed = remove;
             remove = undefined;
             committed?.();
@@ -1678,7 +1730,6 @@ function commitRender(elem, where, errors) {
     if (isDocumentFragment(elem)) {
         elemChildren = Array.from(elem.childNodes);
         renderFragmentChild ??= render;
-        fragmentToElements.set(elem, elemChildren); // For diffing later
     }
     if (!where) {
         document.body.append(elem);
@@ -1696,7 +1747,7 @@ function commitRender(elem, where, errors) {
         attempt(errors, discardRenderCandidate, elem);
         return noop;
     }
-    const remove = unmount(isDocumentFragment(elem) ? elemChildren : elem);
+    const remove = unmount(elem, elemChildren);
     if (isServerSideCached)
         serverRenderUnmounts.add(remove);
     runLifecyle(elem, onRenderMap, errors);
@@ -1896,7 +1947,7 @@ function treeDiff(elem, where, errors) {
         }
         else {
             if (isDocumentFragment(where)) {
-                fragmentToElements.get(where)[0].before(template);
+                fragmentToElements.get(where).nodes[0].before(template);
             }
             else {
                 where.before(template);
@@ -2027,7 +2078,7 @@ function treeDiff(elem, where, errors) {
             ? Array.from(template.childNodes)
             : [elem];
         if (isDocumentFragment(where)) {
-            const oldElems = fragmentToElements.get(where);
+            const oldElems = fragmentToElements.get(where).nodes;
             const parent = oldElems[0]?.parentNode;
             for (const e of newElems)
                 oldElems[0].before(e);
@@ -2076,10 +2127,10 @@ function treeDiff(elem, where, errors) {
         }
     }
 }
-function replaceElement(elem, where, errors) {
+function replaceElement(elem, where, errors, owner) {
     if (isDocumentFragment(where)) {
         const changedParents = new Set();
-        const fragmentChildren = fragmentToElements.get(where);
+        const fragmentChildren = fragmentToElements.get(where).nodes;
         const replacements = isDocumentFragment(elem)
             ? Array.from(elem.childNodes)
             : [elem];
@@ -2108,34 +2159,67 @@ function replaceElement(elem, where, errors) {
     }
     else {
         const parent = where.parentNode;
+        const replacements = owner && (isDocumentFragment(elem) ? Array.from(elem.childNodes) : [elem]);
         where.replaceWith(elem);
+        if (owner && replacements)
+            moveRenderRoot(owner, where, replacements);
         if (parent)
             notifyTreeChange(parent, errors);
     }
     runLifecyle(where, onCleanupMap, errors);
 }
-function unmount(elem) {
-    let targets = elem;
-    const connected = Array.isArray(elem)
-        ? elem.map((node) => node.isConnected)
-        : elem.isConnected;
+function moveRenderRoot(owner, previous, replacements) {
+    mountedRoots.delete(previous);
+    const targets = owner.deref();
+    if (!targets)
+        return;
+    const { nodes, connected } = targets;
+    const index = nodes.indexOf(previous);
+    if (index < 0)
+        return;
+    if (replacements.length === 1) {
+        nodes[index] = replacements[0];
+        connected[index] ||= nodes[index].isConnected;
+    }
+    else {
+        targets.nodes = nodes
+            .slice(0, index)
+            .concat(replacements, nodes.slice(index + 1));
+        targets.connected = connected
+            .slice(0, index)
+            .concat(replacements.map((node) => connected[index] || node.isConnected), connected.slice(index + 1));
+    }
+    for (const node of replacements)
+        mountedRoots.set(node, owner);
+}
+function unmount(elem, children) {
+    const nodes = isDocumentFragment(elem) ? children : [elem];
+    let targets = {
+        nodes,
+        connected: nodes.map((node) => node.isConnected),
+    };
+    if (isDocumentFragment(elem))
+        fragmentToElements.set(elem, targets);
+    let owner;
+    for (const node of nodes) {
+        if (allNodeChanges.has(node))
+            mountedRoots.set(node, (owner ??= new WeakRef(targets)));
+    }
     const remove = () => {
         if (!targets)
             return;
-        const nodes = targets;
+        const current = targets;
         targets = undefined;
         serverRenderUnmounts.delete(remove);
         const errors = [];
-        if (Array.isArray(nodes)) {
-            const connections = connected;
-            for (let index = 0; index < nodes.length; index++) {
-                removeRenderTarget(nodes[index], connections[index], errors);
-            }
-            nodes.length = connections.length = 0;
+        // A cleanup hook can replace a later root with an entire fragment.
+        for (let index = 0; index < current.nodes.length; index++) {
+            const node = current.nodes[index];
+            if (owner && mountedRoots.get(node) === owner)
+                mountedRoots.delete(node);
+            removeRenderTarget(node, current.connected[index], errors);
         }
-        else {
-            removeRenderTarget(nodes, connected, errors);
-        }
+        current.nodes.length = current.connected.length = 0;
         reportErrors(errors);
     };
     return remove;
@@ -2235,7 +2319,7 @@ function purgeDetached(node) {
     if (ignoreIsConnected)
         return;
     if (isDocumentFragment(node)) {
-        const children = fragmentToElements.get(node);
+        const children = fragmentToElements.get(node)?.nodes;
         if (children) {
             for (const child of children) {
                 if (!child.isConnected) {
@@ -2251,7 +2335,9 @@ function purgeDetached(node) {
 const taskScheduler = window.scheduler;
 const urgentTask = { priority: "user-blocking" };
 const backgroundTask = { priority: "background" };
+let taskOrder = 0;
 function queueTask(callback, options = urgentTask) {
+    taskOrder++;
     if (typeof taskScheduler?.postTask === "function") {
         taskScheduler.postTask(callback, options);
     }
@@ -2432,7 +2518,7 @@ function updateBoundNodes(target, owner, key, value, previous, input, followers)
     }
     for (let own = reactivityMap.get(owner); own; own = own[nextGroup])
         if (own !== group)
-            queueDOMUpdate(isAsync(owner), own, name, next, previous);
+            queueDOMUpdate(isAsync(owner, key), own, name, next, previous);
 }
 function transferBoundNodes(previous, next, key, parent) {
     const traces = tracesAt(previous, key, parent);
@@ -2484,20 +2570,58 @@ function queueDOMUpdate(deferred, keyToNodeMap, key, val, oldVal) {
                     entry instanceof Map ||
                     !current.has(entry.node)))
                 return;
-            if (deferred)
-                schedule(updateDOM, keyToNodeMap, key, current, val, previous);
-            else
-                updateDOM(keyToNodeMap, key, current, val, previous);
+            publishDOMUpdate(deferred, keyToNodeMap, key, current, val, previous);
         });
         return;
     }
-    /* c8 ignore next 2 */
-    if (deferred)
-        schedule(updateDOM, keyToNodeMap, key, entry, val, oldVal);
-    else
-        updateDOM(keyToNodeMap, key, entry, val, oldVal);
+    publishDOMUpdate(deferred, keyToNodeMap, key, entry, val, oldVal);
 }
-function updateDOM(keyToNodeMap, hydroKey, entry, val, oldVal) {
+function publishDOMUpdate(deferred, group, key, entry, value, previous) {
+    let queue = domQueues.size ? domQueues.get(entry) : undefined;
+    if (!deferred) {
+        if (queue) {
+            // Cancels the older tasks, so replace what is mounted now.
+            domQueues.delete(entry);
+            previous = queue.previous;
+        }
+        updateDOM(group, key, entry, value, previous, queue?.added);
+        return;
+    }
+    // Whole-text writes share a task, unless one queued since could observe it.
+    if (queue?.last.order === taskOrder &&
+        !(entry instanceof Map) &&
+        entry.end === undefined &&
+        isPrimitive(queue.last.value) &&
+        isPrimitive(value)) {
+        queue.last.value = value;
+        return;
+    }
+    const task = { value, order: taskOrder + 1 };
+    if (queue)
+        queue.last = task;
+    else
+        domQueues.set(entry, (queue = { entry, previous, last: task }));
+    queueTask(runDOMTask.bind(undefined, group, key, queue, task));
+}
+function runDOMTask(group, key, queue, task) {
+    const { entry, previous, added } = queue;
+    if (domQueues.get(entry) !== queue)
+        return;
+    if (queue.last === task)
+        domQueues.delete(entry);
+    else
+        queue.previous = task.value;
+    if (!(entry instanceof Map) && !stillTracked(entry))
+        return;
+    updateDOM(group, key, entry, task.value, previous, added, task.order);
+}
+// unset() removes the forward index, but only disposal drops the node's binding.
+function stillTracked(changes) {
+    const change = Array.isArray(changes) ? changes[0] : changes;
+    const all = allNodeChanges.get(change.node);
+    return all === change || (Array.isArray(all) && all.includes(change));
+}
+function updateDOM(keyToNodeMap, hydroKey, entry, val, oldVal, added, order = Infinity) {
     const incomingNode = isNode(val);
     if (!incomingNode &&
         !(entry instanceof Map) &&
@@ -2512,7 +2636,15 @@ function updateDOM(keyToNodeMap, hydroKey, entry, val, oldVal) {
         // the replacement Node again.
         const rekeyed = [];
         entry.forEach((changes, node) => {
-            const mapped = applyNodeChanges(node, changes, val, oldVal, incomingNode, errors);
+            if (order !== Infinity && !stillTracked(changes))
+                return;
+            const initial = added?.get(node);
+            if (initial) {
+                if (order <= initial.order)
+                    return;
+                added.delete(node);
+            }
+            const mapped = applyNodeChanges(node, changes, val, initial ? initial.value : oldVal, incomingNode, errors);
             if (mapped !== node)
                 rekeyed.push([node, mapped, changes]);
         });
@@ -2556,10 +2688,10 @@ function untrackNodeChanges(node, changes) {
     }
     allNodeChanges.delete(node);
 }
-// Returns the current binding target, null for a consumed fragment, or
+// Returns the current binding target, null for a consumed or disposed slot, or
 // undefined for a detached node whose other bindings must stay intact.
 function applyNodeChanges(node, changes, val, oldVal, incomingNode, errors) {
-    if (!ignoreIsConnected && !node.isConnected) {
+    if (!ignoreIsConnected && !node.isConnected && !awaitingMount(node)) {
         untrackNodeChanges(node, changes);
         return;
     }
@@ -2569,8 +2701,19 @@ function applyNodeChanges(node, changes, val, oldVal, incomingNode, errors) {
         const next = incomingNode ? val : document.createTextNode(textOf(val));
         if (next === node)
             return node;
-        replaceElement(next, node, errors);
+        let owner;
+        // Replacing in the parser's fragment would consume an incoming fragment.
+        if (replacePendingRoot(node, next))
+            runLifecyle(node, onCleanupMap, errors);
+        else {
+            if (node.parentNode)
+                owner = mountedRoots.get(node);
+            replaceElement(next, node, errors, owner);
+        }
         untrackNodeChanges(node, changes);
+        // A cleanup callback may already have unmounted the replacement.
+        if (owner?.deref() && mountedRoots.get(next) !== owner)
+            return null;
         if (isDocumentFragment(next))
             return null;
         for (const change of bindings) {

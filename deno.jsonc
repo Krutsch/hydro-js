@@ -1,4 +1,6 @@
 {
+  // Same JSX factory as examples/tsconfig.json, so lint sees `h` as used.
+  "compilerOptions": { "jsx": "react", "jsxFactory": "h" },
   "lint": {
     "exclude": ["dist/"],
     "rules": {

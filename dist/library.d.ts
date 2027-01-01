@@ -145,8 +145,9 @@ declare function compare(elem: Element | DocumentFragment, where: Element | Docu
  *   render over that.
  * - Rendering is scheduled by default. Pass `false` as the third argument to
  *   mount synchronously, or call `setGlobalSchedule(false)`.
- * - Call the returned function to unmount. Removing the node natively leaves its
- *   bindings, listeners, and cleanup hooks behind.
+ * - The unmount function follows signal-driven root replacements, including
+ *   fragment children. Call it even after native removal to release bindings,
+ *   listeners, and cleanup hooks.
  *
  * @example
  * const unmount = render(html`<main id="app">${count}</main>`, "#app");

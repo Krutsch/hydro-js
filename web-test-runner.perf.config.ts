@@ -1,3 +1,4 @@
+import type { TestRunnerConfig } from "@web/test-runner";
 import { playwrightLauncher } from "@web/test-runner-playwright";
 
 export default {
@@ -15,4 +16,4 @@ export default {
       timeout: "120000",
     },
   },
-};
+} satisfies TestRunnerConfig;

@@ -1,7 +1,67 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { chromium } from "playwright-core";
+import { chromium, type Browser, type Page } from "playwright-core";
+import type { reactiveObject } from "../dist/library.js";
+import type { createDirectTablePerfTrials } from "../dist/benchmark.perf.js";
+
+type Trial = ReturnType<typeof createDirectTablePerfTrials>[number];
+type Sample = Awaited<ReturnType<Trial["sample"]>>;
+type Builder = "html" | "h";
+type Timing = { work: number; sweep: number };
+type Control = { probes(): WeakRef<object>[]; free(): void };
+type Port = Control & {
+  sweep(): number;
+  unset(): void;
+  finished(keepsOriginal: boolean): boolean;
+};
+type ListenerControl = Control & {
+  callback(index: number): () => void;
+  swap_and_remove(button: Node): void;
+  release(): void;
+};
+// The page loads either Wasm build at the same URL.
+type AuditModule = {
+  default(): Promise<{ memory: WebAssembly.Memory }>;
+  DomHandleControl: new (count: number) => Control & { release(): void };
+  DomListenerControl: new (count: number) => ListenerControl;
+  DomPortAudit: {
+    new (workload: string, count: number): Port;
+    for_timing(workload: string, count: number): Port;
+    connected_moves_preserve_focus(): boolean;
+  };
+  DirectTableAudit: new (builder: Builder) => {
+    tbody(): HTMLTableSectionElement;
+    run(rows: object[]): void;
+    add(rows: object[]): void;
+    update_every_10th(): void;
+    swap(left: number, right: number): void;
+    remove_at(index: number): void;
+    clear(): void;
+    sweep(): void;
+    free(): void;
+  };
+};
+
+declare global {
+  var audit: {
+    module: AuditModule;
+    memory: WebAssembly.Memory;
+    probes: WeakRef<object>[];
+    control?: InstanceType<AuditModule["DomHandleControl"]>;
+    port?: Port;
+    listeners?: ListenerControl;
+    unmounts?: Array<() => void>;
+    clearSignal?: () => void;
+    cleanup?: () => void;
+  };
+  var runTableTrial: (
+    index: number,
+    builder: Builder,
+    seed: number,
+  ) => Promise<Sample>;
+  var runTiming: (workload: string, count: number) => Timing;
+}
 
 const args = process.argv.slice(2);
 const perf = args.includes("--perf");
@@ -19,7 +79,7 @@ const packageDirectory = new URL(
   perf || tablePerf ? "./target/web-dom-perf/" : "./target/web-dom-audit/",
   import.meta.url,
 );
-const assets = new Map([
+const assets = new Map<string, [string, string | Buffer]>([
   [
     "/",
     [
@@ -42,14 +102,14 @@ const assets = new Map([
     ],
   ],
   [
-    "/library.js",
+    "/dist/library.js",
     [
       "text/javascript",
       await readFile(new URL("../dist/library.js", import.meta.url)),
     ],
   ],
   [
-    "/reactivity.js",
+    "/dist/reactivity.js",
     [
       "text/javascript",
       await readFile(new URL("../dist/reactivity.js", import.meta.url)),
@@ -57,13 +117,13 @@ const assets = new Map([
   ],
 ]);
 if (tablePerf) {
-  assets.set("/benchmark.perf.js", [
+  assets.set("/dist/benchmark.perf.js", [
     "text/javascript",
     await readFile(new URL("../dist/benchmark.perf.js", import.meta.url)),
   ]);
 }
 const server = createServer((request, response) => {
-  const asset = assets.get(request.url);
+  const asset = assets.get(request.url ?? "");
   if (asset) {
     response.writeHead(200, { "Content-Type": asset[0] }).end(asset[1]);
   } else {
@@ -71,14 +131,16 @@ const server = createServer((request, response) => {
   }
 });
 
-await new Promise((resolve, reject) => {
+await new Promise<void>((resolve, reject) => {
   server.once("error", reject).listen(0, "127.0.0.1", resolve);
 });
 
 let browser;
 try {
   browser = await chromium.launch({ args: ["--js-flags=--expose-gc"] });
-  const origin = `http://127.0.0.1:${server.address().port}/`;
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}/`;
   if (tablePerf) {
     await runTablePerformance(browser, origin);
   } else if (perf) {
@@ -94,13 +156,15 @@ try {
   }
 }
 
-async function runMemoryAudit(browser, origin) {
+async function runMemoryAudit(browser: Browser, origin: string) {
   const context = await browser.newContext();
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   await page.goto(origin);
   await page.evaluate(async () => {
-    const module = await import("/hydro_mock.js");
+    const module: AuditModule = await import(
+      new URL("/hydro_mock.js", location.href).href
+    );
     const { memory } = await module.default();
     globalThis.audit = { module, memory, probes: [] };
   });
@@ -109,7 +173,7 @@ async function runMemoryAudit(browser, origin) {
     await page.evaluate(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 0));
-        globalThis.gc();
+        globalThis.gc!();
       }
     });
     const { nodes, jsEventListeners } = await cdp.send("Memory.getDOMCounters");
@@ -126,13 +190,13 @@ async function runMemoryAudit(browser, origin) {
 
   const baseline = await measure();
   await page.evaluate((iterations) => {
-    audit.handle = new audit.module.DomHandleControl(iterations);
-    audit.probes = audit.handle.probes();
+    audit.control = new audit.module.DomHandleControl(iterations);
+    audit.probes = audit.control.probes();
   }, count);
   const held = await measure();
-  await page.evaluate(() => audit.handle.release());
+  await page.evaluate(() => audit.control!.release());
   const released = await measure();
-  await page.evaluate(() => audit.handle.free());
+  await page.evaluate(() => audit.control!.free());
   console.log(`Chromium ${browser.version()}, ${count} samples`);
   console.table({
     baseline,
@@ -150,7 +214,11 @@ async function runMemoryAudit(browser, origin) {
     "detached nodes must collect after dropping their Rust handles",
   );
 
-  const portResults = {};
+  type Metrics = Awaited<ReturnType<typeof measure>>;
+  const portResults: Record<
+    string,
+    Metrics & { before?: number; modeled?: number }
+  > = {};
   for (const workload of [
     "text",
     "fragment",
@@ -161,8 +229,8 @@ async function runMemoryAudit(browser, origin) {
   ]) {
     await page.evaluate(
       ({ workload, count }) => {
-        audit.handle = new audit.module.DomPortAudit(workload, count);
-        audit.probes = audit.handle.probes();
+        audit.port = new audit.module.DomPortAudit(workload, count);
+        audit.probes = audit.port.probes();
       },
       { workload, count },
     );
@@ -172,7 +240,7 @@ async function runMemoryAudit(browser, origin) {
       count,
       `${workload}: node records hold native handles before sweep`,
     );
-    const modeled = await page.evaluate(() => audit.handle.sweep());
+    const modeled = await page.evaluate(() => audit.port!.sweep());
     const after = await measure();
     const expected = workload === "detach" ? count : 0;
     portResults[workload] = { before: before.alive, modeled, ...after };
@@ -184,8 +252,8 @@ async function runMemoryAudit(browser, origin) {
     );
     if (workload === "detach") {
       await page.evaluate(() => {
-        audit.handle.unset();
-        audit.handle.sweep();
+        audit.port!.unset();
+        audit.port!.sweep();
       });
       const afterUnset = await measure();
       portResults["detach after unset"] = afterUnset;
@@ -195,7 +263,7 @@ async function runMemoryAudit(browser, origin) {
         "the live signal was the raw-detach retainer",
       );
     }
-    await page.evaluate(() => audit.handle.free());
+    await page.evaluate(() => audit.port!.free());
   }
   console.table(portResults);
 
@@ -213,19 +281,18 @@ async function runMemoryAudit(browser, origin) {
     console.log("Connected Rust/Wasm diff and keyed moves preserved focus");
   }
 
-  const nativeRemovalResults = {};
+  const nativeRemovalResults: Record<string, Metrics> = {};
   for (const useUnmount of [false, true]) {
     await page.evaluate(
       async ({ count, useUnmount }) => {
-        audit.hydro ??= await import("/library.js");
         const { html, reactive, render, setGlobalSchedule, unset } =
-          audit.hydro;
+          await import("../dist/library.js");
         setGlobalSchedule(false);
         const signal = reactive("tracked");
         audit.probes = [];
         audit.unmounts = [];
         for (let index = 0; index < count; index++) {
-          const text = html`${signal}`;
+          const text = html<Text>`${signal}`;
           const unmount = render(text);
           text.remove();
           if (useUnmount) {
@@ -243,7 +310,7 @@ async function runMemoryAudit(browser, origin) {
     nativeRemovalResults[name] = result;
     assert.equal(result.alive, useUnmount ? 0 : count, `${name}: JS survivors`);
     await page.evaluate(() => {
-      audit.clearSignal();
+      audit.clearSignal!();
       delete audit.clearSignal;
       delete audit.unmounts;
     });
@@ -259,20 +326,22 @@ async function runMemoryAudit(browser, origin) {
   }
   console.table(nativeRemovalResults);
 
-  const listenerResults = {};
+  const listenerResults: Record<string, Metrics> = {};
   for (const useHydro of [false, true]) {
     const name = useHydro ? "Hydro swaps" : "web-sys swaps";
     await page.evaluate(
-      ({ count, useHydro }) => {
-        audit.handle = new audit.module.DomListenerControl(count);
-        audit.probes = audit.handle.probes();
+      async ({ count, useHydro }) => {
+        const listeners = (audit.listeners =
+          new audit.module.DomListenerControl(count));
+        audit.probes = listeners.probes();
         if (useHydro) {
-          const { html, reactive, render, unset } = audit.hydro;
+          const { html, reactive, render, unset } =
+            await import("../dist/library.js");
           const signal = reactive(() => {});
           const button = html`<button onclick=${signal}>replace</button>`;
           const unmount = render(button);
           for (let index = 0; index < count; index++) {
-            signal(() => audit.handle.callback(index));
+            signal(() => listeners.callback(index));
           }
           signal(() => () => {});
           audit.cleanup = () => {
@@ -283,14 +352,14 @@ async function runMemoryAudit(browser, origin) {
           const button = document.body.appendChild(
             document.createElement("button"),
           );
-          audit.handle.swap_and_remove(button);
+          listeners.swap_and_remove(button);
           audit.cleanup = () => button.remove();
         }
       },
       { count, useHydro },
     );
     listenerResults[`${name}, closures held`] = await measure();
-    await page.evaluate(() => audit.handle.release());
+    await page.evaluate(() => audit.listeners!.release());
     listenerResults[`${name}, closures released`] = await measure();
     assert.equal(
       listenerResults[`${name}, closures held`].alive,
@@ -303,9 +372,9 @@ async function runMemoryAudit(browser, origin) {
       `${name}: obsolete callbacks and payloads must collect with the button still mounted`,
     );
     await page.evaluate(() => {
-      audit.cleanup();
+      audit.cleanup!();
       delete audit.cleanup;
-      audit.handle.free();
+      audit.listeners!.free();
     });
   }
   console.log(
@@ -314,7 +383,7 @@ async function runMemoryAudit(browser, origin) {
   console.table(listenerResults);
 }
 
-async function runTablePerformance(browser, origin) {
+async function runTablePerformance(browser: Browser, origin: string) {
   const manyRows = Number(process.env.PERF_MANY_ROWS ?? 10 * count);
   const rounds = Number(process.env.PERF_REPEATS ?? 10);
   const warmups = Number(process.env.PERF_WARMUPS ?? 5);
@@ -327,23 +396,25 @@ async function runTablePerformance(browser, origin) {
   assert(Number.isSafeInteger(rounds) && rounds > 0);
   assert(Number.isSafeInteger(warmups) && warmups >= 0);
 
-  const pages = {};
-  for (const mode of ["js", "wasm"]) {
+  async function setup(mode: "js" | "wasm") {
     const page = await browser.newPage();
     await page.goto(origin);
     const workloads = await page.evaluate(
       async ({ mode, rows, manyRows }) => {
         const { createDirectTablePerfTrials, readTablePerfDom } =
-          await import("/benchmark.perf.js");
+          await import("../dist/benchmark.perf.js");
         const trials = createDirectTablePerfTrials({
           rows,
           manyRows,
-          cleanup: () => globalThis.gc(),
+          cleanup: () => globalThis.gc!(),
         });
-        const wasm = mode === "wasm" ? await import("/hydro_mock.js") : null;
+        const wasm: AuditModule | null =
+          mode === "wasm"
+            ? await import(new URL("/hydro_mock.js", location.href).href)
+            : null;
         if (wasm) await wasm.default();
         globalThis.runTableTrial = (index, builder, seed) => {
-          const implementation = wasm
+          const implementation: Parameters<Trial["sample"]>[0] = wasm
             ? () => {
                 const table = new wasm.DirectTableAudit(builder);
                 const tbody = table.tbody();
@@ -367,25 +438,28 @@ async function runTablePerformance(browser, origin) {
       },
       { mode, rows: count, manyRows },
     );
-    pages[mode] = { page, workloads };
+    return { page, workloads };
   }
 
+  const pages = { js: await setup("js"), wasm: await setup("wasm") };
   const workloads = pages.js.workloads;
   assert.deepEqual(workloads, pages.wasm.workloads);
   const results = [];
-  for (const builder of ["html", "h"]) {
+  for (const builder of ["html", "h"] as const) {
     for (const [index, workload] of workloads.entries()) {
       const jsTimes = [];
       const wasmTimes = [];
       const wasmWithSweep = [];
       for (let round = 0; round < warmups + rounds; round++) {
-        const pair = {};
-        for (const mode of round % 2 ? ["wasm", "js"] : ["js", "wasm"]) {
-          pair[mode] = await pages[mode].page.evaluate(
+        const sample = (mode: keyof typeof pages) =>
+          pages[mode].page.evaluate(
             ({ index, builder, seed }) => runTableTrial(index, builder, seed),
             { index, builder, seed: round + 1 },
           );
-        }
+        const pair =
+          round % 2
+            ? { wasm: await sample("wasm"), js: await sample("js") }
+            : { js: await sample("js"), wasm: await sample("wasm") };
         const label = `${builder}, ${workload.operation}, round ${round + 1}`;
         assert.deepEqual(pair.js.state, pair.wasm.state, `${label}: row state`);
         assert.deepEqual(pair.js.shape, pair.wasm.shape, `${label}: row shape`);
@@ -446,24 +520,25 @@ async function runTablePerformance(browser, origin) {
   console.log("RESULT: PASS (row state and shape match in every sample)");
 }
 
-async function runPerformance(browser, origin) {
+async function runPerformance(browser: Browser, origin: string) {
   const warmups = 4;
   const rounds = 12;
-  const results = {};
+  const results: Record<string, Record<string, string>> = {};
   const modes = walkerControl ? ["ts", "wasm", "walker"] : ["ts", "wasm"];
   for (const workload of ["text", "fragment", "equal", "missing"]) {
-    const pages = new Map();
-    const samples = Object.fromEntries(modes.map((mode) => [mode, []]));
+    const pages = new Map<string, Page>();
+    const samples: Record<string, Timing[]> = {};
     for (const mode of modes) {
+      samples[mode] = [];
       pages.set(mode, await timingPage(browser, origin, mode));
     }
     for (let round = 0; round < warmups + rounds; round++) {
       const offset = round % modes.length;
       const order = [...modes.slice(offset), ...modes.slice(0, offset)];
       for (const mode of order) {
-        const timing = await pages.get(mode).evaluate(
+        const timing = await pages.get(mode)!.evaluate(
           ({ workload, count }) => {
-            globalThis.gc();
+            globalThis.gc!();
             return runTiming(workload, count);
           },
           { workload, count },
@@ -502,13 +577,15 @@ async function runPerformance(browser, origin) {
   console.table(results);
 }
 
-async function timingPage(browser, origin, mode) {
+async function timingPage(browser: Browser, origin: string, mode: string) {
   const context = await browser.newContext();
   const page = await context.newPage();
   await page.goto(origin);
   await page.evaluate(async (mode) => {
     if (mode === "wasm") {
-      const module = await import("/hydro_mock.js");
+      const module: AuditModule = await import(
+        new URL("/hydro_mock.js", location.href).href
+      );
       await module.default();
       globalThis.runTiming = (workload, count) => {
         const start = performance.now();
@@ -545,15 +622,15 @@ async function timingPage(browser, origin, mode) {
             }
             return walker.nextNode();
           },
-        };
+        } as NodeIterator;
       };
     }
 
     const { html, reactive, render, setGlobalSchedule, unset } =
-      await import("/library.js");
+      await import("../dist/library.js");
     setGlobalSchedule(false);
-    const boundText = (signal) => html`${signal}`;
-    const boundElement = (signal) => {
+    const boundText = (signal: reactiveObject<string>) => html<Text>`${signal}`;
+    const boundElement = (signal: reactiveObject<string>) => {
       const node = document.createElement("p");
       node.appendChild(boundText(signal));
       return node;
@@ -575,7 +652,7 @@ async function timingPage(browser, origin, mode) {
           render(fragment);
           render(document.createElement("article"), fragment)();
         } else if (workload === "equal") {
-          render(boundElement(signal), original);
+          render(boundElement(signal), original!);
         } else {
           render(boundElement(signal), "#bench-missing-target");
         }
@@ -591,13 +668,13 @@ async function timingPage(browser, origin, mode) {
       }
       unmount?.();
       unset(signal);
-      return { work };
+      return { work, sweep: 0 };
     };
   }, mode);
   return page;
 }
 
-function median(values) {
+function median(values: number[]) {
   const sorted = values.toSorted((left, right) => left - right);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2
@@ -605,6 +682,6 @@ function median(values) {
     : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
-function range(values) {
+function range(values: number[]) {
   return `${Math.min(...values).toFixed(2)}-${Math.max(...values).toFixed(2)}`;
 }

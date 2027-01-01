@@ -51,6 +51,7 @@ For JSX, set this in `tsconfig.json`. Components stay plain functions.
 | `hydro-js`             | `html`, `h`, `render`, `reactive`, `getValue`, `observe`, `ternary`, `view`, `keyedClass`, `unset`, `onMount`, `onCleanup`, `emit`, `setGlobalSchedule` |
 | `hydro-js/composition` | `computed`, `effect`, `batch`                                                                                                                           |
 | `hydro-js/async`       | `createResource`: cancellable loading with pending and error state                                                                                      |
+| `hydro-js/worker`      | `createWorkerClient`, `exposeWorker`: expensive calculations in a dedicated module worker                                                               |
 | `hydro-js/hydrate`     | `hydrate`: adopt server-rendered markup                                                                                                                 |
 | `hydro-js/reactivity`  | Signals only, no DOM                                                                                                                                    |
 
@@ -196,6 +197,15 @@ const remove = (todo: Todo) => {
 - Pass the element, as above, or mount the root before `view("#list", ...)`.
 - For one selected row, use `keyedClass(selectedId, "active")`.
 
+For compiler-only lists of flat records, `hydro-js/compiled` is experimental.
+Its only advantage over `view()` is a smaller download. Use it only with a
+matching `compileClient` supporting `runtime: "auto"` and
+compact output (static markup, text slots and native events). `keyedList`
+owns an empty root and its records. Use `append`, `swap`, `at(index)` field
+writes, `remove(key)` and `clear`; keep keys stable. Call `dispose()` on
+teardown and unset the caller's selection signal separately. Never pass a
+normal `h()` result to it. Prefer `view()` if you do not control compilation.
+
 ## Forms
 
 ```ts
@@ -250,6 +260,30 @@ const status = html`<p role="status">${message}</p>`;
 `results.reload()` retries. Use it for reads. For actions such as "save", write
 a status signal from an `async` event handler.
 
+## Worker calculations
+
+Use the `hydro-js/worker` example in the README only for calculations that block
+the page for longer than a frame, never for DOM updates or small lists. Call
+`exposeWorker(operations)` only in the worker and import `typeof operations`
+as a type on the page. List all mutation names, e.g.
+`createWorkerClient<Search, "replace" | "patch">(worker)`, to keep writes out
+of `run` and reads out of `update`. A `URL` starts a module worker; use
+explicit `new Worker(new URL(...))` for bundler discovery. Omit the input
+for zero-argument handlers. Send plain snapshots and patches with
+`client.update(name, input, { transfer }?)`; never send signal proxies or DOM nodes.
+Transferred input buffers detach at dispatch. Do not mutate queued inputs.
+Return indexes in a fresh `Uint32Array` and push its buffer onto
+`context.transfer`. Render on the page.
+
+`client.run(name, input, { signal })` keeps only the newest waiting read per name.
+Use it as a `createResource` loader with the supplied abort signal. Superseded
+reads reject with `AbortError`; writes invalidate older reads across names.
+For costly reads, accept `(input, { transfer, signal }: WorkerContext)` in the worker. Yield to
+a task between chunks and check `signal.throwIfAborted()`. Cancellation cannot
+interrupt a synchronous sort or Wasm call. Handler errors carry the remote
+error name, message and available stack plus `cause.operation`, not its prototype.
+Dispose the resource before the client. Do not use `run()` for mutations.
+
 ## Untrusted text
 
 `html` parses plain strings as markup. Show untrusted text through a signal or
@@ -267,7 +301,8 @@ onRender(() => (name.textContent = "{{literal}} <b>text</b>"), name);
 ## Lifecycle and cleanup
 
 - Signals that live as long as the page need no cleanup.
-- Always unmount with the function `render()` returned.
+- Always unmount with the function `render()` returned. It follows signal-driven
+  root replacements and still cleans up after native removal.
 - `onMount(setup, element)` is for focus, observers, and widgets. Register it
   before rendering and return a disposer.
 - For a component that goes away earlier, dispose consumers before what they
@@ -296,6 +331,9 @@ function Price() {
 - Call `setGlobalSchedule(false)` in synchronous DOM tests, not in components.
   Restore the previous setting after the test. Otherwise wait for the DOM change
   before asserting; awaiting a single resolved promise is not enough.
+- For just one top-level signal, use `setAsyncUpdate(count, false)` from
+  `hydro-js`. A nested path sets the policy for its parent proxy instead.
+  `setGlobalSchedule()` clears these overrides.
 - The DOM globals (`window`, `document`) must exist before `hydro-js` is imported.
 - happy-dom, jsdom, and LinkeDOM count as servers: `onMount` setups do not run
   there. Test those in a real browser.

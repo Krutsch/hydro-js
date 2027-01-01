@@ -33,6 +33,12 @@ type KeyedProbe = {
     removeAt: (index: number) => void;
     countMutations: (action: () => void) => number;
 };
+type SampleData = {
+    base: Row[];
+    replacement: Row[];
+    many: Row[];
+    append: Row[];
+};
 type PerfConfig = {
     rows?: number;
     manyRows?: number;
@@ -162,6 +168,7 @@ export interface KeyedResult {
     removeDomMutations: number;
     ok: boolean;
 }
+export declare const configDefaults: Required<PerfConfig>;
 export declare function createDirectTablePerfTrials(deps?: PerfDeps): {
     operation: OperationName;
     rows: number;
@@ -188,6 +195,8 @@ export declare function diffFirstPaint(report: FirstPaintReport, baseline: First
     deltas: FirstPaintDelta[];
     failures: string[];
 };
+export declare function createSampleData(config: Required<PerfConfig>, seed: number): SampleData;
+export declare function createDataBuilder(seed: number): (count: number) => Row[];
 export declare function readTablePerfDom(table: HTMLTableSectionElement | (() => HTMLTableSectionElement)): {
     select(index: number): void;
     rowCount: () => number;
@@ -197,4 +206,8 @@ export declare function readTablePerfDom(table: HTMLTableSectionElement | (() =>
     idAt: (index: number) => string;
     labelAt: (index: number) => string;
 };
+export declare function createViewApp(): PerfApp;
+export declare function createViewHtmlApp(): PerfApp;
+export declare function median(values: number[]): number;
+export declare function spread(values: number[]): number;
 export {};

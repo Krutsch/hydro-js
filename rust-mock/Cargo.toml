@@ -2,7 +2,7 @@
 name = "hydro-mock"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.101"
 publish = false
 
 [lib]
@@ -14,9 +14,9 @@ web-dom-audit = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 [dependencies]
 html5ever = "0.40.1"
 markup5ever_rcdom = "0.40.1"
-serde_json = "1"
+serde_json = "1.0.157"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { version = "0.3", optional = true }
-wasm-bindgen = { version = "0.2", optional = true }
-web-sys = { version = "0.3", optional = true, features = ["CharacterData", "Comment", "Document", "DocumentFragment", "Element", "EventTarget", "HtmlElement", "Node", "Text", "Window"] }
+js-sys = { version = "0.3.108", optional = true }
+wasm-bindgen = { version = "0.2.131", optional = true }
+web-sys = { version = "0.3.108", optional = true, features = ["CharacterData", "Comment", "Document", "DocumentFragment", "Element", "EventTarget", "HtmlElement", "Node", "Text", "Window"] }

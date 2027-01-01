@@ -292,7 +292,7 @@ const NOUNS = [
   "keyboard",
 ];
 
-const configDefaults: Required<PerfConfig> = {
+export const configDefaults: Required<PerfConfig> = {
   rows: 1000,
   manyRows: 10000,
   // `minMs` is the reported/compared statistic and is stable at a modest sample
@@ -1137,7 +1137,7 @@ export function diffFirstPaint(
   return { deltas, failures };
 }
 
-function createSampleData(
+export function createSampleData(
   config: Required<PerfConfig>,
   seed: number,
 ): SampleData {
@@ -1150,7 +1150,7 @@ function createSampleData(
   };
 }
 
-function createDataBuilder(seed: number) {
+export function createDataBuilder(seed: number) {
   let nextId = 1;
   let state = seed;
   const random = (max: number) => {
@@ -1368,11 +1368,11 @@ const htmlRowBuilder: RowBuilder = ({
     <td class="col-md-6"></td>
   </tr>` as HTMLTableRowElement;
 
-function createViewApp(): PerfApp {
+export function createViewApp(): PerfApp {
   return createReactiveViewApp(hRowBuilder);
 }
 
-function createViewHtmlApp(): PerfApp {
+export function createViewHtmlApp(): PerfApp {
   return createReactiveViewApp(htmlRowBuilder);
 }
 
@@ -1493,7 +1493,7 @@ function clickEvent() {
   return new MouseEvent("click", { bubbles: true, cancelable: true });
 }
 
-function median(values: number[]) {
+export function median(values: number[]) {
   const sorted = values.toSorted((left, right) => left - right);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2
@@ -1502,7 +1502,7 @@ function median(values: number[]) {
 }
 
 // Interquartile range as a percentage of the median: a compact noise gauge.
-function spread(values: number[]) {
+export function spread(values: number[]) {
   if (values.length < 2) return 0;
   const sorted = values.toSorted((left, right) => left - right);
   const at = (p: number) =>

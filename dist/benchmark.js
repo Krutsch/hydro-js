@@ -548,6 +548,20 @@ export async function runScenarios(deps) {
     });
     // 5d. Retained handles, partial updates and moved Proxies must not pin nodes.
     const handles = [];
+    await scenario("unmount after reactive root replacement", false, (refs) => {
+        const slot = reactive("start");
+        const label = reactive("label");
+        for (let i = 0; i < N; i++) {
+            const before = html `${slot}`;
+            const stop = render(before);
+            const after = html `<b>${label}</b>`;
+            slot(after);
+            stop();
+            handles.push(stop);
+            refs.push(new WeakRef(before), new WeakRef(after));
+            slot("start");
+        }
+    });
     await scenario("scheduled render handles release trees", false, async (refs) => {
         setGlobalSchedule(true);
         const unmounts = [];

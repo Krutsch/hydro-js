@@ -384,6 +384,100 @@ resource's disposer from `onMount` or dispose it explicitly. The
 [cancellable reads recipe](docs/cancellable-reads.md) shows accessible status and
 retry UI, as well as the dependency-free manual alternative.
 
+### Dedicated workers (Experimental)
+
+`hydro-js/worker` moves expensive calculations off the page so that typing and
+scrolling stay responsive. It has no DOM or signal imports and works without
+Rust or Wasm.
+
+**Use it** to search, sort, parse or aggregate data when a single calculation
+blocks the page for longer than a frame (about 16 ms on your target devices),
+especially if the same data is queried repeatedly. **Do not use it** for
+ordinary DOM updates or small lists: messages add latency, and a worker cannot
+access the DOM. See the [measurements](docs/worker-comparison.md).
+
+Keep the data in the worker and send back indexes instead of whole rows:
+
+```ts
+// search.worker.ts
+import { exposeWorker, type WorkerContext } from "hydro-js/worker";
+
+let labels: string[] = [];
+const operations = {
+  replace(snapshot: string[]) {
+    labels = snapshot;
+  },
+  patch({ index, label }: { index: number; label: string }) {
+    labels[index] = label;
+  },
+  async search(query: string, { transfer, signal }: WorkerContext) {
+    const matches: number[] = [];
+    for (let i = 0; i < labels.length; i++) {
+      if (i && i % 16384 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        signal.throwIfAborted();
+      }
+      if (labels[i].includes(query)) matches.push(i);
+    }
+    const indexes = Uint32Array.from(matches);
+    transfer.push(indexes.buffer);
+    return indexes;
+  },
+};
+export type Search = typeof operations;
+exposeWorker(operations);
+```
+
+```ts
+// Page, with both files compiled to JavaScript
+import { createWorkerClient } from "hydro-js/worker";
+import type { Search } from "./search.worker.js";
+
+const client = createWorkerClient<Search, "replace" | "patch">(
+  new Worker(new URL("./search.worker.js", import.meta.url), { type: "module" }),
+);
+try {
+  const labels = ["pear", "apple"];
+  await client.update("replace", labels);
+  labels[0] = "pineapple";
+  await client.update("patch", { index: 0, label: labels[0] });
+  const indexes = await client.run("search", "apple");
+  document.body.append(Array.from(indexes, (i) => labels[i]).join(", "));
+} finally {
+  client.dispose();
+}
+```
+
+- **Starting:** pass a `Worker`, or a `URL` to start a module worker. Bundlers
+  usually need the explicit `new Worker(new URL(...))` above to find the file.
+- **Reads:** `run(name, input, { signal }?)`. One call runs at a time, and only
+  the newest waiting read **per name** is sent. Superseded reads reject with
+  `AbortError`.
+- **Writes:** `update(name, input, { transfer }?)`. Every update runs in order
+  and invalidates older reads. A failed update or a crash closes the client,
+  because the worker's data can no longer be trusted. A failed read rejects only
+  that call. Nothing falls back to the page.
+- **Types:** the optional second type argument lists **all** writes. TypeScript
+  then rejects `run("replace", ...)` and `update("search", ...)`. Handlers
+  without parameters need no input: `client.run("count")`.
+- **Cancelling:** the caller's promise rejects immediately. The handler only
+  notices if it yields to a new task between chunks, as above; awaiting a
+  resolved promise is not enough. A synchronous sort or Wasm call always
+  finishes, and the next request waits for it.
+- **Data:** send plain data, not signals, proxies or DOM nodes, and do not change
+  queued inputs. `client.update("load", ids, { transfer: [ids.buffer] })` moves
+  the buffer instead of copying it, which detaches it on the page. Transfer
+  fresh result buffers, not data the worker still needs.
+- **Errors:** handler errors keep their name, message and stack (when available)
+  and add `cause.operation`. They are not instances of the original class.
+
+As a `createResource` loader, use
+`(query, { signal }) => client.run("search", query, { signal })`. Keep one client
+alive across searches, and dispose the resource before the client. The
+[on-demand search](examples/hybrid-search.ts) and its
+[worker](examples/rows.worker.ts) also start the worker lazily and send a new
+snapshot only after the rows changed.
+
 ### Hydration (Experimental)
 
 `hydro-js/hydrate` exports
@@ -456,6 +550,60 @@ semantics, including `return false`. Static markup is trusted compiler output,
 not a sanitizer or a hydration API. Keep using `h()` or `html()` for dynamic tree
 structure and unsupported compiler features.
 
+#### Compact keyed lists (experimental)
+
+`hydro-js/compiled` is a small runtime for **compiler output**. It makes sense
+for widgets or islands where download size matters most: in our
+[js-framework-benchmark trial](docs/worker-comparison.md#compiled-entry) the
+whole app was 57% smaller than with the normal renderer, but CPU time was about
+7% worse and memory with 1,000 rows 33% higher. In other apps use `view()`.
+
+It needs a `hydro-js-integrations` version whose `compileClient` accepts
+`runtime: "auto"`; 2.2.4 does not. Call
+`compileClient(source, { entries: ["Item"], runtime: "auto" })`. Compile classic
+`h` calls or lower JSX to `h` first. Import only `h` from the root entry in the
+template module. The compiler can remove that import for static markup with
+primitive or signal text and native event functions. Dynamic attributes,
+`bind`, other root imports or uncompiled `h` references keep the full runtime.
+Only compact templates work with `keyedList`. In `"auto"` mode, a named
+`keyedList` import in the same module turns a full-runtime fallback into a
+build error. Put incompatible templates in another module.
+
+```ts
+import { h } from "hydro-js";
+import { keyedList } from "hydro-js/compiled";
+import { reactive, unset, type ReactiveSignal } from "hydro-js/reactivity";
+
+function Item(title: ReactiveSignal<string>, pick: () => void) {
+  return h("li", null, h("button", { onclick: pick }, title));
+}
+
+export function mount(root: HTMLUListElement) {
+  const selected = reactive(-1);
+  const list = keyedList<{ id: number; title: string }, number>(root, {
+    key: (item) => item.id,
+    selection: { value: selected, className: "active" },
+    render: (row, id) => Item(row.title, () => selected(id)),
+  });
+  list.append([{ id: 1, title: "Tea" }, { id: 2, title: "Coffee" }]);
+  list.swap(0, 1);
+  list.at(0).title.setter("Espresso");
+  return () => {
+    list.dispose();
+    unset(selected);
+  };
+}
+```
+
+The list owns an initially empty container and copies flat records into stable
+signal slots. Keys must be unique and must not change. `at(index)` follows
+display order; keep a field signal to follow the same item through moves.
+`remove(key)` and `clear()` dispose removed bindings. `dispose()` also stops
+selection tracking. Do not mutate the container or unset its rows yourself.
+Text updates are synchronous; use ordinary Hydro for general DOM bindings,
+hydration, lifecycle hooks or Trusted Types policies. For standalone compact
+templates call `disposeCompiled(element)` when finished.
+
 ### html
 
 args: `string`<br>
@@ -524,7 +672,7 @@ returns: `function` that unmounts the new Element
 
 Accepts the return value of `html` and replaces <em>old Element</em>. If it is a string, it will be resolved with `querySelector`. If there is no second parameter, the Element will be appended to the `body`. When the selector matches nothing or an equal render keeps the mounted element, Hydro cleans up the unused detached candidate unless it belongs to another tree.
 
-Calling the returned function before a scheduled render starts cancels it without replacing the target. After mounting, it removes nodes, runs cleanup hooks, and releases reactive bindings and tracked listeners. If native DOM code has already removed the nodes, call the saved unmount function afterward to run the same cleanup. Native removal alone does not trigger Hydro cleanup.
+Calling the returned function before a scheduled render starts cancels it without replacing the target. After mounting, it removes nodes, runs cleanup hooks, and releases reactive bindings and tracked listeners. The handle follows signal-driven replacements of a root or a fragment's top-level children. A separate `render()` has its own handle. If native DOM code has already removed the nodes, call the saved unmount function afterward to run the same cleanup. Native removal alone does not trigger Hydro cleanup.
 
 Where `DisposableStack` is available, pass unmount and unsubscribe functions to `stack.defer(...)`. They remain ordinary callable functions; Hydro does not require native explicit resource management.
 
@@ -548,7 +696,7 @@ else discardRenderCandidate(candidate);
 
 args: `boolean`<br>
 
-Will enable/disable the schedule logic for `render` and <em>DOM Updates</em>. Intern value defaults to `true`.
+Schedules `render()` and reactive DOM updates by default (`true`). Pass `false` for synchronous rendering and updates. Each call clears previous `setAsyncUpdate()` overrides.
 
 ### setReuseElements
 
@@ -823,7 +971,9 @@ args:
 - `ReturnType<typeof reactive>`<br>
 - `boolean`
 
-Sets the schedule behavior for DOM Updates that are connected to this Proxy. This will not be called recursively for properties.
+`setAsyncUpdate(count, false)` makes DOM writes for the top-level signal `count` synchronous without changing other signals. Pass `true` to schedule them. For a nested path such as `user.name`, the setting applies to the parent proxy, including its other fields, but not recursively to child objects. It lasts until that object is replaced. `setAsyncUpdate(user, false)` on a signal that holds an object does not change bindings to the object's fields.
+
+A synchronous write supersedes pending DOM writes for the same binding. If `render()` has scheduled a mount, synchronous writes update the detached candidate immediately and its bindings stay live after mounting. `unset()` lets an already scheduled write finish, but unmounting the node cancels its binding. Consecutive scheduled writes of primitive values to a single whole-text binding can share one DOM write. Signal reads and observer notifications are unchanged; use `batch()` to group observer notifications too.
 
 ### unset
 

@@ -106,9 +106,12 @@ export declare function resolveObject(propertyArray: PropertyKey[]): [any, hydro
  * `onCleanup(unset, element, signal)`.
  */
 export declare function unset(signal: reactiveObject<any>): void;
-/** Overrides `setGlobalSchedule()` for DOM updates of one signal. */
+/**
+ * Overrides DOM scheduling for one top-level signal, or for the parent proxy
+ * of a nested property. `setGlobalSchedule()` clears all overrides.
+ */
 export declare function setAsyncUpdate(signal: reactiveObject<any>, asyncUpdate: boolean): void;
-export declare function isAsync(owner: object): boolean;
+export declare function isAsync(owner: object, key?: PropertyKey): boolean;
 /**
  * Calls `fn(value, previous)` after each change, not for the current value.
  * Returns a function that stops observing. Stop before `unset()` if the

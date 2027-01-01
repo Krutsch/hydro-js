@@ -1,3 +1,5 @@
+import type { TestRunnerConfig } from "@web/test-runner";
+
 export default {
   testFramework: {
     config: {
@@ -5,4 +7,4 @@ export default {
       timeout: 10000,
     },
   },
-};
+} satisfies TestRunnerConfig;

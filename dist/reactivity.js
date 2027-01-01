@@ -34,6 +34,8 @@ export function registerNodeBindings(bindings) {
 export let globalSchedule = true;
 // Targets whose own setting overrides globalSchedule.
 let asyncUpdates;
+// Top-level signals share the hydro proxy, but not their scheduling policy.
+let signalSchedules;
 export let reuseElements = true;
 let reactiveKeyCounter = 0;
 export const hydroToReactive = new WeakMap();
@@ -79,6 +81,7 @@ export function isProxy(value) {
 export function setGlobalSchedule(willSchedule) {
     globalSchedule = willSchedule;
     asyncUpdates = undefined;
+    signalSchedules = undefined;
 }
 /** Chooses whether `render()` diffing may reuse mounted elements. Default: `true`. */
 export function setReuseElements(willReuse) {
@@ -313,15 +316,27 @@ function unsetKey(parent, key) {
         notifyRendererSubscribers(hydroTarget, key, true);
     Reflect.set(parent, key, null);
 }
-/** Overrides `setGlobalSchedule()` for DOM updates of one signal. */
+/**
+ * Overrides DOM scheduling for one top-level signal, or for the parent proxy
+ * of a nested property. `setGlobalSchedule()` clears all overrides.
+ */
 export function setAsyncUpdate(signal, asyncUpdate) {
-    overrideAsync(rawOf(reactiveParent(signal)[1]), asyncUpdate);
+    const [key, parent] = reactiveParent(signal);
+    if (parent === hydro)
+        (signalSchedules ??= new Map()).set(key, asyncUpdate);
+    else
+        overrideAsync(rawOf(parent), asyncUpdate);
 }
 // Virtual: an own property would cost time and memory on every object.
 function overrideAsync(target, asyncUpdate) {
     (asyncUpdates ??= new WeakMap()).set(target, asyncUpdate);
 }
-export function isAsync(owner) {
+export function isAsync(owner, key) {
+    if (signalSchedules && owner === hydro && key !== undefined) {
+        const override = signalSchedules.get(key);
+        if (override !== undefined)
+            return override;
+    }
     return asyncUpdates?.get(rawOf(owner)) ?? globalSchedule;
 }
 export function observe(signal, fn) {
@@ -643,6 +658,7 @@ const proxyHandler = {
             }
             const deleted = Reflect.deleteProperty(receiver, key);
             if (deleted && target === hydroTarget) {
+                signalSchedules?.delete(key);
                 takeReactiveSource(oldVal, key);
                 if (rendererSubscribers)
                     notifyRendererSubscribers(target, key);

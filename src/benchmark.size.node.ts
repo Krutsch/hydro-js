@@ -54,9 +54,11 @@ const directLoadLimits: Record<string, number> = {
   "library.min.js": 2,
   "library.js": 2,
   "reactivity.js": 1,
+  "compiled.js": 2,
   "renderer.js": 2,
   "composition.js": 2,
   "async.js": 3,
+  "worker.js": 1,
   "hydrate.js": 3,
 };
 
@@ -82,6 +84,10 @@ const entrySources: EntrySource[] = [
     source: `export { view } from "../library.js";\n`,
   },
   {
+    name: "compiled",
+    source: `export * from "../compiled.js";\n`,
+  },
+  {
     name: "jsx-runtime",
     source: `export { jsx, jsxs, jsxDEV, Fragment } from "../jsx-runtime.js";\n`,
   },
@@ -100,6 +106,10 @@ const entrySources: EntrySource[] = [
   {
     name: "async",
     source: `export * from "../async.js";\n`,
+  },
+  {
+    name: "worker",
+    source: `export * from "../worker.js";\n`,
   },
   {
     name: "full-async",

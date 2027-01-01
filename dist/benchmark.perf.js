@@ -54,7 +54,7 @@ const NOUNS = [
     "mouse",
     "keyboard",
 ];
-const configDefaults = {
+export const configDefaults = {
     rows: 1000,
     manyRows: 10000,
     // `minMs` is the reported/compared statistic and is stable at a modest sample
@@ -667,7 +667,7 @@ export function diffFirstPaint(report, baseline, tolerancePct = 10) {
     }
     return { deltas, failures };
 }
-function createSampleData(config, seed) {
+export function createSampleData(config, seed) {
     const build = createDataBuilder(seed);
     return {
         base: build(config.rows),
@@ -676,7 +676,7 @@ function createSampleData(config, seed) {
         append: build(config.rows),
     };
 }
-function createDataBuilder(seed) {
+export function createDataBuilder(seed) {
     let nextId = 1;
     let state = seed;
     const random = (max) => {
@@ -825,10 +825,10 @@ const htmlRowBuilder = ({ row, index, className, data, selected, }) => html `<tr
     </td>
     <td class="col-md-6"></td>
   </tr>`;
-function createViewApp() {
+export function createViewApp() {
     return createReactiveViewApp(hRowBuilder);
 }
-function createViewHtmlApp() {
+export function createViewHtmlApp() {
     return createReactiveViewApp(htmlRowBuilder);
 }
 function createReactiveViewApp(buildRow) {
@@ -923,7 +923,7 @@ function rowLabel(tbody, index) {
 function clickEvent() {
     return new MouseEvent("click", { bubbles: true, cancelable: true });
 }
-function median(values) {
+export function median(values) {
     const sorted = values.toSorted((left, right) => left - right);
     const middle = Math.floor(sorted.length / 2);
     return sorted.length % 2
@@ -931,7 +931,7 @@ function median(values) {
         : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 // Interquartile range as a percentage of the median: a compact noise gauge.
-function spread(values) {
+export function spread(values) {
     if (values.length < 2)
         return 0;
     const sorted = values.toSorted((left, right) => left - right);
