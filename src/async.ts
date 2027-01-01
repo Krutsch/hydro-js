@@ -68,8 +68,11 @@ export function createResource<Key, Value>(
       getValue(revision);
       key = undefined;
       try {
-        key = source();
+        const next = source();
+        if (disposed) return;
+        key = next;
       } catch (error) {
+        if (disposed) throw error;
         fail(error);
         return;
       }

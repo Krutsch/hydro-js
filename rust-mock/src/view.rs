@@ -621,6 +621,8 @@ mod tests {
                     renders.set(renders.get() + 1);
                     if value == "first".into() {
                         hydro.set_array(&signal, ["second".into()]);
+                    } else if value == "clear".into() {
+                        hydro.set(&signal, Value::Undefined);
                     }
                     hydro.h("li", &[], &[value.into()])
                 }
@@ -629,12 +631,16 @@ mod tests {
         assert_eq!(hydro.text_content(root), "second");
         assert_eq!(renders.get(), 2);
 
+        hydro.set_array(&signal, ["clear".into()]);
+        assert!(hydro.children(root).is_empty());
+        hydro.set_array(&signal, ["again".into()]);
+        assert_eq!(hydro.text_content(root), "again");
         hydro.unmount(unmount);
         hydro.set_array(&signal, ["third".into()]);
         hydro.flush();
         hydro.set_array(&signal, ["fourth".into()]);
         hydro.collect(&[]);
-        assert_eq!(renders.get(), 2);
+        assert_eq!(renders.get(), 4);
         assert_eq!(hydro.memory_stats().observers, 0);
         assert!(!hydro.is_alive(root));
     }

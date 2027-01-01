@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-28T20:02:58.239Z",
+  "generatedAt": "2027-01-01T15:37:01.063Z",
   "config": {
     "rows": 1000,
     "manyRows": 10000,
@@ -10,20 +10,20 @@
     {
       "impl": "html",
       "operation": "create rows",
-      "minMs": 3.5,
-      "medianMs": 3.800000000745058
+      "minMs": 3.800000000745058,
+      "medianMs": 4.150000000372529
     },
     {
       "impl": "html",
       "operation": "replace all rows",
       "minMs": 3,
-      "medianMs": 4
+      "medianMs": 4.150000000372529
     },
     {
       "impl": "html",
       "operation": "update every 10th row",
-      "minMs": 0,
-      "medianMs": 0.10000000149011612
+      "minMs": 0.09999999776482582,
+      "medianMs": 0.09999999962747097
     },
     {
       "impl": "html",
@@ -46,44 +46,44 @@
     {
       "impl": "html",
       "operation": "create many rows",
-      "minMs": 30,
-      "medianMs": 34.849999997764826
+      "minMs": 38.900000002235174,
+      "medianMs": 41
     },
     {
       "impl": "html",
       "operation": "append rows to large table",
-      "minMs": 2.899999998509884,
-      "medianMs": 3.099999997764826
+      "minMs": 3.699999999254942,
+      "medianMs": 4.050000000745058
     },
     {
       "impl": "html",
       "operation": "clear rows",
-      "minMs": 0.19999999552965164,
-      "medianMs": 0.29999999701976776
+      "minMs": 0.19999999925494194,
+      "medianMs": 0.30000000074505806
     },
     {
       "impl": "html",
       "operation": "re-render, one row changed",
-      "minMs": 12.899999998509884,
-      "medianMs": 13.75000000372529
+      "minMs": 16.599999997764826,
+      "medianMs": 16.949999999254942
     },
     {
       "impl": "h",
       "operation": "create rows",
-      "minMs": 2.399999998509884,
-      "medianMs": 2.5
+      "minMs": 3,
+      "medianMs": 3.300000000745058
     },
     {
       "impl": "h",
       "operation": "replace all rows",
-      "minMs": 2.5999999940395355,
-      "medianMs": 2.7000000029802322
+      "minMs": 2.600000001490116,
+      "medianMs": 3.450000001117587
     },
     {
       "impl": "h",
       "operation": "update every 10th row",
       "minMs": 0,
-      "medianMs": 0.10000000149011612
+      "medianMs": 0.09999999962747097
     },
     {
       "impl": "h",
@@ -106,38 +106,38 @@
     {
       "impl": "h",
       "operation": "create many rows",
-      "minMs": 24.30000000447035,
-      "medianMs": 26.649999998509884
+      "minMs": 25,
+      "medianMs": 26.799999998882413
     },
     {
       "impl": "h",
       "operation": "append rows to large table",
-      "minMs": 2.399999998509884,
-      "medianMs": 2.550000000745058
+      "minMs": 2.300000000745058,
+      "medianMs": 2.400000000372529
     },
     {
       "impl": "h",
       "operation": "clear rows",
-      "minMs": 0.19999999552965164,
-      "medianMs": 0.20000000298023224
+      "minMs": 0.19999999925494194,
+      "medianMs": 0.30000000074505806
     },
     {
       "impl": "h",
       "operation": "re-render, one row changed",
-      "minMs": 10.600000001490116,
-      "medianMs": 10.949999999254942
+      "minMs": 12,
+      "medianMs": 12.300000000745058
     },
     {
       "impl": "view",
       "operation": "create rows",
-      "minMs": 4.600000001490116,
-      "medianMs": 5
+      "minMs": 4.900000002235174,
+      "medianMs": 5.099999999627471
     },
     {
       "impl": "view",
       "operation": "replace all rows",
-      "minMs": 5.100000001490116,
-      "medianMs": 5.449999999254942
+      "minMs": 5.199999999254942,
+      "medianMs": 5.5
     },
     {
       "impl": "view",
@@ -149,7 +149,7 @@
       "impl": "view",
       "operation": "select row",
       "minMs": 0,
-      "medianMs": 0.10000000149011612
+      "medianMs": 0.09999999962747097
     },
     {
       "impl": "view",
@@ -166,44 +166,44 @@
     {
       "impl": "view",
       "operation": "create many rows",
-      "minMs": 47.899999998509884,
-      "medianMs": 53.650000002235174
+      "minMs": 51.79999999701977,
+      "medianMs": 60.15000000037253
     },
     {
       "impl": "view",
       "operation": "append rows to large table",
-      "minMs": 4.5,
-      "medianMs": 5.100000001490116
+      "minMs": 4.800000000745058,
+      "medianMs": 5.349999997764826
     },
     {
       "impl": "view",
       "operation": "clear rows",
-      "minMs": 0.20000000298023224,
-      "medianMs": 0.29999999701976776
+      "minMs": 0.19999999925494194,
+      "medianMs": 0.30000000074505806
     },
     {
       "impl": "view-html",
       "operation": "create rows",
-      "minMs": 5.299999997019768,
-      "medianMs": 5.400000002235174
+      "minMs": 5.099999997764826,
+      "medianMs": 5.300000000745058
     },
     {
       "impl": "view-html",
       "operation": "replace all rows",
-      "minMs": 5.799999997019768,
-      "medianMs": 6.050000000745058
+      "minMs": 5.900000002235174,
+      "medianMs": 6.600000001490116
     },
     {
       "impl": "view-html",
       "operation": "update every 10th row",
-      "minMs": 0,
-      "medianMs": 0.10000000149011612
+      "minMs": 0.09999999776482582,
+      "medianMs": 0.15000000037252903
     },
     {
       "impl": "view-html",
       "operation": "select row",
       "minMs": 0,
-      "medianMs": 0.09999999403953552
+      "medianMs": 0.09999999962747097
     },
     {
       "impl": "view-html",
@@ -215,39 +215,39 @@
       "impl": "view-html",
       "operation": "remove row",
       "minMs": 0,
-      "medianMs": 0
+      "medianMs": 0.04999999888241291
     },
     {
       "impl": "view-html",
       "operation": "create many rows",
-      "minMs": 57.399999998509884,
-      "medianMs": 62.5
+      "minMs": 60,
+      "medianMs": 66.65000000037253
     },
     {
       "impl": "view-html",
       "operation": "append rows to large table",
-      "minMs": 5.199999995529652,
-      "medianMs": 5.599999997764826
+      "minMs": 5.300000000745058,
+      "medianMs": 5.649999998509884
     },
     {
       "impl": "view-html",
       "operation": "clear rows",
-      "minMs": 0.19999999552965164,
-      "medianMs": 0.29999999701976776
+      "minMs": 0.29999999701976776,
+      "medianMs": 0.30000000074505806
     }
   ],
   "firstPaint": {
-    "generatedAt": "2026-12-28T20:02:58.239Z",
+    "generatedAt": "2027-01-01T15:37:01.063Z",
     "entries": [
       {
         "impl": "html",
         "minMs": 32,
-        "medianMs": 32
+        "medianMs": 36
       },
       {
         "impl": "h",
-        "minMs": 36,
-        "medianMs": 36
+        "minMs": 28,
+        "medianMs": 32
       },
       {
         "impl": "view",

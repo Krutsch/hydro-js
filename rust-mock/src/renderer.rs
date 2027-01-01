@@ -50,6 +50,8 @@ struct Owned {
 struct Queue {
     pending: Vec<(usize, ScopeId, Update)>,
     scheduled: bool,
+    updating: bool,
+    unmount: Option<ScopeId>,
     releasing: Option<Vec<ScopeId>>,
 }
 
@@ -205,7 +207,14 @@ impl<Host: RendererHost + 'static> Renderer<Host> {
         let mut errors = Vec::new();
         for (_, scope, update) in pending {
             if self.scope(scope, |scope| scope.active) == Some(true) {
+                queue.borrow_mut().updating = true;
                 hydro.attempt(&mut errors, |hydro| update(hydro));
+                queue.borrow_mut().updating = false;
+                let unmount = queue.borrow_mut().unmount.take();
+                if let Some(root) = unmount {
+                    self.release(hydro, root, &mut errors);
+                    break;
+                }
             }
         }
         report(errors);
@@ -532,6 +541,12 @@ impl<Host: RendererHost + 'static> Renderer<Host> {
 
     /// Can be called again to retry host removals that failed.
     pub fn unmount(&self, hydro: &mut Hydro, mount: Mount) {
+        if let Some(queue) = self.scope(mount.0, |scope| scope.queue.clone())
+            && queue.borrow().updating
+        {
+            queue.borrow_mut().unmount = Some(mount.0);
+            return;
+        }
         let mut errors = Vec::new();
         self.release(hydro, mount.0, &mut errors);
         report(errors);
@@ -606,6 +621,29 @@ mod tests {
     }
 
     const ROOT: HostNode = HostNode(0);
+
+    #[test]
+    fn a_block_can_unmount_its_own_build() {
+        let mut hydro = Hydro::default();
+        let renderer = Renderer::new(TestHost::default());
+        let mode = hydro.reactive(false);
+        let handle = Rc::new(Cell::new(None));
+        let block = Child::block(&mode, {
+            let renderer = renderer.clone();
+            let handle = handle.clone();
+            move |hydro, next| {
+                if next.truthy() {
+                    renderer.unmount(hydro, handle.get().unwrap());
+                }
+                renderer.h(hydro, "item", &[], vec![])
+            }
+        });
+        handle.set(Some(renderer.mount(&mut hydro, ROOT, |_| block)));
+        hydro.set(&mode, true);
+        hydro.flush();
+        assert_eq!(renderer.live(), (0, 0));
+        assert_eq!(hydro.memory_stats().observers, 0);
+    }
 
     #[test]
     fn blocks_replace_their_branch_and_unmount_releases_everything() {

@@ -207,12 +207,65 @@ test("rejects wrong ownership and releases failed builds", async () => {
     await Promise.resolve();
     assert.deepEqual(primary.textWrites, []);
     assert.throws(() => primary.ui.mount(primary.root, () => secondary.ui.bind(label)), /another renderer/);
+    assert.throws(() => primary.ui.mount(primary.root, () => secondary.ui.block(label, () => "x")), /another renderer/);
+    assert.throws(() => primary.ui.mount(primary.root, () => primary.ui.h("item", {
+        name: primary.ui.bind(label, (value) => Promise.resolve(value)),
+    })), /synchronous/);
+    const pending = reactive(new Promise(() => { }));
+    assert.throws(
+    // @ts-expect-error JavaScript callers can bind a Promise-valued signal.
+    () => primary.ui.mount(primary.root, () => primary.ui.bind(pending)), /synchronous values/);
+    assert.deepEqual(primary.root.children, []);
+    unset(pending);
+    const invalid = primary.ui.bind(label, () => ({}));
+    assert.throws(
+    // @ts-expect-error A JavaScript projection can return an invalid text child.
+    () => primary.ui.mount(primary.root, () => invalid), /text binding/);
     const stop = secondary.ui.mount(secondary.root, () => secondary.ui.h("item"));
     const foreign = secondary.root.children[0];
     assert(foreign.type === "element");
     assert.throws(() => primary.ui.mount(primary.root, () => foreign), /Invalid child/);
     assert.deepEqual(secondary.root.children, [foreign]);
     stop();
+    unset(label);
+});
+test("a host cannot reuse a live node as a new child or mount root", () => {
+    const { root, host, disposed } = fixture();
+    const ui = createRenderer(host);
+    const stop = ui.mount(root, () => ui.h("existing"));
+    const existing = root.children[0];
+    assert(existing.type === "element");
+    host.createElement = () => existing;
+    try {
+        assert.throws(() => ui.mount(root, () => ui.h("new")), /fresh node/);
+        assert.throws(() => ui.mount(existing, () => "more"), /caller-owned/);
+        assert.deepEqual(root.children, [existing]);
+        assert(!disposed.has(existing));
+    }
+    finally {
+        stop();
+    }
+});
+test("unmount during a block build releases both branches before the next update", async () => {
+    const { root, ui, disposed, textWrites } = fixture();
+    const mode = reactive(false);
+    const label = reactive("before");
+    const stop = ui.mount(root, () => [
+        ui.block(mode, (next) => {
+            if (next)
+                stop();
+            return ui.h("item", null, ui.bind(label));
+        }),
+        ui.bind(label),
+    ]);
+    mode(true);
+    label("after");
+    await Promise.resolve();
+    assert.deepEqual(root.children, []);
+    assert.deepEqual(textWrites, []);
+    assert.equal(disposed.size, 6);
+    stop();
+    unset(mode);
     unset(label);
 });
 test("updates nested blocks at stable anchors without disturbing other mounts", async () => {

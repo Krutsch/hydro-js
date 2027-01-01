@@ -108,6 +108,63 @@ export function registerTestSuite(
   // --------- TESTS START ------------
 
   describe("reactive composition", () => {
+    it("runs cleanup returned after self-disposal and rejects late registration", () => {
+      const source = reactive(false);
+      let register!: (cleanup: () => void) => void;
+      let calls = 0;
+      const stop = effect((onCleanup) => {
+        register = onCleanup;
+        if (getValue(source)) stop();
+        return () => calls++;
+      });
+      try {
+        source(true);
+        source(false);
+        try {
+          register(() => calls++);
+          return false;
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !error.message.includes("synchronously")
+          )
+            throw error;
+        }
+        return calls === 2;
+      } finally {
+        stop();
+        unset(source);
+      }
+    });
+
+    it("refreshes a shared computed branch before publishing batched DOM reads", () => {
+      const input = reactive(1);
+      const side = reactive(0);
+      const shared = computed(() => getValue(input) % 2);
+      const left = computed(() => (getValue(shared) ? "odd" : "even"));
+      const right = computed(() => (getValue(shared) ? "+" : "-"));
+      const output = computed(() => `${getValue(left)}${getValue(right)}`);
+      const other = computed(() => getValue(side));
+      const node = html`<p>${output}</p>`;
+      const stop = render(node, "", false);
+      try {
+        const current = batch(() => {
+          input(3);
+          side(1);
+          if (getValue(output) !== "odd+") return false;
+          input(4);
+          return getValue(output) === "even-" && node.textContent === "odd+";
+        });
+        return current && node.textContent === "even-" && getValue(other) === 1;
+      } finally {
+        stop();
+        for (const value of [output, left, right, shared, other])
+          value.dispose();
+        unset(input);
+        unset(side);
+      }
+    });
+
     it("does not rerun an effect stopped by its own invalidation cleanup", () => {
       const source = reactive(0);
       let runs = 0;
@@ -489,6 +546,46 @@ export function registerTestSuite(
       }
     });
 
+    it("lets a source dispose its own resource before loading", async () => {
+      const active = reactive(true);
+      const failure = new Error("source stopped");
+      let calls = 0;
+      const resource = createResource(
+        () => {
+          if (!getValue(active)) resource.dispose();
+          return "key";
+        },
+        () => ++calls,
+      );
+      const failing = createResource(
+        () => {
+          if (getValue(active)) return "key";
+          failing.dispose();
+          throw failure;
+        },
+        () => ++calls,
+      );
+      try {
+        try {
+          active(false);
+          return false;
+        } catch (error) {
+          if (error !== failure) throw error;
+        }
+        active(true);
+        await Promise.resolve();
+        return (
+          calls === 0 &&
+          getValue(resource.state) === undefined &&
+          getValue(failing.state) === undefined
+        );
+      } finally {
+        resource.dispose();
+        failing.dispose();
+        unset(active);
+      }
+    });
+
     it("handles idle sources and source failures without losing ownership", async () => {
       const key = reactive(0);
       const expected = new Error("source failure");
@@ -540,6 +637,90 @@ export function registerTestSuite(
   });
 
   describe("hydration", () => {
+    it("reserves the island during setup and releases it on teardown", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>content</p>";
+      document.body.append(host);
+      const first = html<HTMLParagraphElement>`<p>content</p>`;
+      const second = html<HTMLParagraphElement>`<p>content</p>`;
+      let rejected = false;
+      onRender(() => {
+        try {
+          hydrate(second, host);
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes("already"))
+            throw error;
+          rejected = true;
+        }
+      }, first);
+      const stop = hydrate(first, host);
+      try {
+        if (runtime === "browser") stop();
+        else disposeServerRenders();
+        if (!rejected || host.hasChildNodes()) return false;
+        host.innerHTML = "<p>content</p>";
+        const again = hydrate(second, host);
+        stop();
+        const mounted = host.textContent === "content";
+        again();
+        return mounted && !host.hasChildNodes();
+      } finally {
+        stop();
+        host.remove();
+      }
+    });
+
+    it("rejects unsupported roots and mismatched comments before adoption", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p><!--original--></p>";
+      const original = host.firstChild;
+      const comment = document.createDocumentFragment();
+      comment.append(document.createComment("root"));
+      const candidates = [
+        comment,
+        html<HTMLParagraphElement>`<p><!--different--></p>`,
+        html<HTMLParagraphElement>`<p><i></i></p>`,
+      ];
+      for (const candidate of candidates) {
+        try {
+          hydrate(candidate, host);
+          return false;
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+          if (host.firstChild !== original || !error.path.startsWith("<div>"))
+            return false;
+        } finally {
+          discardRenderCandidate(candidate);
+        }
+      }
+      return true;
+    });
+
+    it("disposes hydrated roots replaced during activation and after it", () => {
+      const host = document.createElement("div");
+      host.textContent = "start";
+      document.body.append(host);
+      const value = reactive("start");
+      const candidate = document.createDocumentFragment();
+      candidate.append(html`${value}`);
+      onRender(() => value(html`<b>first</b>`), candidate);
+      const dispose = hydrate(candidate, host);
+      try {
+        if (host.innerHTML !== "<b>first</b>") return false;
+        const next = html`<i>one</i><i>two</i>`;
+        let cleaned = 0;
+        onCleanup(() => cleaned++, next.lastChild as Element);
+        value(next);
+        const mounted = host.childElementCount === 2;
+        dispose();
+        return mounted && !host.hasChildNodes() && cleaned === 1;
+      } finally {
+        dispose();
+        host.remove();
+        unset(value);
+      }
+    });
+
     it("replaces adopted element and text slots in full", () => {
       const host = document.createElement("div");
       const long =
@@ -685,6 +866,8 @@ export function registerTestSuite(
         ["<p>a0<i></i></p>", merged],
         [`<${name}></${name}>`, `<${name}></${name}>`],
         [`<p is="${name}"></p>`, `<p is="${name}"></p>`],
+        ["<p><!--server--></p>", "<p><!--client--></p>"],
+        ["<p><!--same--></p>", "<p><!--same--></p>"],
       ];
       const reasons: string[] = [];
       try {
@@ -726,9 +909,59 @@ export function registerTestSuite(
               "<div>[0][2]: element name or namespace differs",
               `<div>[0]: ${registered}`,
               `<div>[0]: ${registered}`,
+              "<div>[0][0]: comment differs",
+              "hydrated",
             ].join("\n") && adopted
         );
       } finally {
+        host.remove();
+      }
+    });
+
+    it("rejects server nodes Hydro already owns and read-only two-way sources", () => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const count = reactive(1);
+      const doubled = computed(() => getValue(count) * 2);
+      const owned = h("p", null, "x") as Element;
+      let cleanups = 0;
+      onCleanup(() => cleanups++, owned);
+      const placeholder = document.createElement("p");
+      host.append(placeholder);
+      const unmount = render(owned, placeholder, false);
+      const reasons: string[] = [];
+      const candidates: Element[] = [];
+      const attempt = (candidate: Element) => {
+        candidates.push(candidate);
+        try {
+          hydrate(candidate, host)();
+          reasons.push("hydrated");
+        } catch (error) {
+          if (!(error instanceof HydrationMismatchError)) throw error;
+          reasons.push(error.message.replace("Hydration mismatch at ", ""));
+        }
+      };
+      try {
+        attempt(h("p", null, "x") as Element);
+        const untouched = host.firstChild === owned && cleanups === 0;
+        unmount();
+        host.innerHTML = '<input value="2">';
+        attempt(html`<input two-way=${doubled} />` as Element);
+        return (
+          untouched &&
+          cleanups === 1 &&
+          getValue(doubled) === 2 &&
+          reasons.join("\n") ===
+            [
+              "<div>[0]: the server node already has Hydro ownership",
+              "<div>[0]: two-way bindings require a writable source",
+            ].join("\n")
+        );
+      } finally {
+        unmount();
+        candidates.forEach(discardRenderCandidate);
+        doubled.dispose();
+        unset(count);
         host.remove();
       }
     });
@@ -960,6 +1193,36 @@ export function registerTestSuite(
       }
     });
 
+    it("reports failed activation and cleanup together and lets a new candidate retry", () => {
+      const host = document.createElement("div");
+      host.innerHTML = "<p>ready</p>";
+      const original = host.firstChild;
+      const setup = new Error("setup");
+      const cleanup = new Error("cleanup");
+      const candidate = html<HTMLParagraphElement>`<p>ready</p>`;
+      onRender(() => {
+        throw setup;
+      }, candidate);
+      onCleanup(() => {
+        throw cleanup;
+      }, candidate);
+      try {
+        hydrate(candidate, host)();
+        return false;
+      } catch (error) {
+        if (
+          !(error instanceof AggregateError) ||
+          error.errors[0] !== setup ||
+          error.errors[1] !== cleanup
+        )
+          throw error;
+      }
+      const stop = hydrate(html<HTMLParagraphElement>`<p>ready</p>`, host);
+      const reused = host.firstChild === original;
+      stop();
+      return reused && !host.hasChildNodes();
+    });
+
     it("transfers fragment lifecycle ownership without retaining the discarded candidate", () => {
       const host = document.createElement("div");
       host.innerHTML = "<p>0</p><p>tail</p>";
@@ -990,6 +1253,49 @@ export function registerTestSuite(
     });
 
     if (runtime === "browser") {
+      it("rejects conflicting two-way edits before adopting either control", () => {
+        const host = document.createElement("div");
+        host.innerHTML = `<p>
+          <input><input>
+        </p>`;
+        document.body.append(host);
+        const [first, second] = host.querySelectorAll("input");
+        first.value = "one";
+        second.value = "two";
+        const name = reactive<string>("");
+        const candidate = html<HTMLParagraphElement>`<p>
+          <input two-way=${name} /><input two-way=${name} />
+        </p>`;
+        try {
+          try {
+            hydrate(candidate, host)();
+            return false;
+          } catch (error) {
+            if (
+              !(error instanceof HydrationMismatchError) ||
+              !error.message.includes("disagree")
+            )
+              throw error;
+          }
+          if (
+            getValue(name) !== "" ||
+            first.value !== "one" ||
+            second.value !== "two"
+          )
+            return false;
+          second.value = "one";
+          const stop = hydrate(candidate, host);
+          const adopted =
+            getValue(name) === "one" && first.isConnected && second.isConnected;
+          stop();
+          return adopted && !host.hasChildNodes();
+        } finally {
+          discardRenderCandidate(candidate);
+          unset(name);
+          host.remove();
+        }
+      });
+
       it("preserves edited controls, focus, selection, and disclosure state with default scheduling", async () => {
         setGlobalSchedule(true);
         const host = document.createElement("div");
@@ -1713,7 +2019,7 @@ export function registerTestSuite(
         it("sets conditional data attributes", () => {
           const image = (source?: string) =>
             h("img", {
-              src: "/images/005-preview.avif",
+              src: "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=",
               ...(source ? { "data-src": source } : {}),
             }) as HTMLImageElement;
 
@@ -1746,9 +2052,75 @@ export function registerTestSuite(
             host.innerHTML === "<b>0</b><i>a</i><i>b</i>"
           );
         });
+
+        it("wires direct signal children of a JSX fragment", () => {
+          const value = reactive("one");
+          const fragment = jsx(Fragment, { children: [[value], "!"] });
+          const text = fragment.firstChild!;
+          const stop = render(fragment, "", false);
+          try {
+            const initial = text.textContent;
+            value("two");
+            return initial === "one" && text.textContent === "two";
+          } finally {
+            stop();
+            unset(value);
+          }
+        });
       });
 
       describe("documentFragment", () => {
+        for (const insert of [false, true]) {
+          it(`replaces all fragment roots and runs each cleanup once (insert: ${insert})`, () => {
+            const host = document.createElement("div");
+            host.append(
+              document.createElement("hr"),
+              document.createElement("br"),
+            );
+            document.body.append(host);
+            const first = html`<i>old</i><b>old</b>`;
+            const next = html`<i>one</i><i>two</i><i>three</i>`;
+            let cleanups = 0;
+            for (const node of [first, first.lastChild as Element, next])
+              onCleanup(() => cleanups++, node);
+            setInsertDiffing(insert);
+            try {
+              const old = render(first, host.firstChild as Element, false);
+              const stop = render(next, first, false);
+              old();
+              const replaced =
+                host.innerHTML === "<i>one</i><i>two</i><i>three</i><br>" &&
+                cleanups === 2;
+              stop();
+              stop();
+              return replaced && host.innerHTML === "<br>" && cleanups === 3;
+            } finally {
+              host.remove();
+              setInsertDiffing(false);
+            }
+          });
+
+          it(`unmounts reused top-level fragment children (insert: ${insert})`, () => {
+            const previous = html`<div><i>same</i></div>`;
+            const child = previous.firstChild!;
+            const old = render(previous, "", false);
+            setInsertDiffing(insert);
+            try {
+              const stop = render(
+                html`<i>same</i><b>next</b>`,
+                previous,
+                false,
+              );
+              const reused = child.isConnected;
+              stop();
+              return reused && !child.isConnected;
+            } finally {
+              old();
+              child.parentNode?.removeChild(child);
+              setInsertDiffing(false);
+            }
+          });
+        }
         it("render elem in fragment", () => {
           const initialCount = bodyElementCount();
           const fragment = html`<div>here</div>
@@ -1879,26 +2251,19 @@ export function registerTestSuite(
         });
       });
 
-      describe("setReuseElements", () => {
-        it("code coverage", () => {
-          setReuseElements(true);
-          return true;
-        });
-      });
-
       describe("setGlobalSchedule", () => {
-        it("sets asnycUpdate on hydro objects", () => {
+        it("applies the global schedule to existing hydro objects", () => {
           hydro.schedule = {};
-          let cond = hydro.schedule.asyncUpdate === false;
-          setGlobalSchedule(true);
-          cond = cond && hydro.schedule.asyncUpdate === true;
-          setGlobalSchedule(false);
-
-          setTimeout(() => {
+          try {
+            const before = hydro.schedule.asyncUpdate;
+            setGlobalSchedule(true);
+            const during = hydro.schedule.asyncUpdate;
+            setGlobalSchedule(false);
+            return !before && during && !hydro.schedule.asyncUpdate;
+          } finally {
+            setGlobalSchedule(false);
             hydro.schedule = null;
-          });
-
-          return cond && hydro.schedule.asyncUpdate === false;
+          }
         });
       });
 
@@ -1931,18 +2296,28 @@ export function registerTestSuite(
           });
         }
 
-        it("sets asnycUpdate on reactive object", () => {
-          const schedule = reactive({});
-          setAsyncUpdate(schedule, false);
-          setTimeout(unset, 0, schedule);
-          return true;
-        });
-
-        it("works chained", () => {
-          const abc = reactive({ a: { b: 4 } });
-          setAsyncUpdate(abc.a, false);
-          setTimeout(unset, 0, abc);
-          return true;
+        it("limits nested overrides to their owner and resets them on replacement", async () => {
+          const state = reactive({ child: { a: 1, b: 2 } });
+          const node = html`<p>${state.child.b}</p>`;
+          const stop = render(node, "", false);
+          try {
+            setGlobalSchedule(true);
+            setAsyncUpdate(state, false);
+            state.child.b(3);
+            const scheduled = node.textContent === "2";
+            setAsyncUpdate(state.child.a, false);
+            state.child.b(4);
+            const immediate = node.textContent === "4";
+            state.child({ a: 3, b: 4 });
+            state.child.b(5);
+            const reset = node.textContent === "4";
+            await sleep(10);
+            return scheduled && immediate && reset && node.textContent === "5";
+          } finally {
+            setGlobalSchedule(false);
+            stop();
+            unset(state);
+          }
         });
       });
 
@@ -2112,7 +2487,7 @@ export function registerTestSuite(
 
         it("sets conditional data attributes", () => {
           const image = {
-            src: "/images/005-preview.avif",
+            src: "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=",
             "data-src": "/images/005.avif",
           };
           const withPreview = true;
@@ -2679,16 +3054,28 @@ export function registerTestSuite(
           return !elem.isConnected && !elem2.isConnected;
         });
 
-        it("super rare manipulation of DOM Element", () => {
+        it("rebinds a manually reset attribute or text once when it is parsed again", () => {
           hydro.abc = { id: "jja", href: "cool" };
           const elem = html`<a id="{{abc.id}}" href="{{abc.href}}"
-            >asdad</a
+            >a {{abc.id}} b</a
           >` as HTMLAnchorElement;
-          elem.id = "{{abc.id}}";
-          elem.href = "{{abc.href}}";
-          html`<p>${elem}</p>`;
-          setTimeout(() => (hydro.abc = null));
-          return true;
+          const stop = render(html`<p>${elem}</p>`, "", false);
+          try {
+            elem.id = "{{abc.id}}";
+            elem.firstChild!.nodeValue = "a {{abc.id}} b";
+            const stopAgain = render(html`<p>${elem}</p>`, "", false);
+            const reparsed = elem.id === "jja" && elem.textContent === "a jja b";
+            hydro.abc.id = "three";
+            const updated =
+              elem.id === "three" &&
+              elem.textContent === "a three b" &&
+              elem.getAttribute("href") === "cool";
+            stopAgain();
+            return reparsed && updated;
+          } finally {
+            stop();
+            hydro.abc = null;
+          }
         });
       });
 
@@ -2857,6 +3244,28 @@ export function registerTestSuite(
       });
 
       describe("render", () => {
+        it("does not reuse equal markup with different live bindings", () => {
+          const first = reactive("same");
+          const second = reactive("same");
+          const host = document.createElement("div");
+          host.append(document.createElement("hr"));
+          document.body.append(host);
+          const previous = html`<p><b>${first}</b></p>`;
+          const old = render(previous, host.firstChild as Element, false);
+          const stop = render(html`<p><b>${second}</b></p>`, previous, false);
+          try {
+            first("stale");
+            second("current");
+            return host.textContent === "current";
+          } finally {
+            stop();
+            old();
+            host.remove();
+            unset(first);
+            unset(second);
+          }
+        });
+
         it("does diffing with documentFragment", () => {
           setInsertDiffing(true);
           const elem1 = html`it`;
@@ -4185,11 +4594,19 @@ export function registerTestSuite(
       });
 
       describe("unobserve", () => {
-        it("works chained", () => {
+        it("removes a nested signal's observers but not its properties'", () => {
           const abc = reactive({ a: { b: 4 } });
-          unobserve(abc.a);
-          setTimeout(unset, 0, abc);
-          return true;
+          const seen: string[] = [];
+          observe(abc.a, () => seen.push("a"));
+          observe(abc.a.b, (value: number) => seen.push(`b${value}`));
+          try {
+            unobserve(abc.a);
+            abc.a.b(5);
+            abc.a({ b: 6 });
+            return seen.join() === "b5,b6";
+          } finally {
+            unset(abc);
+          }
         });
       });
 
@@ -4820,6 +5237,32 @@ export function registerTestSuite(
               { key: (item) => item },
             );
             return root.children.length === 1 && root.textContent === "second";
+          } finally {
+            unmount();
+            unset(list);
+          }
+        });
+
+        it("clears keyed rows on a reentrant undefined write and accepts new rows", () => {
+          const root = document.createElement("ul");
+          const unmount = render(root, "", false);
+          const list = reactive(["first"]);
+          let cleaned = 0;
+          try {
+            view(
+              root,
+              list,
+              (item) => {
+                const row = html`<li>${item}</li>`;
+                onCleanup(() => cleaned++, row);
+                if (item === "first") list(undefined);
+                return row;
+              },
+              { key: (item) => item },
+            );
+            if (root.hasChildNodes() || cleaned !== 1) return false;
+            list(["second"]);
+            return root.textContent === "second";
           } finally {
             unmount();
             unset(list);
@@ -5962,15 +6405,24 @@ export function registerTestSuite(
         return unchanged && restored;
       });
 
-      it("covers tracking while proxy checks are nested", () => {
+      it("keeps tracking when the schedule changes inside a watchEffect", () => {
         const value = reactive({ child: { value: 1 } });
+        let runs = 0;
         const stop = watchEffect(() => {
+          runs++;
           setGlobalSchedule(false);
           getValue(value).child;
         });
-        stop();
-        unset(value);
-        return true;
+        try {
+          value({ child: { value: 2 } });
+          const rerun = runs === 2;
+          stop();
+          value({ child: { value: 3 } });
+          return rerun && runs === 2;
+        } finally {
+          stop();
+          unset(value);
+        }
       });
 
       it("covers observer cleanup and shared proxy methods", () => {

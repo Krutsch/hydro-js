@@ -255,8 +255,7 @@ enum UnmountRecord {
     Targets(RenderedNodes),
     Hydrated {
         container: Node,
-        roots: Vec<Node>,
-        cleanup: Vec<Handler>,
+        roots: RenderedNodes,
     },
 }
 
@@ -264,6 +263,7 @@ enum UnmountRecord {
 struct RenderTargets {
     nodes: Vec<Node>,
     connected: Vec<bool>,
+    cleanup: Vec<Handler>,
 }
 type RenderedNodes = Rc<RefCell<RenderTargets>>;
 
@@ -766,6 +766,14 @@ impl Hydro {
                             .iter()
                             .map(|child| ("fragmentToElements", Root::Node(*child))),
                     );
+                    edges.extend(
+                        record
+                            .rendered
+                            .borrow()
+                            .cleanup
+                            .iter()
+                            .map(|&handler| ("fragment cleanup", Root::Handler(handler))),
+                    );
                     if let Some(traces) = &record.traces {
                         edges.extend(
                             traces
@@ -895,23 +903,28 @@ impl Hydro {
                     edges.extend(
                         nodes
                             .borrow()
+                            .cleanup
+                            .iter()
+                            .map(|&handler| ("fragment cleanup", Root::Handler(handler))),
+                    );
+                    edges.extend(
+                        nodes
+                            .borrow()
                             .nodes
                             .iter()
                             .map(|&node| ("unmount closure", Root::Node(node))),
                     );
                 }
-                Some(UnmountRecord::Hydrated {
-                    container,
-                    roots,
-                    cleanup,
-                }) => {
+                Some(UnmountRecord::Hydrated { container, roots }) => {
+                    let roots = roots.borrow();
                     edges.extend(
                         std::iter::once(container)
-                            .chain(roots)
+                            .chain(&roots.nodes)
                             .map(|&node| ("hydration disposer", Root::Node(node))),
                     );
                     edges.extend(
-                        cleanup
+                        roots
+                            .cleanup
                             .iter()
                             .map(|&handler| ("hydration cleanup", Root::Handler(handler))),
                     );
@@ -1463,6 +1476,101 @@ mod tests {
         hydro.collect(&[]);
         assert!(!hydro.is_alive(old_text));
         assert!(hydro.is_alive(replacement));
+    }
+
+    #[test]
+    fn fragment_replacement_cleans_every_root_and_unmounts_reused_children() {
+        for insert in [false, true] {
+            let mut hydro = Hydro::default();
+            hydro.set_global_schedule(false);
+            hydro.insert_before_diffing = insert;
+            let value = hydro.reactive("same");
+            let child = hydro.element("i");
+            let previous = hydro.h("div", &[], &[child.into()]);
+            let old = hydro.render(previous, None);
+            let incoming = hydro.element("i");
+            let fragment = hydro.h_fragment(&[incoming.into(), (&value).into()]);
+            let count = Rc::new(Cell::new(0));
+            let cleanup = hydro.handler("cleanup", [], {
+                let count = count.clone();
+                move |_, _| count.set(count.get() + 1)
+            });
+            hydro.on_cleanup(fragment, cleanup);
+            hydro.on_cleanup(hydro.children(fragment)[1], cleanup);
+            let first = hydro.render(fragment, Some(previous));
+            assert!(hydro.is_connected(child));
+            let next = hydro.h_fragment(&["a".into(), "b".into(), "c".into()]);
+            hydro.on_cleanup(next, cleanup);
+            let stop = hydro.render(next, Some(fragment));
+            hydro.unmount(first);
+            hydro.unmount(old);
+            assert_eq!(hydro.text_content(hydro.body), "abc");
+            assert_eq!(count.get(), 2);
+            hydro.unmount(stop);
+            assert_eq!(count.get(), 3);
+            assert!(hydro.children(hydro.body).is_empty());
+        }
+    }
+
+    #[test]
+    fn equal_text_with_a_different_source_is_not_reused() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let first = hydro.reactive("same");
+        let second = hydro.reactive("same");
+        let old = hydro.h("p", &[], &[(&first).into()]);
+        hydro.render(old, None);
+        let next = hydro.h("p", &[], &[(&second).into()]);
+        hydro.render(next, Some(old));
+        hydro.set(&first, "stale");
+        hydro.set(&second, "current");
+        assert_eq!(hydro.text_content(hydro.body), "current");
+    }
+
+    #[test]
+    fn removing_a_field_clears_the_text_without_dropping_its_binding() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let item = hydro.object([("text", "old".into())]);
+        let signal = hydro.reactive(item);
+        let text = hydro.bound_text(&signal.at("text"));
+        hydro.render(text, None);
+        hydro.set_object(&signal, [("other", 1.into())]);
+        assert_eq!(hydro.text_content(text), "");
+        hydro.set(&signal.at("text"), "new");
+        assert_eq!(hydro.text_content(text), "new");
+    }
+
+    #[test]
+    fn removing_a_bound_object_continues_after_a_cleanup_failure() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let object = hydro.object([("name", "item".into())]);
+        let signal = hydro.reactive(object);
+        let first = hydro.element("p");
+        let last = hydro.element("p");
+        let cleanup = hydro.handler("fail", [], |_, _| panic!("cleanup"));
+        hydro.on_cleanup(first, cleanup);
+        for node in [first, last] {
+            hydro.bind(node, object);
+            hydro.render(node, None);
+        }
+        assert!(hydro.catch(|hydro| hydro.unset(&signal)).is_err());
+        assert!(hydro.children(hydro.body).is_empty());
+        assert_eq!(hydro.get_value(&signal), Value::Undefined);
+    }
+
+    #[test]
+    fn a_throwing_final_observer_cannot_prevent_disposal() {
+        let mut hydro = Hydro::default();
+        let source = hydro.reactive(true);
+        let fail = hydro.handler("fail", [], |_, _| panic!("final notification"));
+        hydro.observe(&source, fail);
+        let derived = hydro.ternary(&source, "yes", "no");
+        assert!(hydro.catch(|hydro| hydro.unset(&source)).is_err());
+        assert_eq!(hydro.get_value(&source), Value::Undefined);
+        assert_eq!(hydro.get_value(&derived), Value::Undefined);
+        assert_eq!(hydro.memory_stats().observers, 0);
     }
 
     #[test]
@@ -2540,6 +2648,10 @@ mod tests {
         assert_eq!(hydro.nodes[&button].events.len(), 1);
         hydro.emit(button, "click", Value::Undefined, false);
         assert_eq!(hits.get(), 1);
+        hydro.set(&signal, Value::Undefined);
+        hydro.emit(button, "click", Value::Undefined, false);
+        assert_eq!(hits.get(), 1);
+        assert!(hydro.nodes[&button].events.is_empty());
     }
 
     #[test]

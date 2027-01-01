@@ -669,6 +669,29 @@ fn audit_current_runtime(iterations: usize) -> Vec<Outcome> {
             "hydration releases nodes with retained disposers",
             |hydro, count| hydrated(hydro, count, true),
         ),
+        audit("hydration releases replaced roots", |hydro, count| {
+            let label = hydro.reactive("server");
+            let mut roots = vec![label.root().unwrap()];
+            let mut probes = Vec::new();
+            for _ in 0..count {
+                let host = hydro.element("div");
+                let server = hydro.text("server");
+                hydro.append(host, server);
+                let unmount = hydro.render(host, None);
+                let slot = hydro.reactive("server");
+                let candidate = hydro.h_fragment(&[(&slot).into()]);
+                let dispose = hydro.hydrate(candidate, host).unwrap();
+                let replacement = hydro.h("p", &[], &[(&label).into()]);
+                hydro.set(&slot, replacement);
+                probes.push(Root::Node(replacement));
+                hydro.unmount(dispose);
+                assert!(hydro.children(host).is_empty());
+                roots.push(Root::Unmount(dispose));
+                hydro.unset(&slot);
+                hydro.unmount(unmount);
+            }
+            (probes, roots)
+        }),
         audit("view unmount releases reactive data", |hydro, count| {
             let mut probes = Vec::new();
             for index in 0..count {

@@ -95,7 +95,8 @@ export function createWorkerClient<
   function close(error: unknown) {
     if (closed) return;
     closed = true;
-    worker.onmessage = worker.onerror = worker.onmessageerror = null;
+    worker.onmessage = worker.onerror = null;
+    worker.removeEventListener("messageerror", unreadable);
     worker.terminate();
     for (const key of pending.keys()) reject(key, error);
   }
@@ -127,12 +128,15 @@ export function createWorkerClient<
     });
     close(workerFailure);
   };
-  worker.onmessageerror = () => close(new Error("Cannot read worker reply"));
+  function unreadable() {
+    close(new Error("Cannot read worker reply"));
+  }
+  worker.addEventListener("messageerror", unreadable);
   worker.onmessage = ({ data }: MessageEvent<Reply>) => {
     if (
       !active ||
       data?.id !== active.id ||
-      !("value" in data || "error" in data)
+      ("error" in data ? typeof data.error !== "string" : !("value" in data))
     )
       return close(new Error("Invalid worker reply"));
     const { key, id } = active;
@@ -228,9 +232,9 @@ export function exposeWorker<
 }): void {
   if (typeof document !== "undefined" || typeof self === "undefined")
     throw new Error("Expected a dedicated worker");
-  self.onmessageerror = () => {
+  self.addEventListener("messageerror", () => {
     throw new Error("Cannot read worker request");
-  };
+  });
   let running: { id: number; controller: AbortController } | undefined;
   self.onmessage = async ({
     data,
@@ -253,9 +257,21 @@ export function exposeWorker<
       controller.signal.throwIfAborted();
       postMessage({ id, value } satisfies Reply, { transfer });
     } catch (error) {
-      const { name, message, stack } =
-        error instanceof Error ? error : new Error(String(error));
-      postMessage({ id, error: message, name, stack } satisfies Reply);
+      // A thrown value need not be stringifiable or have cloneable metadata.
+      let reply: Reply;
+      try {
+        const { name, message, stack } =
+          error instanceof Error ? error : new Error(String(error));
+        reply = {
+          id,
+          error: String(message),
+          name: String(name),
+          stack: typeof stack === "string" ? stack : undefined,
+        };
+      } catch {
+        reply = { id, error: "Cannot serialize worker error" };
+      }
+      postMessage(reply);
     } finally {
       running = undefined;
     }

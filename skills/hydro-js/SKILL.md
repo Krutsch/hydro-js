@@ -198,13 +198,19 @@ const remove = (todo: Todo) => {
 - For one selected row, use `keyedClass(selectedId, "active")`.
 
 For compiler-only lists of flat records, `hydro-js/compiled` is experimental.
-Its only advantage over `view()` is a smaller download. Use it only with a
-matching `compileClient` supporting `runtime: "auto"` and
-compact output (static markup, text slots and native events). `keyedList`
-owns an empty root and its records. Use `append`, `swap`, `at(index)` field
-writes, `remove(key)` and `clear`; keep keys stable. Call `dispose()` on
-teardown and unset the caller's selection signal separately. Never pass a
-normal `h()` result to it. Prefer `view()` if you do not control compilation.
+Use matching builds of Hydro and `compileClient` with `runtime: "auto"` and
+compact event slots. Prefer `view()` if you do not control compilation.
+
+- `keyedList` copies records into signals. Write `list.at(i).title.setter("Tea")`.
+- `keyedRecords` keeps immutable records by reference. Use `render: Item` with
+  `function Item(field: RecordFields<Product>, key: number)`. Before returning
+  JSX or `h`, assign `const title = field("title")` and pass `title` as a
+  text child. Import `RecordFields` as a type from `hydro-js/compiled`. Update with
+  `list.replace(i, { ...list.at(i), title: "Tea" })`. Only the bound text
+  changes; use the stable key in callbacks, not a captured record.
+- Both own an empty root. Use `append`, `swap`, `remove(key)` and `clear`;
+  keep keys stable. Never return ordinary `h()` output instead of compact
+  compiler output. Call `dispose()` and unset caller-owned selection separately.
 
 ## Forms
 

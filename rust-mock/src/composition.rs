@@ -22,6 +22,7 @@ impl AbortSignal {
 struct Dependency {
     version: usize,
     stop: Subscription,
+    computed: Option<Computation>,
 }
 
 #[derive(Default)]
@@ -29,6 +30,7 @@ pub(super) struct ComputationRecord {
     derives: bool,
     dirty: bool,
     running: bool,
+    publishing: bool,
     stopped: bool,
     callback: Option<Handler>,
     invalidate: Option<Handler>,
@@ -259,18 +261,41 @@ impl Hydro {
         None
     }
 
+    fn refresh(&mut self, id: Computation, visited: &mut HashSet<Computation>) {
+        let Some(record) = self.computations.get(&id) else {
+            return;
+        };
+        if record.publishing || record.stopped {
+            return;
+        }
+        assert!(!record.running, "reactive computation cycle");
+        if !record.dirty && !self.composition.derivations.is_empty() && visited.insert(id) {
+            let inputs: Vec<_> = record
+                .dependencies
+                .values()
+                .filter_map(|dep| dep.computed)
+                .collect();
+            for input in inputs {
+                self.refresh(input, visited);
+                if self.computations[&id].dirty || self.composition.derivations.is_empty() {
+                    break;
+                }
+            }
+        }
+        if self.computations[&id].dirty {
+            self.transaction(|hydro| hydro.run_computation(id));
+        }
+    }
+
     pub(super) fn track_computation(&mut self, owner: Proxy, key: &str) {
         if !self.composition.tracking {
             return;
         }
-        if owner == self.root
-            && let Some(&computed) = self.composition.computed.get(key)
-        {
-            let record = &self.computations[&computed];
-            assert!(!record.running, "reactive computation cycle");
-            if record.dirty {
-                self.transaction(|hydro| hydro.run_computation(computed));
-            }
+        let computed = (owner == self.root)
+            .then(|| self.composition.computed.get(key).copied())
+            .flatten();
+        if let Some(id) = computed {
+            self.refresh(id, &mut HashSet::new());
         }
         let Some(active) = self.composition.active else {
             return;
@@ -301,7 +326,14 @@ impl Hydro {
             .get_mut(&active)
             .unwrap()
             .dependencies
-            .insert(Rc::as_ptr(&bucket).addr(), Dependency { version, stop });
+            .insert(
+                Rc::as_ptr(&bucket).addr(),
+                Dependency {
+                    version,
+                    stop,
+                    computed,
+                },
+            );
     }
 
     fn flush_reactions(&mut self) {
@@ -496,7 +528,10 @@ impl Hydro {
                 );
                 let current = output.borrow().clone();
                 if let Some(signal) = current {
-                    hydro.publish_readonly(&signal, value);
+                    hydro.computations.get_mut(&id).unwrap().publishing = true;
+                    let result = hydro.catch(|hydro| hydro.publish_readonly(&signal, value));
+                    hydro.computations.get_mut(&id).unwrap().publishing = false;
+                    result.unwrap_or_else(|payload| resume_unwind(payload));
                 } else {
                     let signal = hydro.readonly_signal(value, Root::Computation(id));
                     hydro.composition.computed.insert(signal.0[0].clone(), id);
@@ -567,7 +602,9 @@ impl Hydro {
         let key = match self
             .catch(|hydro| hydro.evaluate(source, Value::Undefined, &AbortSignal::default()))
         {
+            Ok(_) if self.resources[&id].disposed => return,
             Ok(key) => key,
+            Err(payload) if self.resources[&id].disposed => resume_unwind(payload),
             Err(_) => {
                 self.publish_resource(id, "error", Some("source failed".into()));
                 return;
@@ -778,6 +815,94 @@ mod tests {
     }
 
     #[test]
+    fn computed_reads_refresh_transitive_inputs_and_allow_readback_during_publication() {
+        let mut hydro = Hydro::default();
+        let input = hydro.reactive(1);
+        let getter = hydro.getter([], {
+            let input = input.clone();
+            move |hydro, _, _| Value::Number(number(hydro, &input) * 2.0)
+        });
+        let doubled = hydro.computed(getter);
+        let getter = hydro.getter([], {
+            let doubled = doubled.clone();
+            move |hydro, _, _| Value::Number(number(hydro, &doubled) + 1.0)
+        });
+        let total = hydro.computed(getter);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let watcher = hydro.handler("read back", [], {
+            let total = total.clone();
+            let seen = seen.clone();
+            move |hydro, _| seen.borrow_mut().push(hydro.get_value(&total))
+        });
+        hydro.watch_effect(watcher);
+        hydro.batch(|hydro| {
+            hydro.set(&input, 2);
+            assert_eq!(hydro.get_value(&total), 5.into());
+        });
+        hydro.set(&input, 3);
+        assert_eq!(*seen.borrow(), [Value::from(3), 5.into(), 7.into()]);
+    }
+
+    #[test]
+    fn final_observers_can_read_derived_state_and_repeat_teardown() {
+        let mut hydro = Hydro::default();
+        let source = hydro.reactive("live");
+        let getter = hydro.getter([], {
+            let source = source.clone();
+            move |hydro, _, _| hydro.get_value(&source)
+        });
+        let derived = hydro.computed(getter);
+        let observer = hydro.handler("final", [], {
+            let source = source.clone();
+            let derived = derived.clone();
+            move |hydro, _| {
+                assert_eq!(hydro.get_value(&derived), Value::Undefined);
+                hydro.unset(&source);
+            }
+        });
+        hydro.observe(&source, observer);
+        hydro.unset(&source);
+        assert_eq!(hydro.get_value(&derived), Value::Undefined);
+        hydro.unset(&derived);
+        assert_eq!(hydro.memory_stats().observers, 0);
+    }
+
+    #[test]
+    fn a_nullable_computed_remains_live_until_disposal() {
+        let mut hydro = Hydro::default();
+        let input = hydro.reactive(true);
+        let getter = hydro.getter([], {
+            let input = input.clone();
+            move |hydro, _, _| {
+                if hydro.get_value(&input).truthy() {
+                    true.into()
+                } else {
+                    Value::Null
+                }
+            }
+        });
+        let derived = hydro.computed(getter);
+        let label = hydro.ternary(&derived, "on", "off");
+        let runs = Rc::new(Cell::new(0));
+        let watch = hydro.handler("watch", [], {
+            let derived = derived.clone();
+            let runs = runs.clone();
+            move |hydro, _| {
+                hydro.get_value(&derived);
+                runs.set(runs.get() + 1);
+            }
+        });
+        hydro.watch_effect(watch);
+        hydro.set(&input, false);
+        assert_eq!(hydro.get_value(&label), "off".into());
+        hydro.set(&input, true);
+        assert_eq!(hydro.get_value(&label), "on".into());
+        hydro.unset(&derived);
+        assert_eq!(hydro.get_value(&label), Value::Undefined);
+        assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
     fn computed_values_update_once_per_write_and_release_their_getter() {
         let mut hydro = Hydro::default();
         hydro.set_global_schedule(false);
@@ -937,6 +1062,31 @@ mod tests {
         assert_eq!(hydro.get_value(&state.at("error")), "offline".into());
         hydro.dispose_resource(resource);
         assert!(requests.borrow()[2].1.aborted());
+    }
+
+    #[test]
+    fn a_source_can_dispose_its_resource_during_reevaluation() {
+        let mut hydro = Hydro::default();
+        let active = hydro.reactive(true);
+        let resource = Rc::new(Cell::new(None));
+        let source = hydro.getter([], {
+            let active = active.clone();
+            let resource = resource.clone();
+            move |hydro, _, _| {
+                if !hydro.get_value(&active).truthy() {
+                    hydro.dispose_resource(resource.get().unwrap());
+                }
+                1.into()
+            }
+        });
+        let loader = hydro.getter([], |_, _, _| panic!("cancelled before loading"));
+        let id = hydro.resource(source, loader);
+        resource.set(Some(id));
+        let output = hydro.resource_signal(id);
+        hydro.set(&active, false);
+        hydro.flush();
+        assert_eq!(hydro.get_value(&output), Value::Undefined);
+        assert_eq!(hydro.memory_stats().observers, 0);
     }
 
     #[test]

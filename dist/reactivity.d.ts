@@ -24,7 +24,7 @@ export type ReadableSignal<Value> = ReactiveSignal<Value> | ReadonlySignal<Value
 export declare let deferPublication: ((owner: object, key: PropertyKey, previous: unknown, publish: (previous: unknown) => void) => void) | undefined;
 export declare function setPublicationBatch(batch: typeof deferPublication): void;
 type ReactiveWrite = <Value>(write: (...args: any[]) => Value, a?: unknown, b?: unknown, c?: unknown, d?: unknown) => Value;
-declare let notifyObservers: (handlers: Set<Function>, value: unknown, previous: unknown, called?: Set<Function>) => void;
+declare let notifyObservers: (handlers: Set<Function>, value: unknown, previous: unknown, called?: Set<Function>, errors?: unknown[]) => void;
 export declare function installCompositionRuntime(runtime: {
     write: ReactiveWrite;
     notify: typeof notifyObservers;

@@ -434,7 +434,9 @@ import { createWorkerClient } from "hydro-js/worker";
 import type { Search } from "./search.worker.js";
 
 const client = createWorkerClient<Search, "replace" | "patch">(
-  new Worker(new URL("./search.worker.js", import.meta.url), { type: "module" }),
+  new Worker(new URL("./search.worker.js", import.meta.url), {
+    type: "module",
+  }),
 );
 try {
   const labels = ["pear", "apple"];
@@ -512,12 +514,13 @@ disclosures are preserved. Edited two-way controls initialize writable client
 state before DOM publication; conflicting edits to the same source are rejected.
 
 Use the committed element supplied to `onMount`, not a captured candidate node.
-After success the candidate's ownership is consumed. The disposer removes only
-the adopted roots and releases their bindings and lifecycle resources, including
-after native DOM removal. Repeated activation is rejected until the previous
-island has been disposed. Activation/setup failures propagate and release
-partial ownership; unlike validation failures, they may have already split text
-or reconciled client state.
+After success the candidate's ownership is consumed. The disposer follows
+signal-driven replacements of the adopted roots and releases their bindings
+and lifecycle resources, even after native DOM removal. Repeated activation is
+rejected during setup and until disposal. On the server, `disposeServerRenders()`
+also releases the island for a fresh candidate. Activation/setup failures
+propagate and release partial ownership; unlike validation failures, they may
+have already split text or reconciled client state.
 
 Registered custom elements, shadow roots, templates, and pre-initialized
 `view()` trees are adapter boundaries. Only Hydro-managed handlers are
@@ -552,22 +555,22 @@ structure and unsupported compiler features.
 
 #### Compact keyed lists (experimental)
 
-`hydro-js/compiled` is a small runtime for **compiler output**. It makes sense
-for widgets or islands where download size matters most: in our
-[js-framework-benchmark trial](docs/worker-comparison.md#compiled-entry) the
-whole app was 57% smaller than with the normal renderer, but CPU time was about
-7% worse and memory with 1,000 rows 33% higher. In other apps use `view()`.
+`hydro-js/compiled` is a small runtime for **compiler output**. It supports
+two kinds of keyed list: `keyedList` for writable field signals and
+`keyedRecords` for immutable records. Both keep the same elements through
+moves and edits. See the [size, CPU and memory comparison](docs/worker-comparison.md#compiled-entry).
+Prefer `view()` if you do not control compilation.
 
-It needs a `hydro-js-integrations` version whose `compileClient` accepts
-`runtime: "auto"`; 2.2.4 does not. Call
+This runtime requires Hydro 2.5.0 or newer and a `hydro-js-integrations` build
+that emits compact event slots. Integrations 2.2.4 does not. Call
 `compileClient(source, { entries: ["Item"], runtime: "auto" })`. Compile classic
 `h` calls or lower JSX to `h` first. Import only `h` from the root entry in the
 template module. The compiler can remove that import for static markup with
-primitive or signal text and native event functions. Dynamic attributes,
+primitive, signal or record-field text and native event functions. Dynamic attributes,
 `bind`, other root imports or uncompiled `h` references keep the full runtime.
-Only compact templates work with `keyedList`. In `"auto"` mode, a named
-`keyedList` import in the same module turns a full-runtime fallback into a
-build error. Put incompatible templates in another module.
+Only compact templates work with these lists. In `"auto"` mode, a named
+`keyedList` or `keyedRecords` import in the same module turns a full-runtime
+fallback into a build error. Put incompatible templates in another module.
 
 ```ts
 import { h } from "hydro-js";
@@ -585,7 +588,10 @@ export function mount(root: HTMLUListElement) {
     selection: { value: selected, className: "active" },
     render: (row, id) => Item(row.title, () => selected(id)),
   });
-  list.append([{ id: 1, title: "Tea" }, { id: 2, title: "Coffee" }]);
+  list.append([
+    { id: 1, title: "Tea" },
+    { id: 2, title: "Coffee" },
+  ]);
   list.swap(0, 1);
   list.at(0).title.setter("Espresso");
   return () => {
@@ -595,9 +601,47 @@ export function mount(root: HTMLUListElement) {
 }
 ```
 
-The list owns an initially empty container and copies flat records into stable
-signal slots. Keys must be unique and must not change. `at(index)` follows
+`keyedList` copies flat records into stable signal slots. `at(index)` follows
 display order; keep a field signal to follow the same item through moves.
+
+If you already replace whole records, `keyedRecords` avoids a signal and
+subscription for each displayed field. Type the component's first argument
+as `RecordFields<Product>` and use the component itself as `render`.
+
+```ts
+import { h } from "hydro-js";
+import { keyedRecords, type RecordFields } from "hydro-js/compiled";
+
+type Product = { id: number; title: string };
+
+function Item(field: RecordFields<Product>) {
+  const title = field("title");
+  return h("li", null, title);
+}
+
+export function mount(root: HTMLUListElement) {
+  const list = keyedRecords<Product, number>(root, {
+    key: (item) => item.id,
+    render: Item,
+  });
+  list.append([
+    { id: 1, title: "Tea" },
+    { id: 2, title: "Coffee" },
+  ]);
+  list.replace(1, { ...list.at(1), title: "Espresso" });
+  return () => list.dispose();
+}
+```
+
+`field("title")` returns a `RecordField<string>` text binding, not a string or
+signal. Assign it to a local before the compiled `h` or JSX return.
+`keyedRecords` keeps the supplied objects by reference. Do not mutate them.
+`at(index)` returns a read-only record, not signals. Use `replace(index, next)`,
+not `.setter()`, even if your editor offers it. The replacement must have the
+same key. Only changed text in that row is updated. `render` does **not** run
+again; use its second argument (the stable key) in event callbacks.
+
+Both lists own an initially empty container. Keys must be unique and stable.
 `remove(key)` and `clear()` dispose removed bindings. `dispose()` also stops
 selection tracking. Do not mutate the container or unset its rows yourself.
 Text updates are synchronous; use ordinary Hydro for general DOM bindings,
@@ -702,7 +746,7 @@ Schedules `render()` and reactive DOM updates by default (`true`). Pass `false` 
 
 args: `boolean`<br>
 
-Controls element reuse during `render()` diffing. Defaults to `true`. Reuse retains node identity and refreshes compatible event callbacks. Traditional DOM moves can still reset browser-managed state such as focus or an open popover.
+Controls element reuse during `render()` diffing. Defaults to `true`. Reuse retains node identity and refreshes compatible event callbacks. Equal markup backed by different reactive bindings is not reused. Traditional DOM moves can still reset browser-managed state such as focus or an open popover.
 
 ### setInsertDiffing
 

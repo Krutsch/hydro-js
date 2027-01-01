@@ -27,6 +27,16 @@ pub(super) struct Change {
 }
 
 impl Change {
+    pub(super) fn same_binding(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.key == other.key
+            && self.source == other.source
+            && self.attribute == other.attribute
+            && self.range == other.range
+            && self.node_slot == other.node_slot
+            && self.compiled == other.compiled
+    }
+
     pub(super) fn roots(&self) -> [Root; 2] {
         [Root::Node(self.node), Root::Proxy(self.owner)]
     }
@@ -157,6 +167,31 @@ impl TraceGroup {
         });
         if emptied {
             entries.remove(key);
+        }
+    }
+
+    fn remove_change(&self, trace: &Trace) {
+        let (key, node) = {
+            let change = trace.borrow();
+            (change.key.clone(), change.node)
+        };
+        let mut entries = self.entries.borrow_mut();
+        let emptied = entries.get(&key).is_some_and(|entry| match entry {
+            Entry::One(one) => Rc::ptr_eq(one, trace),
+            Entry::Many(nodes) => {
+                let mut nodes = nodes.borrow_mut();
+                let Some(changes) = nodes.get_mut(&node) else {
+                    return false;
+                };
+                changes.retain(|other| !Rc::ptr_eq(other, trace));
+                if changes.is_empty() {
+                    nodes.remove(&node);
+                }
+                nodes.is_empty()
+            }
+        });
+        if emptied {
+            entries.remove(&key);
         }
     }
 
@@ -1012,6 +1047,7 @@ impl Hydro {
     }
 
     fn delete_key(&mut self, owner: Proxy, key: &str, old: Value) {
+        let mut errors = Vec::new();
         self.proxies
             .get_mut(&owner)
             .unwrap()
@@ -1020,17 +1056,6 @@ impl Hydro {
                 group.entries.borrow_mut().remove(key);
                 !group.is_empty()
             });
-        if let Some(bucket) = self.observer_bucket(owner, key) {
-            self.notify_bucket(&bucket, &Value::Null, &old, None);
-            bucket.borrow_mut().clear();
-            let map = self.proxies[&owner].observers.unwrap();
-            self.observer_maps.get_mut(&map).unwrap().remove(key);
-        }
-        if let Value::Object(proxy) = old {
-            self.release_proxy(proxy, owner, key);
-        } else {
-            self.remove_bound(owner);
-        }
         let record = self.proxies.get_mut(&owner).unwrap();
         if let Some(length) = &mut record.array_len {
             if let Ok(index) = key.parse::<usize>()
@@ -1046,14 +1071,32 @@ impl Hydro {
                 *length -= 1;
                 record.values.remove(&length.to_string());
             }
-            return;
+        } else {
+            record.values.remove(key);
+            if owner == self.root {
+                self.signal_schedules.remove(key);
+            }
         }
-        record.values.remove(key);
+        if let Some(map) = record.observers
+            && let Some(bucket) = self.observer_maps.get_mut(&map).unwrap().remove(key)
+        {
+            self.attempt(&mut errors, |hydro| {
+                hydro.notify_bucket(&bucket, &Value::Null, &old, None)
+            });
+            bucket.borrow_mut().clear();
+        }
+        self.attempt(&mut errors, |hydro| {
+            if let Value::Object(proxy) = old {
+                hydro.release_proxy(proxy, owner, key);
+            } else {
+                hydro.remove_bound(owner);
+            }
+        });
         if owner == self.root {
-            self.signal_schedules.remove(key);
             self.take_reactive_source(&old, key);
             self.notify_renderer(owner, key);
         }
+        report(errors);
     }
 
     fn release_proxy(&mut self, proxy: Proxy, owner: Proxy, key: &str) {
@@ -1075,9 +1118,11 @@ impl Hydro {
     }
 
     fn remove_bound(&mut self, proxy: Proxy) {
+        let mut errors = Vec::new();
         for node in std::mem::take(&mut self.proxies.get_mut(&proxy).unwrap().bound) {
-            self.remove_element(node);
+            self.attempt(&mut errors, |hydro| hydro.remove_element(node));
         }
+        report(errors);
     }
 
     fn swap_bound_rows(&mut self, owner: Proxy, key: &str, old: &Value, new: &Value) -> bool {
@@ -1172,6 +1217,14 @@ impl Hydro {
         old: &Value,
         mut called: Option<&mut HashSet<Handler>>,
     ) {
+        let mut errors = Vec::new();
+        for (_, handler) in handlers.borrow().clone() {
+            if let Some(id) = self.handlers[&handler].invalidator
+                && self.computations[&id].accepts_write(handlers)
+            {
+                self.invoke(handler, Call::Lifecycle);
+            }
+        }
         let mut cursor = 0;
         loop {
             let next = handlers
@@ -1183,10 +1236,7 @@ impl Hydro {
                 break;
             };
             cursor = insertion;
-            if let Some(id) = self.handlers[&handler].invalidator {
-                if self.computations[&id].accepts_write(handlers) {
-                    self.invoke(handler, Call::Lifecycle);
-                }
+            if self.handlers[&handler].invalidator.is_some() {
                 continue;
             }
             if called
@@ -1196,14 +1246,17 @@ impl Hydro {
             {
                 continue;
             }
-            self.invoke(
-                handler,
-                Call::Change {
-                    new: new.clone(),
-                    old: old.clone(),
-                },
-            );
+            let call = Call::Change {
+                new: new.clone(),
+                old: old.clone(),
+            };
+            if *new == Value::Null {
+                self.attempt(&mut errors, |hydro| hydro.invoke(handler, call));
+            } else {
+                self.invoke(handler, call);
+            }
         }
+        report(errors);
     }
 
     fn notify_observers(&mut self, owner: Proxy, key: &str, new: &Value, old: &Value) {
@@ -1300,7 +1353,23 @@ impl Hydro {
         let mut stops = Vec::new();
         for (proxy, keys) in tracked {
             for key in keys {
-                stops.push(self.observe_key(proxy, &key, rerun));
+                let run = if proxy == self.root && self.readonly_keys.contains_key(&key) {
+                    let source = key.clone();
+                    self.handler(
+                        "watch derived",
+                        [Root::Handler(handler)],
+                        move |hydro, call| {
+                            if let Call::Change { new, .. } = call
+                                && (new != Value::Null || hydro.readonly_keys.contains_key(&source))
+                            {
+                                hydro.invoke(handler, Call::Lifecycle);
+                            }
+                        },
+                    )
+                } else {
+                    rerun
+                };
+                stops.push(self.observe_key(proxy, &key, run));
             }
         }
         self.subscription(Stop::Effect(stops))
@@ -1336,10 +1405,11 @@ impl Hydro {
         let initial = select(self, condition_value);
         let result = self.reactive(initial);
         let derived = result.clone();
+        let key = condition.0[0].clone();
         captures.extend(result.root());
         let handler = self.handler("ternary", captures, move |hydro, call| {
             if let Call::Change { new, .. } = call {
-                if new == Value::Null {
+                if new == Value::Null && !hydro.readonly_keys.contains_key(&key) {
                     hydro.unset(&derived);
                 } else {
                     let value = select(hydro, new);
@@ -1484,6 +1554,34 @@ impl Hydro {
             .node_slot = true;
     }
 
+    /// Parsing a text or attribute again rewrites what its old bindings index into.
+    pub(super) fn release_parsed_text(&mut self, node: Node, attribute: Option<&str>) {
+        let Some(all) = &self.nodes[&node].traces else {
+            return;
+        };
+        let stale: Changes = all
+            .iter()
+            .filter(|trace| {
+                let change = trace.borrow();
+                !change.node_slot && change.attribute.as_deref() == attribute
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        self.untrack_changes(node, &stale);
+        for trace in &stale {
+            let owner = trace.borrow().owner;
+            if let Some(proxy) = self.proxies.get_mut(&owner) {
+                proxy.traces.retain(|group| {
+                    group.remove_change(trace);
+                    !group.is_empty()
+                });
+            }
+        }
+    }
+
     pub(super) fn remove_trace(&mut self, node: Node, owner: Proxy, key: &str) {
         self.proxies
             .get_mut(&owner)
@@ -1612,7 +1710,11 @@ impl Hydro {
                 let entries = group.entries.borrow();
                 entries
                     .keys()
-                    .filter(|key| values.contains_key(*key))
+                    .filter(|name| {
+                        values.contains_key(*name)
+                            || (name.as_str() != key
+                                && self.proxies[&owner].values.contains_key(*name))
+                    })
                     .cloned()
                     .collect()
             };
@@ -1941,6 +2043,13 @@ impl Hydro {
                         }
                     }
                     continue;
+                }
+                if let Some(listener) = old.listener() {
+                    self.unlisten(
+                        node,
+                        key.strip_prefix("on").unwrap_or(key),
+                        listener.handler,
+                    );
                 }
                 let printed = self.stringify(value);
                 let mut attr = self.attribute(node, key).unwrap_or_default().to_owned();

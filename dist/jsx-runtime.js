@@ -7,7 +7,5 @@ export function jsx(type, props) {
 export const jsxs = jsx;
 export const jsxDEV = jsx; // for jsx-dev-runtime
 export function Fragment(props) {
-    const frag = document.createDocumentFragment();
-    frag.append(...toChildren(props?.children).flat(Infinity));
-    return frag;
+    return h({ children: toChildren(props?.children) }, null);
 }

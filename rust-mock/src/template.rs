@@ -1035,6 +1035,9 @@ impl Hydro {
         let NodeKind::Text(mut text) = self.nodes[&node].kind.clone() else {
             return;
         };
+        if reactive_marker(&text, self.server_side).is_some() {
+            self.release_parsed_text(node, None);
+        }
         while let Some((range, path)) = reactive_marker(&text, self.server_side) {
             let (owner, key) = self.reactive_parent(&path);
             let value = self.get_key(owner, &key);
@@ -1068,6 +1071,9 @@ impl Hydro {
             if reactive_marker(&text, self.server_side).is_some_and(|(range, _)| range.start == 0) {
                 self.nodes.get_mut(&node).unwrap().attrs.remove(attribute);
             }
+        }
+        if reactive_marker(&text, self.server_side).is_some() {
+            self.release_parsed_text(node, Some(attribute));
         }
         while let Some((range, path)) = reactive_marker(&text, self.server_side) {
             let (owner, key) = self.reactive_parent(&path);

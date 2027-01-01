@@ -8,24 +8,9 @@ export class HydrationMismatchError extends Error {
         this.name = "HydrationMismatchError";
     }
 }
-const activeIslands = new WeakMap();
+const activeIslands = new WeakSet();
 const adoptedCandidates = new WeakSet();
 const ownership = internals.hydration;
-function retainIsland(container, unmount) {
-    let owner = container;
-    let release = unmount;
-    const dispose = () => {
-        if (!owner || !release)
-            return;
-        const root = owner, stop = release;
-        owner = undefined;
-        release = undefined;
-        activeIslands.delete(root);
-        stop();
-    };
-    activeIslands.set(container, dispose);
-    return dispose;
-}
 function controlValue(node) {
     if (node.localName === "input" &&
         node.type === "checkbox") {
@@ -247,14 +232,15 @@ export function hydrate(candidate, container) {
     }
     // An element candidate may still have siblings inside a template fragment.
     matchChildren(first, container, rootPath, !fragment);
-    let roots = Array.from(container.childNodes);
+    let roots;
     adoptedCandidates.add(candidate);
+    activeIslands.add(container);
     try {
         for (const edit of edits)
             edit();
-        roots = Array.from(container.childNodes);
         for (const [from, to] of pairs)
             ownership.adoptNode(from, to);
+        roots = ownership.trackRoots(Array.from(container.childNodes));
         batch(() => {
             for (const { change, value } of controls) {
                 Reflect.set(change.owner, change.key, value);
@@ -265,11 +251,16 @@ export function hydrate(candidate, container) {
         }
         for (const parent of changedParents)
             ownership.notifyTreeChange(parent);
-        const unmount = ownership.activateAdopted(roots, fragment);
-        return retainIsland(container, unmount);
+        return ownership.activateAdopted(roots, fragment, activeIslands.delete.bind(activeIslands, container));
     }
     catch (error) {
+        activeIslands.delete(container);
         try {
+            // A failed transfer can leave ownership split across the two trees.
+            roots ??= ownership.trackRoots([
+                ...container.childNodes,
+                ...(fragment ? fragment.childNodes : [candidate]),
+            ]);
             ownership.releaseAdopted(roots, fragment, false);
         }
         catch (cleanupError) {

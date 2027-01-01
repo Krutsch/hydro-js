@@ -23,10 +23,14 @@ type Dependency = {
   version: number;
   registry: ReturnType<typeof ensureHandlers>;
   key: PropertyKey;
+  computed?: Computation;
 };
 type Computation = {
   dirty: boolean;
   running: boolean;
+  publishing?: boolean;
+  // The staleness at which its upstream was last found clean.
+  checked?: number;
   stopped: boolean;
   version: number;
   // Runs during the flush with this id, to detect cycles.
@@ -50,6 +54,8 @@ let active: Computation | undefined;
 let inTransaction = false;
 let batching = 0;
 let flushes = 0;
+// Counts derivations marked dirty, so a clean upstream is walked once per change.
+let staleness = 0;
 const derivations = new Set<Computation>();
 const effects = new Set<Computation>();
 const computedValues = new Map<PropertyKey, Computation>();
@@ -117,15 +123,17 @@ function initialize() {
         active = previous;
       }
     },
-    notify(handlers, value, previous, called) {
+    notify(handlers, value, previous, called, errors) {
+      // Observers can read a derivation (or throw) before its turn in the Set.
+      for (const handler of handlers)
+        if (invalidators.has(handler)) handler(handlers);
       for (const handler of handlers) {
-        if (invalidators.has(handler)) {
-          handler(handlers);
-          continue;
-        }
+        if (invalidators.has(handler)) continue;
         if (called?.has(handler)) continue;
         called?.add(handler);
-        if (!batching) {
+        if (!batching && errors) {
+          attempt(errors, handler, value, previous);
+        } else if (!batching) {
           handler(value, previous);
         } else {
           let pending = observers.get(handlers);
@@ -145,16 +153,33 @@ function initialize() {
   });
 }
 
+function refresh(current: Computation, visited?: Set<Computation>) {
+  if (current.publishing || current.stopped) return;
+  if (current.running) throw new Error("Reactive computation cycle");
+  // A cached result stays clean until a dirty upstream value actually changes.
+  if (!current.dirty && derivations.size && current.checked !== staleness) {
+    if (visited?.has(current)) return;
+    (visited ??= new Set()).add(current);
+    const seen = staleness;
+    for (const dependency of current.dependencies.values()) {
+      if (dependency.computed) refresh(dependency.computed, visited);
+      if (current.dirty || !derivations.size) break;
+    }
+    if (staleness === seen) current.checked = seen;
+  }
+  if (current.dirty) transaction(current.run);
+}
+
 function trackReads() {
   if (tracking) return;
   tracking = true;
   const signals = hydro[rawTarget];
   installReadTracking((target, key) => {
-    if (computedValues.size && target === signals) {
-      const computed = computedValues.get(key);
-      if (computed?.running) throw new Error("Reactive computation cycle");
-      if (computed?.dirty) transaction(computed.run);
-    }
+    const computed =
+      target === signals && computedValues.size
+        ? computedValues.get(key)
+        : undefined;
+    if (computed) refresh(computed);
     const current = active;
     if (!current || current.stopped) return;
     const { dependencies, version } = current;
@@ -175,7 +200,7 @@ function trackReads() {
       }
     } else {
       handlers.add(current.invalidate);
-      dependencies.set(handlers, { version, registry, key });
+      dependencies.set(handlers, { version, registry, key, computed });
     }
   });
 }
@@ -277,6 +302,7 @@ function computation(
       )
         return;
       current.dirty = true;
+      if (queue === derivations) staleness++;
       queue.add(current);
     },
     run() {
@@ -359,7 +385,12 @@ export function computed<Value>(getter: () => Value): ReadonlySignal<Value> {
       throw new TypeError("Computed values must be synchronous");
     }
     if (output) {
-      output.publish(value);
+      current.publishing = true;
+      try {
+        output.publish(value);
+      } finally {
+        current.publishing = false;
+      }
     } else {
       output = createReadonlyValue(value, () => {
         computedValues.delete(key);

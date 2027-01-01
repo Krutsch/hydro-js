@@ -1,5 +1,9 @@
 import { assert } from "@esm-bundle/chai";
-import { createWorkerClient, type WorkerClient } from "../dist/worker.js";
+import {
+  createWorkerClient,
+  exposeWorker,
+  type WorkerClient,
+} from "../dist/worker.js";
 import { createRowSearch } from "./hybrid-search.js";
 import type { RowOperations } from "./rows.worker.js";
 
@@ -32,6 +36,101 @@ async function withRows(
 }
 
 describe("Worker client", () => {
+  it("rejects page-side exposure and uncloneable reads without stalling the queue", async () => {
+    assert.throws(() => exposeWorker({}), /dedicated worker/);
+    const client = createWorkerClient<{
+      count(query: unknown): number;
+      sort(query: string): Uint32Array;
+    }>(new URL("./rows.worker.js", import.meta.url));
+    try {
+      const reason = new Error("before dispatch");
+      const [cancelled, bad, next] = await Promise.allSettled([
+        client.run("count", "", { signal: AbortSignal.abort(reason) }),
+        client.run("count", () => {}),
+        client.run("sort", ""),
+      ]);
+      if (cancelled.status !== "rejected" || bad.status !== "rejected")
+        throw new Error("Expected both reads to fail");
+      assert.strictEqual(cancelled.reason, reason);
+      assert.equal(bad.reason.name, "DataCloneError");
+      if (next.status === "rejected") throw next.reason;
+      assert.lengthOf(next.value, 0);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("reports even non-serializable throws and dispatches the next operation", async () => {
+    const entry = new URL("../dist/worker.js", import.meta.url);
+    const source = `
+      import { exposeWorker } from "${entry}";
+      exposeWorker({
+        fail() { throw Object.create(null); },
+        metadata() { throw Object.assign(new Error("bad metadata"), { name: () => {} }); },
+        check() { return 42; }
+      });`;
+    const url = URL.createObjectURL(
+      new Blob([source], { type: "text/javascript" }),
+    );
+    const client = createWorkerClient<{
+      fail(): never;
+      metadata(): never;
+      check(): number;
+    }>(new URL(url));
+    try {
+      const [failed, metadata, next] = await Promise.allSettled([
+        client.run("fail"),
+        client.run("metadata"),
+        client.run("check"),
+      ]);
+      if (failed.status !== "rejected" || metadata.status !== "rejected")
+        throw new Error("Expected read failures");
+      assert.equal(failed.reason.message, "Cannot serialize worker error");
+      assert.equal(failed.reason.cause.operation, "fail");
+      assert.equal(metadata.reason.message, "bad metadata");
+      assert.equal(metadata.reason.cause.operation, "metadata");
+      if (next.status === "rejected") throw next.reason;
+      assert.equal(next.value, 42);
+    } finally {
+      client.dispose();
+      URL.revokeObjectURL(url);
+    }
+  });
+
+  it("fails all pending calls on an invalid or unreadable reply", async () => {
+    for (const [type, data] of [
+      ["message", { id: 1 }],
+      ["message", { id: 1, error: { toString: null } }],
+      ["messageerror", null],
+    ] as const) {
+      const worker = new Worker(new URL("./rows.worker.js", import.meta.url), {
+        type: "module",
+      });
+      const client = createWorkerClient<RowOperations>(worker);
+      try {
+        const pending = Promise.allSettled([
+          client.run("count", ""),
+          client.run("sort", ""),
+        ]);
+        worker.dispatchEvent(new MessageEvent(type, { data }));
+        for (const call of await pending) {
+          if (call.status !== "rejected")
+            throw new Error("Expected a rejected call");
+          assert.equal(
+            call.reason.message,
+            type === "message"
+              ? "Invalid worker reply"
+              : "Cannot read worker reply",
+          );
+        }
+        assert.isNull(worker.onmessage);
+        assert.isNull(worker.onerror);
+      } finally {
+        client.dispose();
+      }
+    }
+  });
+
   it("reports module startup failures even before the first call", async () => {
     const url = URL.createObjectURL(
       new Blob(['throw new Error("Failed to initialize")'], { type: "text/javascript" }),

@@ -1,14 +1,19 @@
 # Changelog
 
-## Unreleased
+## 2.5.0 2027-01-01
 
-- Added the optional experimental `hydro-js/compiled` target for compact text/event templates and incremental keyed lists. It trades some speed and memory for a smaller download. Requires a `hydro-js-integrations` compiler with `runtime: "auto"`; the default DOM entry does not import it.
+- Added the optional experimental `hydro-js/compiled` target. `keyedList` binds field signals directly; `keyedRecords` patches immutable records by index without rerendering. Use `RecordFields<T>` to type a row component passed directly as `render`. Both lists use compiler-assigned event cleanup slots. Requires a matching `hydro-js-integrations` compiler with `runtime: "auto"`; the default DOM entry does not import it.
 - Added experimental `hydro-js/worker` for typed calculations in dedicated module workers, with ordered updates, `{ transfer }` and `{ signal }` options, newest-only reads per operation and cooperative cancellation. Clients accept a worker or module URL, support zero-input calls and optional type-checked mutation names, and report remote error names, stacks and operations.
 - The original `render()` unmount handle now follows signal-driven root replacements, including fragment children and replacements made during cleanup.
 - `setAsyncUpdate()` now isolates top-level signals. Switching to synchronous writes prevents older scheduled work from overwriting the DOM.
 - Synchronous writes between `render()` and a scheduled mount now update the pending tree without dropping its bindings.
 - Unmounting a node prevents queued writes from restoring disposed bindings or listeners if the node is reused before the queue flushes.
 - Consecutive scheduled primitive updates to a single whole-text binding share one DOM write. Observers still receive each change outside `batch()`.
+- Computed chains now refresh before reads in batches and observers. Publishing `null` keeps watchers and ternaries live. Final observers can repeat teardown, and a failing observer or cleanup no longer prevents release of the remaining bindings.
+- Rendering distinguishes equal markup with different bindings, clears omitted fields and obsolete listeners, and tracks every root through fragment replacement and unmount. JSX fragments now wire direct signal children.
+- Hydration follows root replacements and releases the island on server teardown. Resources can dispose during source evaluation, custom renderers can unmount during a rebuild, and keyed views handle reentrant clears.
+- Compiled lists keep one selection across batched appends. Worker clients handle unreadable replies and report thrown values that cannot be cloned without blocking later reads.
+- Parsing an attribute or text with `{{…}}` placeholders again replaces its earlier bindings instead of adding to them, so later writes no longer corrupt the value (e.g. `"ththree"`).
 
 ## 2.4.1 2026-12-28
 

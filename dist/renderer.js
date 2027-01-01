@@ -61,8 +61,16 @@ export function createRenderer(host) {
         queue.pending = new Set();
         queue.scheduled = false;
         const errors = [];
-        for (const update of pending)
+        for (const update of pending) {
+            queue.updating = true;
             attempt(errors, update);
+            queue.updating = false;
+            if (queue.unmount) {
+                release(queue.unmount, errors);
+                queue.unmount = undefined;
+                break;
+            }
+        }
         reportErrors(errors, "Renderer updates failed");
     }
     function watch(scope, key, update) {
@@ -319,6 +327,11 @@ export function createRenderer(host) {
             abort(scope, error);
         }
         return () => {
+            // A build or host patch may request unmount before its nodes are recorded.
+            if (scope.queue.updating) {
+                scope.queue.unmount = scope;
+                return;
+            }
             const errors = [];
             release(scope, errors);
             reportErrors(errors, "Renderer cleanup failed");

@@ -448,6 +448,27 @@ export async function runScenarios(deps) {
         }
     });
     retiredHydration.length = 0;
+    await scenario("hydration releases replaced roots", false, (refs) => {
+        for (let index = 0; index < N; index++) {
+            const host = document.createElement("div");
+            host.textContent = "server";
+            document.body.append(host);
+            const slot = reactive("server");
+            const candidate = document.createDocumentFragment();
+            candidate.append(html `${slot}`);
+            const dispose = hydrate(candidate, host);
+            const replacement = html `<p>${label}</p>`;
+            slot(replacement);
+            refs.push(new WeakRef(replacement));
+            dispose();
+            if (host.hasChildNodes())
+                throw new Error("Hydrated root not removed");
+            retiredHydration.push(dispose);
+            unset(slot);
+            host.remove();
+        }
+    });
+    retiredHydration.length = 0;
     unset(label);
     // 5. view() registers multiple root cleanup callbacks. They must all run on
     //    unmount, otherwise the reactive view data remains reachable from hydro.

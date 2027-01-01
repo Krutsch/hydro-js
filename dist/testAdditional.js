@@ -932,6 +932,30 @@ export function registerAdditionalTests(api, sleep) {
                 diffPerf(report, { ...baseline, firstPaint: { ...paint, entries: [] } })
                     .failures.length === 1);
         });
+        it("reports slow failed operations without swallowing the error", () => {
+            const root = document.createElement("main");
+            const trace = traceUpdates(root, { slowMs: 0 });
+            const warn = console.warn;
+            const failure = new Error("update failed");
+            let warning = "";
+            console.warn = (message) => (warning = message);
+            try {
+                trace.measure("failed update", () => {
+                    throw failure;
+                });
+                return false;
+            }
+            catch (error) {
+                return (error === failure &&
+                    warning.startsWith("[HYDRO_SLOW_UPDATE] failed update:") &&
+                    warning.endsWith("(0 tree writes, 0 attribute writes)"));
+            }
+            finally {
+                console.warn = warn;
+                trace.stop();
+                performance.clearMeasures("hydro:failed update");
+            }
+        });
         it("only measures scoped Hydro writes while a trace is active", () => {
             const state = reactive("before");
             const root = html `<main>
@@ -1154,6 +1178,27 @@ export function registerAdditionalTests(api, sleep) {
             }
             finally {
                 stop();
+            }
+        });
+        it("keeps the active diff mode when a cleanup changes the global default", () => {
+            const child = () => {
+                const node = html `<i>same</i>`;
+                onCleanup(() => setInsertDiffing(true), node);
+                return node;
+            };
+            const original = h("main", null, child());
+            const old = render(original, "", false);
+            const next = h("section", null, child());
+            try {
+                const stop = render(next, original, false);
+                const mounted = next.isConnected && next.textContent === "same";
+                stop();
+                return mounted && !next.isConnected;
+            }
+            finally {
+                old();
+                next.remove();
+                setInsertDiffing(false);
             }
         });
         it("uses the new listener inside structurally equal descendants", () => {
@@ -1869,6 +1914,62 @@ export function registerAdditionalTests(api, sleep) {
                 getValue(data).nested.list.length === 1;
             unset(data);
             return released;
+        });
+        it("removes every bound node even when the first cleanup fails", () => {
+            const item = reactive({ name: "item" });
+            const first = html `<p bind=${item.name}>first</p>`;
+            const last = html `<p bind=${item.name}>last</p>`;
+            const failure = new Error("cleanup");
+            onCleanup(() => {
+                throw failure;
+            }, first);
+            const stopFirst = render(first, "", false);
+            const stopLast = render(last, "", false);
+            try {
+                unset(item);
+                return false;
+            }
+            catch (error) {
+                if (error !== failure)
+                    throw error;
+                return (!first.isConnected &&
+                    !last.isConnected &&
+                    getValue(item) === undefined);
+            }
+            finally {
+                stopFirst();
+                stopLast();
+                unset(item);
+            }
+        });
+        it("reuses equal multi-owner bindings but not a replacement owner", () => {
+            const first = reactive({ id: 1 });
+            const second = reactive({ id: 2 });
+            const third = reactive({ id: 2 });
+            const make = (other) => html `<p bind="${first.id} ${other.id}">same</p>`;
+            const original = make(second);
+            const stop = render(original, "", false);
+            try {
+                const discard = render(make(second), original, false);
+                discard();
+                if (!original.isConnected)
+                    return false;
+                const next = make(third);
+                const release = render(next, original, false);
+                try {
+                    unset(second);
+                    const changed = !original.isConnected && next.isConnected;
+                    unset(third);
+                    return changed && !next.isConnected;
+                }
+                finally {
+                    release();
+                }
+            }
+            finally {
+                stop();
+                [first, second, third].forEach(unset);
+            }
         });
         it("renders a node even if it has an isProxy property", () => {
             const child = Object.assign(document.createElement("b"), {
@@ -2589,6 +2690,41 @@ export function registerAdditionalTests(api, sleep) {
             unset(app);
             unset(user);
             return condition;
+        });
+        it("removes a reactive listener when the handler becomes undefined", () => {
+            let calls = 0;
+            const handler = reactive(() => calls++);
+            const node = html `<button onclick=${handler}></button>`;
+            const stop = render(node, "", false);
+            try {
+                node.click();
+                handler(undefined);
+                node.click();
+                handler(() => () => (calls += 10));
+                node.click();
+                return calls === 11;
+            }
+            finally {
+                stop();
+                unset(handler);
+            }
+        });
+        it("clears omitted object fields without losing their bindings", () => {
+            const state = reactive({ name: "old", title: "old" });
+            const node = html `<p title=${state.title}>${state.name}</p>`;
+            const stop = render(node, "", false);
+            try {
+                state({});
+                if (node.textContent || node.hasAttribute("title"))
+                    return false;
+                state.name("new");
+                state.title("back");
+                return node.textContent === "new" && node.title === "back";
+            }
+            finally {
+                stop();
+                unset(state);
+            }
         });
         it("replaces a handler inside a spread object", () => {
             const calls = [];

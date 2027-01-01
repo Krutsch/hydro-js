@@ -64,26 +64,57 @@ Keep input, focus and selection on the page.
 ## js-framework-benchmark
 
 Geometric means relative to published Hydro 2.4.1 in the same run; lower is
-better. Each row is a separate comparison, so do not rank rows against each other.
+better. The worker and compiled variants were measured in separate runs.
 
-| Variant                                  |  CPU | Memory | Compressed size |
-| ---------------------------------------- | ---: | -----: | --------------: |
-| Hand-written table on the page           | 1.03 |   0.91 |         4.2 KiB |
-| The same table driven by a worker        | 1.44 |   1.28 |         5.1 KiB |
-| Hydro table, worker only for search      | 0.99 |   1.02 |        12.0 KiB |
-| [Compiled entry](#compiled-entry)        | 1.07 |   1.05 |         4.2 KiB |
-| Published Hydro                          | 1.00 |   1.00 |         9.9 KiB |
+| Variant                                       |  CPU | Memory | Compressed size |
+| --------------------------------------------- | ---: | -----: | --------------: |
+| Hand-written table on the page                 | 1.03 |   0.91 |         4.2 KiB |
+| The same table driven by a worker              | 1.44 |   1.28 |         5.1 KiB |
+| Hydro table, worker only for search            | 0.99 |   1.02 |        12.0 KiB |
+| [Compiled field signals](#compiled-entry)      | 1.00 |   1.01 |         4.5 KiB |
+| [Compiled immutable records](#compiled-entry) | 1.03 |   0.90 |         4.5 KiB |
+| Published Hydro                               | 1.00 |   1.00 |         9.9 KiB |
 
 Part of the worker's CPU gap comes from how the benchmark driver waits for rows.
 Differences of a few percent are noise.
 
 ### Compiled entry
 
-`hydro-js/compiled` has nothing to do with workers or Wasm. It is the small
-runtime for templates compiled by `hydro-js-integrations`. It makes the app
-**57% smaller** and the empty page appear sooner (40 vs 52 ms), but it was not
-faster: about 7% worse on CPU, and 33% more memory with 1,000 rows mounted
-(3.04 vs 2.28 MiB).
+[`hydro-js/compiled`](../README.md#compact-keyed-lists-experimental) runs on
+the page, without workers or Wasm. In a four-way comparison on 2027-01-01,
+**immutable records** cut the application download by 54% vs published Hydro
+and brought empty-page first paint forward by 10 ms. CPU was too close to
+call: 3.2% worse in the first run, 0.6% better in the repeat. Creating 10,000
+rows still took about 6% longer in both runs, despite less scripting.
+
+| Same keyed app        | 1,000 rows | After five clears |   Brotli | First paint |
+| --------------------- | ---------: | ----------------: | -------: | ----------: |
+| Published 2.4.1       |  2.285 MiB |         0.957 MiB | 10,103 B |     48.0 ms |
+| Previous compact list |  3.032 MiB |         0.924 MiB |  4,350 B |     38.2 ms |
+| `keyedList`           |  2.863 MiB |         0.853 MiB |  4,658 B |     38.3 ms |
+| `keyedRecords`        |  2.178 MiB |         0.803 MiB |  4,641 B |     38.0 ms |
+
+In a separate 10,000-row Chrome heap check, subscribing directly to text
+fields reduced JS heap per row from about 1,185 to 1,121 bytes. Sharing the
+compiler's event cleanup plan brought it to 1,017. Keeping immutable records
+and patching only their bound text brought it to 386. Both lists preserved
+row identity and wrote exactly 100 text nodes per 1,000-row partial update.
+After 20 create/edit/swap/remove/clear cycles, none of 20,000 weakly referenced
+elements per list survived forced GC. This checks teardown, not all possible leaks.
+
+The two CPU runs used 5 and 3 samples per operation respectively, plus 10
+extra selections each. Memory uses 3 samples per case, first paint 25 fresh
+launches per app. The apps passed the benchmark's keyed and HTML checks;
+these are local experiments, not reviewed submissions.
+
+A focused follow-up stored a single text target without an array, shared
+cleanup errors across rows and used `RecordFields<T>` in the component.
+Mounted memory fell from 2.186 to **2.127 MiB** (published: 2.291 MiB,
+3 samples each). The final app was **4,639 B** compressed. In 5 samples
+per operation, updates improved from 37.5 to 29.6 ms, but creating 10,000
+rows went from 435.4 to 446.3 ms and clearing barely changed (22.3 to
+22.0 ms). This was not a new full CPU or first-paint run. Choose immutable
+records for smaller downloads and lower memory, not a guaranteed speedup.
 
 ## Limits
 

@@ -78,7 +78,9 @@ impl Hydro {
         self.match_children(&incoming, container, &path, &mut matches)?;
 
         self.nodes.get_mut(&candidate).unwrap().hydrated = true;
-        let mut roots = self.children(container).to_vec();
+        let handle = Unmount(self.id());
+        self.nodes.get_mut(&container).unwrap().island = Some(handle);
+        let roots = RenderedNodes::default();
         let activated = self.catch(|hydro| {
             let mut changed = Vec::new();
             for edit in matches.edits {
@@ -94,10 +96,11 @@ impl Hydro {
                 }
                 changed.push(edit.parent);
             }
-            roots = hydro.children(container).to_vec();
             for (from, to) in matches.pairs {
                 hydro.adopt_node(from, to);
             }
+            roots.borrow_mut().nodes = hydro.children(container).to_vec();
+            hydro.track_roots(&roots);
             hydro.batch(|hydro| {
                 for (owner, key, value) in matches.controls {
                     match value {
@@ -114,56 +117,35 @@ impl Hydro {
             if let Some(fragment) = fragment {
                 hydro.execute_lifecycle(fragment, false, &mut errors);
             }
-            for &root in &roots {
+            let current = roots.borrow().nodes.clone();
+            for root in current {
                 hydro.run_lifecycle(root, false, &mut errors);
             }
             report(errors);
         });
         if let Err(payload) = activated {
+            self.nodes.get_mut(&container).unwrap().island = None;
             let mut errors = vec![payload];
-            self.release_adopted(&roots, fragment, false, Vec::new(), &mut errors);
+            if roots.borrow().nodes.is_empty() {
+                roots.borrow_mut().nodes = self.children(container).to_vec();
+                roots.borrow_mut().nodes.extend(incoming);
+            }
+            self.release_targets(&roots, Some(false), &mut errors);
+            if let Some(fragment) = fragment {
+                self.execute_lifecycle(fragment, true, &mut errors);
+            }
             report(errors);
         }
 
-        let cleanup = fragment.map_or_else(Vec::new, |fragment| {
+        roots.borrow_mut().cleanup = fragment.map_or_else(Vec::new, |fragment| {
             std::mem::take(&mut self.nodes.get_mut(&fragment).unwrap().on_cleanup)
         });
-        let handle = Unmount(self.id());
-        self.unmounts.insert(
-            handle,
-            UnmountRecord::Hydrated {
-                container,
-                roots,
-                cleanup,
-            },
-        );
+        self.unmounts
+            .insert(handle, UnmountRecord::Hydrated { container, roots });
         if self.server_side {
             self.server_unmounts.insert(handle);
         }
-        self.nodes.get_mut(&container).unwrap().island = Some(handle);
         Ok(handle)
-    }
-
-    pub(super) fn release_adopted(
-        &mut self,
-        roots: &[Node],
-        fragment: Option<Node>,
-        remove: bool,
-        cleanup: Vec<Handler>,
-        errors: &mut Errors,
-    ) {
-        for &root in roots {
-            self.release_root(root, remove, errors);
-        }
-        if let Some(fragment) = fragment {
-            self.execute_lifecycle(fragment, true, errors);
-        }
-        if self.global_schedule && !cleanup.is_empty() {
-            let captures = cleanup.iter().copied().map(Root::Handler).collect();
-            self.schedule(captures, move |hydro| hydro.invoke_all(cleanup));
-        } else {
-            self.attempt(errors, |hydro| hydro.invoke_all(cleanup));
-        }
     }
 
     fn tag(&self, node: Node) -> &str {
@@ -462,6 +444,53 @@ mod tests {
         hydro.append(host, content);
         hydro.render(host, None);
         host
+    }
+
+    #[test]
+    fn server_disposal_releases_the_island_reserved_during_setup() {
+        let mut hydro = Hydro::new(true);
+        hydro.set_global_schedule(false);
+        let host = hydro.element("div");
+        let server = hydro.element("p");
+        hydro.append(host, server);
+        let first = hydro.element("p");
+        let second = hydro.element("p");
+        let setup = hydro.handler("activate", [Root::Node(host)], move |hydro, _| {
+            assert!(hydro.nodes[&host].island.is_some());
+        });
+        hydro.on_render(first, setup);
+        let old = hydro.hydrate(first, host).unwrap();
+        hydro.dispose_server_renders();
+        assert!(hydro.children(host).is_empty());
+        let server = hydro.element("p");
+        hydro.append(host, server);
+        let current = hydro.hydrate(second, host).unwrap();
+        hydro.unmount(old);
+        assert_eq!(hydro.children(host), &[server]);
+        hydro.unmount(current);
+        assert!(hydro.children(host).is_empty());
+    }
+
+    #[test]
+    fn dispose_follows_root_replacements_during_and_after_activation() {
+        let mut hydro = Hydro::default();
+        hydro.set_global_schedule(false);
+        let host = server(&mut hydro, "start");
+        let slot = hydro.reactive("start");
+        let candidate = hydro.h_fragment(&[(&slot).into()]);
+        let first = hydro.element("b");
+        let replace = hydro.handler("replace", [Root::Node(first)], {
+            let slot = slot.clone();
+            move |hydro, _| hydro.set(&slot, first)
+        });
+        hydro.on_render(candidate, replace);
+        let dispose = hydro.hydrate(candidate, host).unwrap();
+        assert_eq!(hydro.children(host), &[first]);
+        let next = hydro.h_fragment(&["one".into(), "two".into()]);
+        hydro.set(&slot, next);
+        assert_eq!(hydro.text_content(host), "onetwo");
+        hydro.unmount(dispose);
+        assert!(hydro.children(host).is_empty());
     }
 
     #[test]

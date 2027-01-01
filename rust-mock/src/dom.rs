@@ -206,6 +206,14 @@ impl Hydro {
         }
     }
 
+    /// Mirrors assigning `nodeValue` on a text node.
+    pub fn set_node_value(&mut self, node: Node, value: &str) {
+        let record = self.nodes.get_mut(&node).unwrap();
+        if matches!(record.kind, NodeKind::Text(_)) {
+            record.kind = NodeKind::Text(value.into());
+        }
+    }
+
     pub fn set_attribute(&mut self, node: Node, name: &str, value: Option<&str>) {
         let attrs = &mut self.nodes.get_mut(&node).unwrap().attrs;
         if let Some(value) = value {
@@ -1010,7 +1018,16 @@ impl Hydro {
                     .zip(previous)
                     .all(|(&next, &previous)| self.same_callback(next, previous))
         };
-        if next.keyed_class != previous.keyed_class
+        let bindings = |record: &NodeRecord| record.traces.as_ref().map_or(0, Vec::len);
+        if next.bound != previous.bound
+            || bindings(next) != bindings(previous)
+            || !next
+                .traces
+                .iter()
+                .flatten()
+                .zip(previous.traces.iter().flatten())
+                .all(|(a, b)| a.borrow().same_binding(&b.borrow()))
+            || next.keyed_class != previous.keyed_class
             || !same_phase(&next.on_render, &previous.on_render)
             || !same_phase(&next.on_cleanup, &previous.on_cleanup)
             || next.mount.as_ref().map(|mount| &mount.setups)
@@ -1124,26 +1141,15 @@ impl Hydro {
 
     pub(super) fn replace_element(&mut self, node: Node, target: Node, errors: &mut Errors) {
         if self.nodes[&target].kind == NodeKind::Fragment {
-            let previous = self.nodes[&target].rendered.borrow().nodes.clone();
-            let next = if self.nodes[&node].kind == NodeKind::Fragment {
-                self.children(node).to_vec()
-            } else {
-                vec![node]
-            };
-            let mut parents = BTreeSet::new();
-            for (index, child) in previous.into_iter().enumerate() {
-                parents.extend(self.parent(child));
-                if let Some(&next) = next.get(index) {
-                    self.attempt(errors, |hydro| {
-                        hydro.render(next, Some(child));
-                    });
-                } else {
-                    self.detach(child);
-                }
-            }
-            for parent in parents {
-                self.notify_tree_change(parent, Some(errors));
-            }
+            let previous = self.nodes[&target].rendered.clone();
+            let (anchor, parent) = previous
+                .borrow()
+                .nodes
+                .iter()
+                .find_map(|&child| self.parent(child).map(|parent| (child, parent)))
+                .expect("expected a mounted fragment");
+            self.insert_before(parent, node, Some(anchor));
+            self.release_targets(&previous, Some(true), errors);
         } else if let Some(parent) = self.replace_raw(node, target) {
             self.notify_tree_change(parent, Some(errors));
         }
@@ -1239,16 +1245,9 @@ impl Hydro {
         let incoming = self.elements(node);
         let previous = self.elements(target);
         let staged = if self.insert_before_diffing {
-            let anchor = if self.nodes[&target].kind == NodeKind::Fragment {
-                self.nodes[&target].rendered.borrow().nodes.first().copied()
-            } else {
-                Some(target)
-            };
             let stage = self.element(if self.server_side { "div" } else { "template" });
-            if let Some(anchor) = anchor
-                && let Some(parent) = self.parent(anchor)
-            {
-                self.insert_before(parent, stage, Some(anchor));
+            if let Some(parent) = self.parent(target) {
+                self.insert_before(parent, stage, Some(target));
             }
             self.append(stage, node);
             Some(stage)
@@ -1343,28 +1342,23 @@ impl Hydro {
                 self.run_lifecycle(element, true, errors);
             }
         }
+        if self.nodes[&node].kind == NodeKind::Fragment {
+            self.nodes[&node].rendered.borrow_mut().nodes =
+                self.children(staged.unwrap_or(node)).to_vec();
+        }
         if let Some(stage) = staged {
             let next = if self.nodes[&node].kind == NodeKind::Fragment {
                 self.children(stage).to_vec()
             } else {
                 vec![node]
             };
-            let previous_roots = if self.nodes[&target].kind == NodeKind::Fragment {
-                self.nodes[&target].rendered.borrow().nodes.clone()
-            } else {
-                vec![target]
-            };
-            if let Some(&anchor) = previous_roots.first()
-                && let Some(parent) = self.parent(anchor)
-            {
+            if let Some(parent) = self.parent(target) {
                 for node in next {
-                    if !moved || !self.try_move_connected(parent, node, Some(anchor)) {
-                        self.insert_before(parent, node, Some(anchor));
+                    if !moved || !self.try_move_connected(parent, node, Some(target)) {
+                        self.insert_before(parent, node, Some(target));
                     }
                 }
-                for child in previous_roots {
-                    self.detach(child);
-                }
+                self.detach(target);
                 self.notify_tree_change(parent, Some(errors));
             }
             self.detach(stage);
@@ -1408,7 +1402,10 @@ impl Hydro {
     fn commit_render(&mut self, node: Node, target: Option<Node>, errors: &mut Errors) -> Unmount {
         let children = self.remember_rendered_nodes(node);
         if let Some(target) = target {
-            if !self.reuse_elements || matches!(self.nodes[&node].kind, NodeKind::Text(_)) {
+            if !self.reuse_elements
+                || matches!(self.nodes[&node].kind, NodeKind::Text(_))
+                || self.nodes[&target].kind == NodeKind::Fragment
+            {
                 self.replace_element(node, target, errors);
                 self.purge_detached(target);
             } else if !self.compare(node, target) {
@@ -1420,6 +1417,10 @@ impl Hydro {
         } else {
             self.append(self.body, node);
             self.notify_tree_change(self.body, Some(errors));
+        }
+        if self.nodes[&node].kind == NodeKind::Fragment {
+            children.borrow_mut().cleanup =
+                std::mem::take(&mut self.nodes.get_mut(&node).unwrap().on_cleanup);
         }
         let unmount = self.unmount_handle(children.clone());
         if self.server_side {
@@ -1516,6 +1517,7 @@ impl Hydro {
                 vec![node]
             },
             connected: Vec::new(),
+            cleanup: Vec::new(),
         }));
         if fragment {
             self.nodes.get_mut(&node).unwrap().rendered = targets.clone();
@@ -1577,8 +1579,7 @@ impl Hydro {
         handle
     }
 
-    fn unmount_handle(&mut self, targets: RenderedNodes) -> Unmount {
-        let handle = Unmount(self.id());
+    pub(super) fn track_roots(&mut self, targets: &RenderedNodes) {
         let mut roots = targets.borrow_mut();
         roots.connected = roots
             .nodes
@@ -1588,10 +1589,14 @@ impl Hydro {
         for node in &roots.nodes {
             let record = self.nodes.get_mut(node).unwrap();
             if record.traces.is_some() {
-                record.render_owner = Rc::downgrade(&targets);
+                record.render_owner = Rc::downgrade(targets);
             }
         }
-        drop(roots);
+    }
+
+    fn unmount_handle(&mut self, targets: RenderedNodes) -> Unmount {
+        let handle = Unmount(self.id());
+        self.track_roots(&targets);
         self.unmounts
             .insert(handle, UnmountRecord::Targets(targets));
         handle
@@ -1624,6 +1629,38 @@ impl Hydro {
         Some(owner)
     }
 
+    pub(super) fn release_targets(
+        &mut self,
+        targets: &RenderedNodes,
+        remove: Option<bool>,
+        errors: &mut Errors,
+    ) {
+        let owner = Rc::downgrade(targets);
+        let mut index = 0;
+        // Cleanup may replace later roots. Never hold a borrow across callbacks.
+        while index < targets.borrow().nodes.len() {
+            let node = targets.borrow().nodes[index];
+            let record = self.nodes.get_mut(&node).unwrap();
+            if record.render_owner.ptr_eq(&owner) {
+                record.render_owner = Weak::new();
+            }
+            if let Some(remove) = remove {
+                self.release_root(node, remove, errors);
+            } else {
+                let was_connected = targets.borrow().connected[index];
+                self.remove_render_target(node, was_connected, errors);
+            }
+            index += 1;
+        }
+        let cleanup = targets.take().cleanup;
+        if self.global_schedule && !cleanup.is_empty() {
+            let captures = cleanup.iter().copied().map(Root::Handler).collect();
+            self.schedule(captures, move |hydro| hydro.invoke_all(cleanup));
+        } else {
+            self.attempt(errors, |hydro| hydro.invoke_all(cleanup));
+        }
+    }
+
     pub fn unmount(&mut self, handle: Unmount) {
         let Some(record) = self.unmounts.remove(&handle) else {
             return;
@@ -1634,28 +1671,11 @@ impl Hydro {
             UnmountRecord::Pending => {}
             UnmountRecord::Committed(committed) => self.unmount(committed),
             UnmountRecord::Targets(targets) => {
-                let owner = Rc::downgrade(&targets);
-                let mut index = 0;
-                // Cleanup may replace later roots. Never hold a borrow across callbacks.
-                while index < targets.borrow().nodes.len() {
-                    let node = targets.borrow().nodes[index];
-                    let was_connected = targets.borrow().connected[index];
-                    let record = self.nodes.get_mut(&node).unwrap();
-                    if record.render_owner.ptr_eq(&owner) {
-                        record.render_owner = Weak::new();
-                    }
-                    self.remove_render_target(node, was_connected, &mut errors);
-                    index += 1;
-                }
-                targets.take();
+                self.release_targets(&targets, None, &mut errors);
             }
-            UnmountRecord::Hydrated {
-                container,
-                roots,
-                cleanup,
-            } => {
+            UnmountRecord::Hydrated { container, roots } => {
                 self.nodes.get_mut(&container).unwrap().island = None;
-                self.release_adopted(&roots, None, true, cleanup, &mut errors);
+                self.release_targets(&roots, Some(true), &mut errors);
             }
         }
         report(errors);

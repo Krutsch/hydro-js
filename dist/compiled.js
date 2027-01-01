@@ -1,23 +1,39 @@
-import { attempt, combineErrors, getValue, observe, reactive, reactiveSymbol, unset, } from "./reactivity.js";
+import { attempt, combineErrors, ensureHandlers, getValue, keysOf, observe, rawTarget, reactive, reactiveSymbol, resolveObject, subscribe, unset, } from "./reactivity.js";
 const bindings = new WeakMap();
 let current;
-function release(cleanup, errors) {
-    for (const stop of cleanup)
-        attempt(errors, stop);
+const fieldValue = Symbol();
+function clearEvent(node, name) {
+    if (!Reflect.set(node, name, null))
+        throw new TypeError(`Cannot clear ${name}`);
 }
-/** Release the bindings of a detached compact template. Lists do this automatically. */
-export function disposeCompiled(root) {
+function release({ events, slots }, errors) {
+    for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        if (typeof slot === "function")
+            attempt(errors, slot);
+        else if (slot)
+            attempt(errors, clearEvent, slot, events[i]);
+    }
+}
+function releaseRoot(root, errors) {
     const cleanup = bindings.get(root);
     if (cleanup) {
         bindings.delete(root);
-        const errors = [];
         release(cleanup, errors);
-        if (errors.length)
-            throw combineErrors(errors, "Compiled cleanup failed");
     }
 }
-/** Compiler target for trusted static HTML with scalar text and native events. */
-export function createCompiledTemplate(markup, setup) {
+/** Release the bindings of a detached compact template. Lists do this automatically. */
+export function disposeCompiled(root) {
+    const errors = [];
+    releaseRoot(root, errors);
+    if (errors.length)
+        throw combineErrors(errors, "Compiled cleanup failed");
+}
+/**
+ * Compiler target for trusted static HTML. Event names are shared by all clones;
+ * each clone retains the original event targets, even if a child is moved.
+ */
+export function createCompiledTemplate(markup, setup, events = []) {
     let template;
     return (values) => {
         if (!template) {
@@ -30,7 +46,11 @@ export function createCompiledTemplate(markup, setup) {
         }
         const node = template.cloneNode(true);
         const previous = current;
-        const cleanup = [];
+        const cleanup = {
+            events,
+            slots: new Array(events.length),
+            fields: undefined,
+        };
         current = cleanup;
         try {
             setup(node, values);
@@ -47,36 +67,56 @@ export function createCompiledTemplate(markup, setup) {
         }
     };
 }
-function writeText(node, value) {
+function text(value) {
     if (typeof value === "function" ||
         (value !== null && typeof value === "object"))
         throw new TypeError("Expected primitive text");
-    node.nodeValue = String(value);
+    return String(value);
 }
-/** Compiler target. Signal text is observed synchronously, without parsing HTML. */
-export function bindCompiledValue(node, value, attribute) {
+/** Compiler target. Pass an event slot index or name, or omit it for scalar text. */
+export function bindCompiledValue(node, value, event) {
     if (!current)
         throw new Error("Expected compiled template setup");
-    if (attribute !== undefined) {
-        if (!/^on[a-z]+$/.test(attribute) ||
+    if (event !== undefined) {
+        const attribute = typeof event === "number" ? current.events[event] : event;
+        if ((typeof event === "number" && current.slots[event]) ||
+            !/^on[a-z]+$/.test(attribute) ||
             !(attribute in node) ||
             (value != null &&
                 (typeof value !== "function" || reactiveSymbol in value)) ||
             !Reflect.set(node, attribute, value))
             throw new TypeError(`Invalid compiled event: ${attribute}`);
-        if (value != null)
-            current.push(() => {
-                if (!Reflect.set(node, attribute, null))
-                    throw new TypeError(`Cannot clear ${attribute}`);
-            });
+        if (value != null) {
+            if (typeof event === "number")
+                current.slots[event] = node;
+            else
+                current.slots.push(() => clearEvent(node, attribute));
+        }
     }
     else if (typeof value === "function" && reactiveSymbol in value) {
-        const signal = value;
-        writeText(node, getValue(signal));
-        current.push(observe(signal, (next) => writeText(node, next)));
+        // Resolve once and subscribe without materializing a bound observe method per row.
+        const keys = keysOf(value);
+        const [initial, owner] = resolveObject(keys);
+        const target = owner[rawTarget];
+        if (!target)
+            throw new TypeError("Expected a reactive text owner");
+        node.nodeValue = text(initial);
+        current.slots.push(subscribe(ensureHandlers(target), keys[keys.length - 1], (next) => {
+            node.nodeValue = text(next);
+        }));
+    }
+    else if (value && typeof value === "object" && fieldValue in value) {
+        const field = value;
+        node.nodeValue = text(field[fieldValue]);
+        const target = { node, key: field.key };
+        const fields = current.fields;
+        if (Array.isArray(fields))
+            fields.push(target);
+        else
+            current.fields = fields ? [fields, target] : target;
     }
     else
-        writeText(node, value);
+        node.nodeValue = text(value);
 }
 /**
  * Own an empty container and its compact compiled rows. Append flat records
@@ -85,6 +125,52 @@ export function bindCompiledValue(node, value, attribute) {
  * Call `dispose()` before abandoning the container. It does not own selection.
  */
 export function keyedList(root, options) {
+    let slot = 0;
+    const { list } = createList(root, options, (item) => {
+        const row = store[slot++];
+        row({ ...item });
+        return row;
+    }, unset, () => unset(store));
+    // Allocate only after list validation. Slots stay stable across moves.
+    const store = reactive({});
+    return list;
+}
+function patchText(node, value) {
+    if (node.nodeValue !== value)
+        node.nodeValue = value;
+}
+/**
+ * Own an empty container of immutable flat records. Render once per key with
+ * `field("name")` text slots. `replace(index, next)` updates just that record's
+ * slots without rerendering. Keep the key stable and never mutate a record.
+ * Call `dispose()` on teardown. The selection signal remains caller-owned.
+ */
+export function keyedRecords(root, options) {
+    const { list, edit } = createList(root, {
+        ...options,
+        render: (item, key) => options.render((name) => ({ key: name, [fieldValue]: item[name] }), key),
+    }, (item) => item);
+    return Object.assign(list, {
+        replace(index, next) {
+            edit(index, next, (node) => {
+                const fields = bindings.get(node).fields;
+                if (!fields)
+                    return;
+                if (!Array.isArray(fields))
+                    return patchText(fields.node, text(Reflect.get(next, fields.key)));
+                // Validate all slots before changing any of them.
+                const values = fields.map(({ key }) => text(Reflect.get(next, key)));
+                for (let i = 0; i < fields.length; i++)
+                    patchText(fields[i].node, values[i]);
+            });
+        },
+    });
+}
+function checkRecord(item) {
+    if (Object.getPrototypeOf(item) !== Object.prototype)
+        throw new TypeError("Expected a plain record");
+}
+function createList(root, options, prepare, releaseRow, releaseStore) {
     if (root.hasChildNodes())
         throw new Error("Expected an empty list");
     const order = [];
@@ -92,16 +178,16 @@ export function keyedList(root, options) {
     const { selection } = options;
     if (selection && (!selection.className || /\s/.test(selection.className)))
         throw new TypeError("Expected a class token");
+    // Appends during a batch must use the same selection as the mounted rows.
+    let selected = selection && getValue(selection.value);
     const stop = selection &&
-        observe(selection.value, (key, previous) => {
-            if (previous != null)
-                entries.get(previous)?.node.classList.remove(selection.className);
+        observe(selection.value, (key) => {
+            if (selected != null)
+                entries.get(selected)?.node.classList.remove(selection.className);
+            selected = key;
             if (key != null)
                 entries.get(key)?.node.classList.add(selection.className);
         });
-    // Stable slots keep field subscriptions attached when display order changes.
-    const store = reactive({});
-    let slot = 0;
     let closed = false;
     let changing = false;
     function check() {
@@ -117,8 +203,9 @@ export function keyedList(root, options) {
         return order[index];
     }
     function discard({ row, node }, errors) {
-        attempt(errors, disposeCompiled, node);
-        attempt(errors, unset, row);
+        releaseRoot(node, errors);
+        if (releaseRow)
+            attempt(errors, releaseRow, row);
     }
     function reset(errors) {
         root.replaceChildren();
@@ -140,7 +227,17 @@ export function keyedList(root, options) {
         if (errors.length)
             throw combineErrors(errors, "List cleanup failed");
     }
-    return {
+    function edit(index, next, patch) {
+        const record = entry(index);
+        change(() => {
+            checkRecord(next);
+            if (entries.get(options.key(next)) !== record)
+                throw new Error("Expected the same key");
+            patch(record.node);
+            record.row = prepare(next);
+        });
+    }
+    const list = {
         get length() {
             return order.length;
         },
@@ -151,16 +248,13 @@ export function keyedList(root, options) {
             change((errors) => {
                 const fragment = document.createDocumentFragment();
                 const added = [];
-                const selected = selection && getValue(selection.value);
                 try {
                     for (const item of items) {
                         const key = options.key(item);
                         if (entries.has(key))
                             throw new Error("Expected unique keys");
-                        if (Object.getPrototypeOf(item) !== Object.prototype)
-                            throw new TypeError("Expected a plain record");
-                        const row = store[slot++];
-                        row({ ...item });
+                        checkRecord(item);
+                        const row = prepare(item);
                         let node;
                         try {
                             node = options.render(row, key);
@@ -170,7 +264,8 @@ export function keyedList(root, options) {
                                 throw new TypeError("Expected a fresh compact template");
                         }
                         catch (error) {
-                            attempt(errors, unset, row);
+                            if (releaseRow)
+                                attempt(errors, releaseRow, row);
                             throw error;
                         }
                         const record = { node, row };
@@ -229,8 +324,9 @@ export function keyedList(root, options) {
                 closed = true;
                 stop?.();
                 reset(errors);
-                unset(store);
+                releaseStore?.();
             });
         },
     };
+    return { list, edit };
 }

@@ -221,7 +221,11 @@ type elementIndex<Key> = {
   set(key: Key, value: Element | Element[]): void;
   delete(key: Key): void;
 };
-function untrackElement<Key>(index: elementIndex<Key>, key: Key, elem: Element) {
+function untrackElement<Key>(
+  index: elementIndex<Key>,
+  key: Key,
+  elem: Element,
+) {
   const targets = index.get(key);
   if (targets === elem) index.delete(key);
   else if (Array.isArray(targets)) {
@@ -253,12 +257,15 @@ type attributeChangeHandler = (name: string) => void;
 let attributeChangeHandlers:
   | WeakMap<Element, Set<attributeChangeHandler>>
   | undefined;
-type renderTargets = { nodes: ChildNode[]; connected: boolean[] };
+type renderTargets = {
+  nodes: ChildNode[];
+  connected: boolean[];
+  owner?: WeakRef<renderTargets>;
+  cleanup?: lifecycleFn;
+};
 const fragmentToElements = new WeakMap<DocumentFragment, renderTargets>();
 // A live binding must not keep its discarded unmount handle or sibling roots alive.
 const mountedRoots = new WeakMap<Node, WeakRef<renderTargets>>();
-// Assigned by render() the first time it records a fragment, so replaceElement does not statically pull render and the diffing code into bundles that never call it.
-let renderFragmentChild: typeof render | undefined;
 type htmlCacheEntry = {
   dom: DocumentFragment;
   parts: htmlPart[];
@@ -282,7 +289,7 @@ const serverRenderUnmounts = new Set<() => void>();
 // legitimately evaluate the module more than once per realm.
 // Keep VERSION in sync with package.json — the build is a plain `tsc`, so
 // there is no define step to inject it.
-const VERSION = "2.4.1";
+const VERSION = "2.5.0";
 /* c8 ignore start */
 if (!isServerSideCached) {
   const instanceKey = Symbol.for("hydro-js.instance");
@@ -663,7 +670,9 @@ function removeBoundElements(proxy: hydroObject) {
   const elements = bindMap.get(proxy);
   if (!elements) return;
   bindMap.delete(proxy);
-  listOf(elements).forEach(removeElement);
+  const errors: unknown[] = [];
+  for (const elem of listOf(elements)) removeRenderTarget(elem, false, errors);
+  reportErrors(errors);
 }
 
 type HTMLRoot = Element | DocumentFragment | Text;
@@ -1520,6 +1529,8 @@ function setReactivitySingle(
   if (!containsReactiveMarker(attr_OR_text)) {
     return;
   }
+  const previous = allNodeChanges.get(node);
+  if (previous) releaseParsedText(node, key, previous);
 
   while ((match = attr_OR_text.match(reactivityRegex))) {
     // attr_OR_text will be altered in every iteration
@@ -1642,6 +1653,44 @@ function setReactivitySingle(
     if (twoWay) {
       changeAttrVal(node as HTMLInputElement, change);
       twoWay = false;
+    }
+  }
+}
+// Parsing a text or attribute again rewrites what its old bindings index into.
+function releaseParsedText(
+  node: Element | Text,
+  attr: string | undefined,
+  changes: nodeChanges,
+) {
+  let stale: nodeChange[] | undefined;
+  if (!Array.isArray(changes)) {
+    if (changes.attr === attr && changes.end !== NODE_SLOT) stale = [changes];
+  } else {
+    for (const change of changes) {
+      if (change.attr === attr && change.end !== NODE_SLOT)
+        (stale ??= []).push(change);
+    }
+  }
+  if (!stale) return;
+  untrackNodeChanges(node, stale);
+  for (const change of stale) {
+    const { owner, key } = change;
+    const head = reactivityMap.get(owner);
+    for (let group = head; group; group = group[nextGroup]) {
+      const entry = group[key];
+      if (entry instanceof Map) {
+        const bound = entry.get(node);
+        if (!bound || !listOf(bound).includes(change)) continue;
+        const rest = listOf(bound).filter((other) => other !== change);
+        if (rest.length) entry.set(node, rest.length === 1 ? rest[0] : rest);
+        else entry.delete(node);
+        if (entry.size) break;
+      } else if (entry !== change) continue;
+      if (group[traceCount] === 1) {
+        group[key] = undefined;
+        unlinkGroup(owner, group, head);
+      } else deleteTrace(group, key);
+      break;
     }
   }
 }
@@ -1973,12 +2022,46 @@ function moveTraces(
 }
 
 type listenerUpdates = Array<() => void>;
+function sameBindings(first: Element | Text, second: Element | Text) {
+  const left = (first as ownedElement)[boundOwners];
+  const right = (second as ownedElement)[boundOwners];
+  if (
+    left !== right &&
+    (!Array.isArray(left) ||
+      !Array.isArray(right) ||
+      left.length !== right.length ||
+      left.some((owner, index) => owner !== right[index]))
+  )
+    return false;
+  const a = allNodeChanges.get(first);
+  const b = allNodeChanges.get(second);
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const incoming = listOf(a);
+  const current = listOf(b);
+  return (
+    incoming.length === current.length &&
+    incoming.every((next, index) => {
+      const previous = current[index];
+      return (
+        next.owner === previous.owner &&
+        next.key === previous.key &&
+        next.attr === previous.attr &&
+        next.source === previous.source &&
+        next.start === previous.start &&
+        next.end === previous.end &&
+        next.compiled === previous.compiled
+      );
+    })
+  );
+}
 function compareEvents(
   elem: Element | Text,
   where: Element | Text,
   onlyTextChildren?: boolean,
   updates?: listenerUpdates,
 ): boolean {
+  if (!sameBindings(elem, where)) return false;
   if (
     usesKeyedClass &&
     (elem as ownedElement)[keyedBinding] !==
@@ -2212,8 +2295,8 @@ function commitRender(
     elem = getValue(elem);
   }
 
-  if (where && typeof where === Placeholder.string) {
-    const target = $(where as string);
+  if (typeof where === "string" && where) {
+    const target = $(where);
     if (!target) {
       discardRenderCandidate(elem);
       return noop;
@@ -2221,24 +2304,23 @@ function commitRender(
     where = target;
   }
 
-  // Store elements of documentFragment for later unmount
-  let elemChildren: Array<ChildNode> = [];
-  if (isDocumentFragment(elem)) {
-    elemChildren = Array.from(elem.childNodes);
-    renderFragmentChild ??= render;
-  }
-
-  if (!where) {
-    document.body.append(elem);
-    notifyTreeChange(document.body, errors);
-  } else if (!reuseElements || isTextNode(elem)) {
-    const previous = where as ReturnType<typeof html>;
-    replaceElement(elem, previous, errors);
-    purgeDetached(previous);
-  } else if (
-    !compare(elem, where as Element | DocumentFragment | Text, false, true)
+  let elemChildren: ChildNode[] = [];
+  if (
+    typeof where === "string" ||
+    !reuseElements ||
+    isTextNode(elem) ||
+    isDocumentFragment(where)
   ) {
-    treeDiff(elem, where as Element | DocumentFragment | Text, errors);
+    if (isDocumentFragment(elem)) elemChildren = Array.from(elem.childNodes);
+    if (typeof where === "string") {
+      document.body.append(elem);
+      notifyTreeChange(document.body, errors);
+    } else {
+      replaceElement(elem, where, errors);
+      purgeDetached(where);
+    }
+  } else if (!compare(elem, where, false, true)) {
+    elemChildren = treeDiff(elem, where, errors);
   } else if (elem !== where) {
     attempt(errors, discardRenderCandidate, elem);
     return noop;
@@ -2292,12 +2374,12 @@ function executeLifecycle(
   const handlers = lifecyleMap.get(node);
   if (handlers) {
     lifecyleMap.delete(node as Element);
-    if (globalSchedule) {
-      schedule(runOneOrMany, handlers);
-    } else {
-      attempt(errors, runOneOrMany, handlers);
-    }
+    runHandlers(handlers, errors);
   }
+}
+function runHandlers(handlers: lifecycleFn, errors: unknown[]) {
+  if (globalSchedule) schedule(runOneOrMany, handlers);
+  else attempt(errors, runOneOrMany, handlers);
 }
 function runLifecyle(
   node: ReturnType<typeof html>,
@@ -2456,32 +2538,29 @@ function moveConnected(node: ChildNode, before: ChildNode) {
 }
 function treeDiff(
   elem: Element | DocumentFragment,
-  where: Element | DocumentFragment | Text,
+  where: Element | Text,
   errors: unknown[],
 ) {
+  const insert = insertBeforeDiffing;
   const elemElements = [...elem.querySelectorAll("*")];
   if (!isDocumentFragment(elem)) elemElements.unshift(elem);
 
   let whereElements: typeof elemElements = [];
   if (!isTextNode(where)) {
     whereElements = [...where.querySelectorAll("*")];
-    if (!isDocumentFragment(where)) whereElements.unshift(where);
+    whereElements.unshift(where);
   }
 
   let template: HTMLTemplateElement | HTMLDivElement;
   let canMove = false;
   let moved = false;
-  if (insertBeforeDiffing) {
+  if (insert) {
     template = document.createElement(isServerSideCached ? "div" : "template");
     /* c8 ignore next 3 */
     if (where === document.documentElement) {
       where.append(template);
     } else {
-      if (isDocumentFragment(where)) {
-        fragmentToElements.get(where)!.nodes[0].before(template);
-      } else {
-        where.before(template);
-      }
+      where.before(template);
     }
     template.append(elem);
     canMove =
@@ -2494,8 +2573,6 @@ function treeDiff(
   // Create Mapping for easier diffing, eg: "div" -> [...Element]
   const tag2Elements = new Map<string, diffMatches>();
   for (const wElem of whereElements) {
-    /* c8 ignore next 2 */
-    if (insertBeforeDiffing && wElem === template!) return;
     if (wElem === where) continue;
 
     const key = diffKey(wElem);
@@ -2600,31 +2677,25 @@ function treeDiff(
     runLifecyle(subElem, onCleanupMap, errors);
   }
 
-  if (insertBeforeDiffing) {
-    const newElems = isDocumentFragment(elem)
-      ? Array.from(template!.childNodes)
-      : [elem];
-    if (isDocumentFragment(where)) {
-      const oldElems = fragmentToElements.get(where)!.nodes;
-      const parent = oldElems[0]?.parentNode;
-      for (const e of newElems) oldElems[0].before(e);
-      for (const e of oldElems) e.remove();
-      if (parent) notifyTreeChange(parent, errors);
+  // Diffing can replace a top-level child before the fragment is consumed.
+  const roots = isDocumentFragment(elem)
+    ? Array.from((insert ? template! : elem).childNodes)
+    : [];
+  if (insert) {
+    const newElems = isDocumentFragment(elem) ? roots : [elem];
+    if (where instanceof window.HTMLHtmlElement) {
+      replaceElement(elem, where, errors);
     } else {
-      if (where instanceof window.HTMLHtmlElement) {
-        replaceElement(elem, where, errors);
-      } else {
-        const parent = where.parentNode;
-        if (moved) {
-          for (const next of newElems) {
-            if (!moveConnected(next, where)) where.before(next);
-          }
-          where.remove();
-        } else {
-          where.replaceWith(...newElems);
+      const parent = where.parentNode;
+      if (moved) {
+        for (const next of newElems) {
+          if (!moveConnected(next, where)) where.before(next);
         }
-        if (parent) notifyTreeChange(parent, errors);
+        where.remove();
+      } else {
+        where.replaceWith(...newElems);
       }
+      if (parent) notifyTreeChange(parent, errors);
     }
     template!.remove();
     runLifecyle(where, onCleanupMap, errors);
@@ -2632,7 +2703,7 @@ function treeDiff(
     replaceElement(elem, where, errors);
   }
   if (!ignoreIsConnected) {
-    if (isTextNode(where) || isDocumentFragment(where)) purgeDetached(where);
+    if (isTextNode(where)) purgeDetached(where);
     for (const elements of [elemElements, whereElements]) {
       let purged: Element | undefined;
       for (const element of elements) {
@@ -2642,6 +2713,7 @@ function treeDiff(
       }
     }
   }
+  return roots;
 }
 
 function replaceElement(
@@ -2651,19 +2723,11 @@ function replaceElement(
   owner?: WeakRef<renderTargets>,
 ) {
   if (isDocumentFragment(where)) {
-    const changedParents = new Set<Node>();
-    const fragmentChildren = fragmentToElements.get(where)!.nodes;
-    const replacements = isDocumentFragment(elem)
-      ? Array.from(elem.childNodes)
-      : [elem];
-    for (let index = 0; index < fragmentChildren.length; index++) {
-      const child = fragmentChildren[index];
-      if (child.parentNode) changedParents.add(child.parentNode);
-      if (replacements[index])
-        attempt(errors, renderFragmentChild!, replacements[index], child);
-      else child.remove();
-    }
-    for (const parent of changedParents) notifyTreeChange(parent, errors);
+    const previous = fragmentToElements.get(where);
+    const anchor = previous?.nodes.find((child) => child.parentNode);
+    if (!previous || !anchor) throw new Error("Expected a mounted fragment");
+    anchor.before(elem);
+    releaseTargets(previous, errors, true);
     /* c8 ignore start */
   } else if (
     isServerSideCached &&
@@ -2679,7 +2743,8 @@ function replaceElement(
   } else {
     const parent = where.parentNode;
     const replacements =
-      owner && (isDocumentFragment(elem) ? Array.from(elem.childNodes) : [elem]);
+      owner &&
+      (isDocumentFragment(elem) ? Array.from(elem.childNodes) : [elem]);
     where.replaceWith(elem);
     if (owner && replacements) moveRenderRoot(owner, where, replacements);
     if (parent) notifyTreeChange(parent, errors);
@@ -2705,27 +2770,54 @@ function moveRenderRoot(
     targets.nodes = nodes
       .slice(0, index)
       .concat(replacements, nodes.slice(index + 1));
-    targets.connected = connected
-      .slice(0, index)
-      .concat(
-        replacements.map((node) => connected[index] || node.isConnected),
-        connected.slice(index + 1),
-      );
+    targets.connected = connected.slice(0, index).concat(
+      replacements.map((node) => connected[index] || node.isConnected),
+      connected.slice(index + 1),
+    );
   }
   for (const node of replacements) mountedRoots.set(node, owner);
 }
 
-function unmount(elem: HTMLRoot, children: ChildNode[]) {
-  const nodes = isDocumentFragment(elem) ? children : [elem];
-  let targets: renderTargets | undefined = {
+function trackRoots(nodes: ChildNode[]): renderTargets {
+  const targets: renderTargets = {
     nodes,
     connected: nodes.map((node) => node.isConnected),
   };
-  if (isDocumentFragment(elem)) fragmentToElements.set(elem, targets);
-  let owner: WeakRef<renderTargets> | undefined;
   for (const node of nodes) {
     if (allNodeChanges.has(node as Element | Text))
-      mountedRoots.set(node, (owner ??= new WeakRef(targets)));
+      mountedRoots.set(node, (targets.owner ??= new WeakRef(targets)));
+  }
+  return targets;
+}
+
+function releaseTargets(
+  current: renderTargets,
+  errors: unknown[],
+  remove?: boolean,
+) {
+  // A cleanup hook can replace a later root with an entire fragment.
+  for (let index = 0; index < current.nodes.length; index++) {
+    const node = current.nodes[index] as Text | Element;
+    if (current.owner && mountedRoots.get(node) === current.owner)
+      mountedRoots.delete(node);
+    if (remove === undefined)
+      removeRenderTarget(node, current.connected[index], errors);
+    else releaseRoot(node, remove, errors);
+  }
+  current.nodes.length = current.connected.length = 0;
+  const cleanup = current.cleanup;
+  current.cleanup = undefined;
+  if (cleanup) runHandlers(cleanup, errors);
+}
+
+function unmount(elem: HTMLRoot, children: ChildNode[]) {
+  let targets: renderTargets | undefined = trackRoots(
+    isDocumentFragment(elem) ? children : [elem],
+  );
+  if (isDocumentFragment(elem)) {
+    fragmentToElements.set(elem, targets);
+    targets.cleanup = onCleanupMap.get(elem);
+    onCleanupMap.delete(elem);
   }
   const remove = () => {
     if (!targets) return;
@@ -2733,13 +2825,7 @@ function unmount(elem: HTMLRoot, children: ChildNode[]) {
     targets = undefined;
     serverRenderUnmounts.delete(remove);
     const errors: unknown[] = [];
-    // A cleanup hook can replace a later root with an entire fragment.
-    for (let index = 0; index < current.nodes.length; index++) {
-      const node = current.nodes[index] as Text | Element;
-      if (owner && mountedRoots.get(node) === owner) mountedRoots.delete(node);
-      removeRenderTarget(node, current.connected[index], errors);
-    }
-    current.nodes.length = current.connected.length = 0;
+    releaseTargets(current, errors);
     reportErrors(errors);
   };
   return remove;
@@ -2749,12 +2835,6 @@ function unmount(elem: HTMLRoot, children: ChildNode[]) {
 function disposeServerRenders() {
   const errors: unknown[] = [];
   for (const remove of [...serverRenderUnmounts]) attempt(errors, remove);
-  reportErrors(errors);
-}
-
-function removeElement(elem: Text | Element) {
-  const errors: unknown[] = [];
-  removeRenderTarget(elem, false, errors);
   reportErrors(errors);
 }
 
@@ -3121,22 +3201,15 @@ function checkReactivityMap(
   queueDOMUpdate(deferred, keyToNodeMap, key, val, oldVal);
 
   if (isObject(val)) {
-    // Walk whichever side is smaller - a handful of tracked keys against a 10k
-    // row array should not cost O(rows) string keys.
-    const size = keyToNodeMap[traceCount];
-    const fewTraces = size <= 4 || (Array.isArray(val) && size < val.length);
-    for (const subKey of Object.keys(fewTraces ? keyToNodeMap : val)) {
-      // Untracked keys are skipped before their value is read.
-      if (
-        fewTraces
-          ? Object.prototype.propertyIsEnumerable.call(val, subKey)
-          : subKey in keyToNodeMap
-      )
+    // Walk tracked keys, including fields omitted by the replacement.
+    for (const subKey of Object.keys(keyToNodeMap)) {
+      const present = Object.hasOwn(val, subKey);
+      if (present || (subKey !== key && Object.hasOwn(oldVal, subKey)))
         queueDOMUpdate(
           deferred,
           keyToNodeMap,
           subKey,
-          val[subKey],
+          present ? val[subKey] : undefined,
           subOldValue(oldVal, subKey),
         );
     }
@@ -3281,7 +3354,10 @@ function updateDOM(
       if (mapped) {
         // Previously separate slots can now share a single DOM node.
         const existing = entry.get(mapped);
-        entry.set(mapped, existing ? listOf(existing).concat(changes) : changes);
+        entry.set(
+          mapped,
+          existing ? listOf(existing).concat(changes) : changes,
+        );
       }
     }
     if (entry.size === 0) deleteTrace(keyToNodeMap, hydroKey, entry);
@@ -3336,7 +3412,10 @@ function applyNodeChanges(
 
   const bindings = listOf(changes);
   // Hydration and pending promises can make oldVal differ from the mounted node.
-  if (bindings[0].end === NODE_SLOT || (incomingNode && !bindings[0].compiled)) {
+  if (
+    bindings[0].end === NODE_SLOT ||
+    (incomingNode && !bindings[0].compiled)
+  ) {
     const next = incomingNode ? val : document.createTextNode(textOf(val));
     if (next === node) return node;
     let owner: WeakRef<renderTargets> | undefined;
@@ -3395,6 +3474,13 @@ function applyNodeChanges(
           }
         }
       } else {
+        const handler = getEventHandler(oldVal);
+        if (handler)
+          removeTrackedEventListener(
+            node,
+            key!.replace(onEventRegex, ""),
+            handler,
+          );
         const attr = node.getAttribute(key!);
         valString ??= String(val);
         const next = attr
@@ -3665,7 +3751,7 @@ function keyedView(
 
   function update(items: unknown[] | null | undefined) {
     if (!root.isConnected) return;
-    pending = items;
+    pending = items ?? null;
     if (updating) return;
     updating = true;
     try {
@@ -4016,44 +4102,37 @@ function releaseRoot(root: Element | Text, remove: boolean, errors: unknown[]) {
 }
 
 function releaseAdopted(
-  roots: (Element | Text)[],
+  roots: renderTargets,
   fragment: DocumentFragment | undefined,
   remove: boolean,
-  fragmentCleanup?: lifecycleFn,
 ) {
   const errors: unknown[] = [];
-  for (const root of roots) releaseRoot(root, remove, errors);
+  releaseTargets(roots, errors, remove);
   if (fragment) executeLifecycle(fragment, onCleanupMap, errors);
-  if (fragmentCleanup) {
-    if (globalSchedule) schedule(runOneOrMany, fragmentCleanup);
-    else attempt(errors, runOneOrMany, fragmentCleanup);
-  }
   reportErrors(errors);
 }
 
 function activateAdopted(
-  roots: (Element | Text)[],
+  roots: renderTargets,
   fragment?: DocumentFragment,
+  releaseIsland?: () => void,
 ) {
   let active = true;
-  let fragmentCleanup: lifecycleFn | undefined;
   const dispose = () => {
     if (!active) return;
     active = false;
+    releaseIsland?.();
+    releaseIsland = undefined;
     serverRenderUnmounts.delete(dispose);
-    try {
-      releaseAdopted(roots, undefined, true, fragmentCleanup);
-    } finally {
-      roots.length = 0;
-      fragmentCleanup = undefined;
-    }
+    releaseAdopted(roots, undefined, true);
   };
   const errors: unknown[] = [];
   if (fragment) executeLifecycle(fragment, onRenderMap, errors);
-  for (const root of roots) runLifecyle(root, onRenderMap, errors);
+  for (const root of roots.nodes)
+    runLifecyle(root as Element | Text, onRenderMap, errors);
   reportErrors(errors);
   if (fragment) {
-    fragmentCleanup = onCleanupMap.get(fragment);
+    roots.cleanup = onCleanupMap.get(fragment);
     onCleanupMap.delete(fragment);
   }
   if (isServerSideCached) serverRenderUnmounts.add(dispose);
@@ -4092,6 +4171,7 @@ const internals = {
       );
     },
     adoptNode,
+    trackRoots,
     activateAdopted,
     releaseAdopted,
     notifyTreeChange,

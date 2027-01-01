@@ -52,6 +52,12 @@ type eventFunctions = Map<string, eventType>;
 type lifecycleFn = Function | Function[];
 type treeChangeHandler = (parent: Node) => void;
 type attributeChangeHandler = (name: string) => void;
+type renderTargets = {
+    nodes: ChildNode[];
+    connected: boolean[];
+    owner?: WeakRef<renderTargets>;
+    cleanup?: lifecycleFn;
+};
 /** `true` when running in Node, Deno, Bun, or a DOM shim such as jsdom or happy-dom. */
 declare function isServerSide(): boolean;
 /** Connects the incoming tree before `render()` diffs it, so moves can keep focus. Default: `false`. */
@@ -155,6 +161,7 @@ declare function compare(elem: Element | DocumentFragment, where: Element | Docu
 declare function render(elem: ReturnType<typeof html> | reactiveObject<any>, where?: ReturnType<typeof html> | string, shouldSchedule?: boolean): ChildNode["remove"];
 /** Releases a detached tree that will never be mounted. For mounted trees, call the function `render()` returned. */
 declare function discardRenderCandidate(elem: ReturnType<typeof html>): void;
+declare function trackRoots(nodes: ChildNode[]): renderTargets;
 /** Runs the cleanup of every server render of this module instance. Call it after serializing. */
 declare function disposeServerRenders(): void;
 /**
@@ -227,8 +234,8 @@ type ElementByName<V extends string> = V extends keyof HTMLElementTagNameMap ? H
 type MatchEachElement<V, L extends Element | null = null> = V extends [] ? L : V extends [string] ? L | ElementByName<V[0]> : V extends [string, ...infer R] ? MatchEachElement<R, L | ElementByName<V[0]>> : L;
 type QueryResult<T extends string> = MatchEachElement<GetElementNames<T>>;
 declare function adoptNode(from: Element | Text, to: Element | Text): void;
-declare function releaseAdopted(roots: (Element | Text)[], fragment: DocumentFragment | undefined, remove: boolean, fragmentCleanup?: lifecycleFn): void;
-declare function activateAdopted(roots: (Element | Text)[], fragment?: DocumentFragment): () => void;
+declare function releaseAdopted(roots: renderTargets, fragment: DocumentFragment | undefined, remove: boolean): void;
+declare function activateAdopted(roots: renderTargets, fragment?: DocumentFragment, releaseIsland?: () => void): () => void;
 declare const internals: {
     compare: typeof compare;
     allNodeChanges: WeakMap<Element | Text, nodeChanges>;
@@ -239,6 +246,7 @@ declare const internals: {
         canAdopt(node: Element | Text): boolean;
         hasOwnership(node: Element | Text): boolean;
         adoptNode: typeof adoptNode;
+        trackRoots: typeof trackRoots;
         activateAdopted: typeof activateAdopted;
         releaseAdopted: typeof releaseAdopted;
         notifyTreeChange: typeof notifyTreeChange;

@@ -58,11 +58,13 @@ let notifyObservers = (
   value: unknown,
   previous: unknown,
   called?: Set<Function>,
+  errors?: unknown[],
 ) => {
   for (const handler of handlers) {
     if (called?.has(handler)) continue;
     called?.add(handler);
-    handler(value, previous);
+    if (errors) attempt(errors, handler, value, previous);
+    else handler(value, previous);
   }
 };
 
@@ -586,7 +588,7 @@ export function ternary(
   const ternaryValue = signalAt(outputKey, initial);
 
   const stopObserving = observe(signal, (newVal: any) => {
-    if (newVal === null) {
+    if (newVal === null && !readonlyKeys?.has(keysOf(signal)[0])) {
       unset(ternaryValue);
       return;
     }
@@ -676,7 +678,15 @@ export function watchEffect(fn: Function) {
   const stops: Array<() => void> = [];
   for (const [target, trackedKeys] of tracker) {
     const handlers = ensureHandlers(target);
-    for (const key of trackedKeys) stops.push(subscribe(handlers, key, reRun));
+    for (const key of trackedKeys) {
+      const run =
+        target === hydroTarget && readonlyKeys?.has(key)
+          ? (value: unknown) => {
+              if (value !== null || readonlyKeys?.has(key)) fn();
+            }
+          : reRun;
+      stops.push(subscribe(handlers, key, run));
+    }
   }
 
   return () => {
@@ -911,29 +921,34 @@ const proxyHandler: ProxyHandler<hydroObject> = {
     if (val === null) {
       for (const bindings of nodeBindings) bindings.clearTrace(receiver, key);
 
+      const errors: unknown[] = [];
       const observer = getHandlers(target);
       const handlersForKey = observer?.get(key);
+      // Final observers can read a computed value or unset this same key again.
+      let deleted = true;
+      if (Array.isArray(receiver)) {
+        receiver.splice(Number(key), 1);
+      } else {
+        deleted = Reflect.deleteProperty(receiver, key);
+        if (deleted && target === hydroTarget) signalSchedules?.delete(key);
+      }
       if (handlersForKey) {
-        notifyObservers(handlersForKey, null, oldVal);
-        handlersForKey.clear();
         observer!.delete(key);
+        notifyObservers(handlersForKey, null, oldVal, undefined, errors);
+        handlersForKey.clear();
       }
 
       if (isObject(oldVal) && isProxy(oldVal))
-        releaseProxy(oldVal, target, key);
-      else for (const bindings of nodeBindings) bindings.releaseNodes(receiver);
+        attempt(errors, releaseProxy, oldVal, target, key);
+      else
+        for (const bindings of nodeBindings)
+          attempt(errors, bindings.releaseNodes, receiver);
 
-      if (Array.isArray(receiver)) {
-        receiver.splice(Number(key), 1);
-        return true;
-      }
-
-      const deleted = Reflect.deleteProperty(receiver, key);
       if (deleted && target === hydroTarget) {
-        signalSchedules?.delete(key);
         takeReactiveSource(oldVal, key);
         if (rendererSubscribers) notifyRendererSubscribers(target, key);
       }
+      if (errors.length) throw combineErrors(errors, "Signal cleanup failed");
       return deleted;
     }
 

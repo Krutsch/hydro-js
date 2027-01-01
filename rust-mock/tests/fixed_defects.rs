@@ -505,3 +505,24 @@ fn a_node_slot_follows_parent_replacements() {
     hydro.set_object(&state, [("slot", "done".into())]);
     assert_eq!(hydro.text_content(root), "done");
 }
+
+#[test]
+fn reparsing_a_reset_placeholder_replaces_its_binding() {
+    let mut hydro = sync();
+    let abc = Reactive::path(["abc"]);
+    hydro.set(&abc, "jja");
+    let site = hydro.template(&["<a id=\"{{abc}}\">a {{abc}} b</a>"]);
+    let link = hydro.html(site, &[]);
+    let first = hydro.h("p", &[], &[link.into()]);
+    hydro.render_now(first, None);
+    hydro.set_attribute(link, "id", Some("{{abc}}"));
+    let text = hydro.children(link)[0];
+    hydro.set_node_value(text, "a {{abc}} b");
+    let second = hydro.h("p", &[], &[link.into()]);
+    hydro.render_now(second, None);
+    assert_eq!(hydro.attribute(link, "id"), Some("jja"));
+    hydro.set(&abc, "three");
+    assert_eq!(hydro.attribute(link, "id"), Some("three"));
+    assert_eq!(hydro.text_content(link), "a three b");
+    assert_eq!(hydro.get_attribute_bindings(link).len(), 1);
+}

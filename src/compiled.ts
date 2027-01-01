@@ -1,38 +1,72 @@
 import {
   attempt,
   combineErrors,
+  ensureHandlers,
   getValue,
+  keysOf,
   observe,
+  rawTarget,
   reactive,
   reactiveSymbol,
+  resolveObject,
+  subscribe,
   unset,
   type reactiveObject,
   type ReadableSignal,
 } from "./reactivity.js";
 
-type Cleanup = Array<() => void>;
+type FieldTarget = { node: Node; key: PropertyKey };
+type Cleanup = {
+  events: readonly string[];
+  slots: (Node | (() => void) | undefined)[];
+  fields: FieldTarget | FieldTarget[] | undefined;
+};
 const bindings = new WeakMap<Element, Cleanup>();
 let current: Cleanup | undefined;
+const fieldValue = Symbol();
 
-function release(cleanup: Cleanup, errors: unknown[]) {
-  for (const stop of cleanup) attempt(errors, stop);
+/** An immutable record's text slot. Pass it straight to a compiled text child. */
+export type RecordField<Value> = {
+  readonly key: PropertyKey;
+  readonly [fieldValue]: Value;
+};
+
+function clearEvent(node: Node, name: string) {
+  if (!Reflect.set(node, name, null))
+    throw new TypeError(`Cannot clear ${name}`);
+}
+
+function release({ events, slots }: Cleanup, errors: unknown[]) {
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i];
+    if (typeof slot === "function") attempt(errors, slot);
+    else if (slot) attempt(errors, clearEvent, slot, events[i]);
+  }
+}
+
+function releaseRoot(root: Element, errors: unknown[]) {
+  const cleanup = bindings.get(root);
+  if (cleanup) {
+    bindings.delete(root);
+    release(cleanup, errors);
+  }
 }
 
 /** Release the bindings of a detached compact template. Lists do this automatically. */
 export function disposeCompiled(root: Element) {
-  const cleanup = bindings.get(root);
-  if (cleanup) {
-    bindings.delete(root);
-    const errors: unknown[] = [];
-    release(cleanup, errors);
-    if (errors.length) throw combineErrors(errors, "Compiled cleanup failed");
-  }
+  const errors: unknown[] = [];
+  releaseRoot(root, errors);
+  if (errors.length) throw combineErrors(errors, "Compiled cleanup failed");
 }
 
-/** Compiler target for trusted static HTML with scalar text and native events. */
+/**
+ * Compiler target for trusted static HTML. Event names are shared by all clones;
+ * each clone retains the original event targets, even if a child is moved.
+ */
 export function createCompiledTemplate<T>(
   markup: string,
   setup: (node: Element, values: T) => void,
+  events: readonly string[] = [],
 ) {
   let template: Element | undefined;
   return (values: T): Element => {
@@ -46,7 +80,11 @@ export function createCompiledTemplate<T>(
     }
     const node = template.cloneNode(true) as Element;
     const previous = current;
-    const cleanup: Cleanup = [];
+    const cleanup: Cleanup = {
+      events,
+      slots: new Array(events.length),
+      fields: undefined,
+    };
     current = cleanup;
     try {
       setup(node, values);
@@ -62,24 +100,26 @@ export function createCompiledTemplate<T>(
   };
 }
 
-function writeText(node: Node, value: unknown) {
+function text(value: unknown) {
   if (
     typeof value === "function" ||
     (value !== null && typeof value === "object")
   )
     throw new TypeError("Expected primitive text");
-  node.nodeValue = String(value);
+  return String(value);
 }
 
-/** Compiler target. Signal text is observed synchronously, without parsing HTML. */
+/** Compiler target. Pass an event slot index or name, or omit it for scalar text. */
 export function bindCompiledValue(
   node: Element | Text,
   value: unknown,
-  attribute?: string,
+  event?: string | number,
 ) {
   if (!current) throw new Error("Expected compiled template setup");
-  if (attribute !== undefined) {
+  if (event !== undefined) {
+    const attribute = typeof event === "number" ? current.events[event] : event;
     if (
+      (typeof event === "number" && current.slots[event]) ||
       !/^on[a-z]+$/.test(attribute) ||
       !(attribute in node) ||
       (value != null &&
@@ -87,17 +127,41 @@ export function bindCompiledValue(
       !Reflect.set(node, attribute, value)
     )
       throw new TypeError(`Invalid compiled event: ${attribute}`);
-    if (value != null)
-      current.push(() => {
-        if (!Reflect.set(node, attribute, null))
-          throw new TypeError(`Cannot clear ${attribute}`);
-      });
+    if (value != null) {
+      if (typeof event === "number") current.slots[event] = node;
+      else current.slots.push(() => clearEvent(node, attribute));
+    }
   } else if (typeof value === "function" && reactiveSymbol in value) {
-    const signal = value as ReadableSignal<unknown>;
-    writeText(node, getValue(signal));
-    current.push(observe(signal, (next) => writeText(node, next)));
-  } else writeText(node, value);
+    // Resolve once and subscribe without materializing a bound observe method per row.
+    const keys = keysOf(value);
+    const [initial, owner] = resolveObject(keys);
+    const target = owner[rawTarget];
+    if (!target) throw new TypeError("Expected a reactive text owner");
+    node.nodeValue = text(initial);
+    current.slots.push(
+      subscribe(
+        ensureHandlers(target),
+        keys[keys.length - 1],
+        (next: unknown) => {
+          node.nodeValue = text(next);
+        },
+      ),
+    );
+  } else if (value && typeof value === "object" && fieldValue in value) {
+    const field = value as RecordField<unknown>;
+    node.nodeValue = text(field[fieldValue]);
+    const target = { node, key: field.key };
+    const fields = current.fields;
+    if (Array.isArray(fields)) fields.push(target);
+    else current.fields = fields ? [fields, target] : target;
+  } else node.nodeValue = text(value);
 }
+
+type ListOptions<Item, Key, Row> = {
+  key: (item: Item) => Key;
+  render: (row: Row, key: Key) => Node;
+  selection?: { value: ReadableSignal<Key | undefined>; className: string };
+};
 
 /**
  * Own an empty container and its compact compiled rows. Append flat records
@@ -107,30 +171,102 @@ export function bindCompiledValue(
  */
 export function keyedList<Item extends object, Key extends PropertyKey>(
   root: Element,
-  options: {
-    key: (item: Item) => Key;
-    render: (row: reactiveObject<Item>, key: Key) => Node;
-    selection?: { value: ReadableSignal<Key | undefined>; className: string };
-  },
+  options: ListOptions<Item, Key, reactiveObject<Item>>,
+) {
+  let slot = 0;
+  const { list } = createList<Item, Key, reactiveObject<Item>>(
+    root,
+    options,
+    (item) => {
+      const row = store[slot++];
+      row({ ...item });
+      return row;
+    },
+    unset,
+    () => unset(store),
+  );
+  // Allocate only after list validation. Slots stay stable across moves.
+  const store = reactive<Record<number, Item>>({});
+  return list;
+}
+
+/** Typed field accessor for a compiled component passed directly as `render`. */
+export type RecordFields<Item> = <K extends keyof Item>(
+  key: K,
+) => RecordField<Item[K]>;
+
+function patchText(node: Node, value: string) {
+  if (node.nodeValue !== value) node.nodeValue = value;
+}
+
+/**
+ * Own an empty container of immutable flat records. Render once per key with
+ * `field("name")` text slots. `replace(index, next)` updates just that record's
+ * slots without rerendering. Keep the key stable and never mutate a record.
+ * Call `dispose()` on teardown. The selection signal remains caller-owned.
+ */
+export function keyedRecords<Item extends object, Key extends PropertyKey>(
+  root: Element,
+  options: ListOptions<Item, Key, RecordFields<Item>>,
+) {
+  const { list, edit } = createList<Item, Key, Readonly<Item>>(
+    root,
+    {
+      ...options,
+      render: (item, key) =>
+        options.render(
+          (name) => ({ key: name, [fieldValue]: item[name] }),
+          key,
+        ),
+    },
+    (item) => item,
+  );
+  return Object.assign(list, {
+    replace(index: number, next: Item) {
+      edit(index, next, (node) => {
+        const fields = bindings.get(node)!.fields;
+        if (!fields) return;
+        if (!Array.isArray(fields))
+          return patchText(fields.node, text(Reflect.get(next, fields.key)));
+        // Validate all slots before changing any of them.
+        const values = fields.map(({ key }) => text(Reflect.get(next, key)));
+        for (let i = 0; i < fields.length; i++)
+          patchText(fields[i].node, values[i]);
+      });
+    },
+  });
+}
+
+function checkRecord(item: object) {
+  if (Object.getPrototypeOf(item) !== Object.prototype)
+    throw new TypeError("Expected a plain record");
+}
+
+function createList<Item extends object, Key extends PropertyKey, Row>(
+  root: Element,
+  options: ListOptions<Item, Key, Row>,
+  prepare: (item: Item) => Row,
+  releaseRow?: (row: Row) => void,
+  releaseStore?: () => void,
 ) {
   if (root.hasChildNodes()) throw new Error("Expected an empty list");
-  type Entry = { row: reactiveObject<Item>; node: Element };
+  type Entry = { row: Row; node: Element };
   const order: Entry[] = [];
   const entries = new Map<Key, Entry>();
   const { selection } = options;
   if (selection && (!selection.className || /\s/.test(selection.className)))
     throw new TypeError("Expected a class token");
+  // Appends during a batch must use the same selection as the mounted rows.
+  let selected = selection && getValue(selection.value);
   const stop =
     selection &&
-    observe(selection.value, (key, previous) => {
-      if (previous != null)
-        entries.get(previous)?.node.classList.remove(selection.className);
+    observe(selection.value, (key) => {
+      if (selected != null)
+        entries.get(selected)?.node.classList.remove(selection.className);
+      selected = key;
       if (key != null)
         entries.get(key)?.node.classList.add(selection.className);
     });
-  // Stable slots keep field subscriptions attached when display order changes.
-  const store = reactive<Record<number, Item>>({});
-  let slot = 0;
   let closed = false;
   let changing = false;
   function check() {
@@ -144,8 +280,8 @@ export function keyedList<Item extends object, Key extends PropertyKey>(
     return order[index];
   }
   function discard({ row, node }: Entry, errors: unknown[]) {
-    attempt(errors, disposeCompiled, node);
-    attempt(errors, unset, row);
+    releaseRoot(node, errors);
+    if (releaseRow) attempt(errors, releaseRow, row);
   }
   function reset(errors: unknown[]) {
     root.replaceChildren();
@@ -164,7 +300,17 @@ export function keyedList<Item extends object, Key extends PropertyKey>(
     }
     if (errors.length) throw combineErrors(errors, "List cleanup failed");
   }
-  return {
+  function edit(index: number, next: Item, patch: (node: Element) => void) {
+    const record = entry(index);
+    change(() => {
+      checkRecord(next);
+      if (entries.get(options.key(next)) !== record)
+        throw new Error("Expected the same key");
+      patch(record.node);
+      record.row = prepare(next);
+    });
+  }
+  const list = {
     get length() {
       return order.length;
     },
@@ -175,15 +321,12 @@ export function keyedList<Item extends object, Key extends PropertyKey>(
       change((errors) => {
         const fragment = document.createDocumentFragment();
         const added: Key[] = [];
-        const selected = selection && getValue(selection.value);
         try {
           for (const item of items) {
             const key = options.key(item);
             if (entries.has(key)) throw new Error("Expected unique keys");
-            if (Object.getPrototypeOf(item) !== Object.prototype)
-              throw new TypeError("Expected a plain record");
-            const row = store[slot++];
-            row({ ...item });
+            checkRecord(item);
+            const row = prepare(item);
             let node: Node;
             try {
               node = options.render(row, key);
@@ -194,7 +337,7 @@ export function keyedList<Item extends object, Key extends PropertyKey>(
               )
                 throw new TypeError("Expected a fresh compact template");
             } catch (error) {
-              attempt(errors, unset, row);
+              if (releaseRow) attempt(errors, releaseRow, row);
               throw error;
             }
             const record = { node, row };
@@ -247,8 +390,9 @@ export function keyedList<Item extends object, Key extends PropertyKey>(
         closed = true;
         stop?.();
         reset(errors);
-        unset(store);
+        releaseStore?.();
       });
     },
   };
+  return { list, edit };
 }
