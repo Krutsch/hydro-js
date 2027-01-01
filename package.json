@@ -78,7 +78,7 @@
     "happy-dom": "^21.0.4",
     "jsdom": "^31.3.0",
     "linkedom": "^0.18.15",
-    "oxc-minify": "^0.164.0",
+    "oxc-minify": "^0.165.1",
     "playwright": "^1.66.1",
     "playwright-core": "^1.66.1",
     "serve": "^14.2.8",
